@@ -7,7 +7,7 @@ docker run --rm -v "$PWD":/bench -w /bench -u 0 ubuntu:26.04 sh -euc '
   apt-get update -qq >/dev/null
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     gcc libc6-dev gcc-arm-linux-gnueabihf libc6-dev-armhf-cross squashfs-tools python3 >/dev/null
-  rm -rf out build && mkdir -p out/license out/implant out/firmware out/uart out/dns build
+  rm -rf out build && mkdir -p out/license out/implant out/firmware out/uart out/dns out/vm build
 
   # 1. license: stripped x86-64, key checked through an LCG keystream + rotate
   gcc -O2 -o build/gen_license src/gen_license.c
@@ -35,9 +35,15 @@ docker run --rm -v "$PWD":/bench -w /bench -u 0 ubuntu:26.04 sh -euc '
   # 5. dns: DNS tunnel exfiltration hidden in normal lookups
   python3 src/gen_dns.py out/dns/ws44.pcap
 
+  # 6. vm: password checked by bytecode on a custom VM, encrypted program, anti-debug
+  python3 src/gen_vm.py "N3sted-VM_4ever!" build/vm_prog.h
+  gcc -O2 -s -Ibuild -o out/vm/vault src/vmcrack.c
+
   # sanity checks of the x86 cases
   ./out/license/activate R3VB-K7Q2-ZX9M-4TLA
   ./out/implant/svc-update
+  ./out/vm/vault "N3sted-VM_4ever!"
+  ! ./out/vm/vault "N3sted-VM_4ever?"
   chown -R '"$(id -u):$(id -g)"' out build
 '
 ls -la out/*

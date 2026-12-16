@@ -910,7 +910,119 @@ def t_gdb(pid, a, out, work):
     return (o + ("\n--- stderr ---\n" + e if e.strip() else ""))[-40000:] or "(no output)"
 
 
+# ---------------------------------------------------------------- managed code: Java/Android, .NET
+
+MANAGED_CACHE = Path("/jobs/managed")
+# Library packages hidden from the class list (still searchable and readable).
+LIB_PREFIXES = ("android/", "androidx/", "kotlin/", "kotlinx/", "com/google/", "java/", "javax/",
+                "org/intellij/", "org/jetbrains/", "okhttp3/", "okio/", "retrofit2/", "dagger/",
+                "System/", "Microsoft/", "Newtonsoft/")
+
+
+def _managed_kind(p: Path) -> str | None:
+    ft = filetype(p).lower()
+    with open(p, "rb") as fh:
+        head = fh.read(4)
+    if "mono/.net assembly" in ft or ".net" in ft and "pe32" in ft:
+        return "dotnet"
+    if head[:4] == b"dex\n" or head == b"\xca\xfe\xba\xbe" and "compiled java class" in ft:
+        return "java"
+    if head[:2] == b"PK" and p.suffix.lower() in (".apk", ".jar", ".aar", ".xapk", ".apks", ".war", ".zip"):
+        return "java"
+    if "compiled java class" in ft or "dalvik dex" in ft or "android package" in ft or "java archive" in ft:
+        return "java"
+    return None
+
+
+def _managed_decompile(p: Path) -> tuple[str, Path, str]:
+    kind = _managed_kind(p)
+    if not kind:
+        raise ToolError(f"not a Java/Android or .NET file ({filetype(p)}). For native code use decompile.")
+    dest = MANAGED_CACHE / f"{sha256(p)[:24]}-{kind}"
+    note = ""
+    if not (dest / ".done").exists():
+        shutil.rmtree(dest, ignore_errors=True)
+        dest.mkdir(parents=True)
+        if kind == "java":
+            cmd = ["/opt/jadx/bin/jadx", "--show-bad-code", "--deobf", "--deobf-min", "2",
+                   "-j", "3", "-d", str(dest), str(p)]
+            env = dict(os.environ, JAVA_OPTS="-Xmx2g", JADX_OPTS="-Xmx2g")
+        else:
+            cmd = ["/opt/ilspy/ilspycmd", "-p", "-o", str(dest / "sources"), str(p)]
+            env = dict(os.environ, DOTNET_ROLL_FORWARD="Major", DOTNET_CLI_TELEMETRY_OPTOUT="1",
+                       DOTNET_NOLOGO="1", HOME=str(dest))
+        rc, o, e = run(cmd, timeout=1200, allow_fail=True, env=env)
+        n = sum(1 for _ in dest.rglob("*.java")) + sum(1 for _ in dest.rglob("*.cs"))
+        if n == 0:
+            raise ToolError(f"{'jadx' if kind == 'java' else 'ILSpy'} produced no source (exit {rc}):\n"
+                            + "\n".join((o + e).splitlines()[-20:]))
+        (dest / ".done").write_text(str(rc))
+        note = f"(decompiled with {'jadx' if kind == 'java' else 'ILSpy'}; later calls on this file are instant)\n"
+        if rc != 0:
+            note += f"(the decompiler reported errors on some methods; output is partial where it failed)\n"
+    return kind, dest, note
+
+
+def _src_files(dest: Path) -> list[tuple[str, Path]]:
+    out = []
+    for f in dest.rglob("*"):
+        if f.suffix in (".java", ".cs") and f.is_file():
+            r = f.relative_to(dest).as_posix()
+            r = re.sub(r"^(sources/)", "", r)
+            out.append((r, f))
+    return sorted(out)
+
+
+def t_decompile_managed(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    kind, dest, note = _managed_decompile(p)
+    files = _src_files(dest)
+    cls = (a.get("class") or "").strip()
+    grep = (a.get("grep") or "").strip()
+    if grep:
+        try:
+            rx = re.compile(grep, re.I)
+        except re.error as ex:
+            raise ToolError(f"bad regex: {ex}")
+        hits, total = [], 0
+        for r, f in files:
+            for i, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
+                if rx.search(line):
+                    total += 1
+                    if len(hits) < 200:
+                        hits.append(f"{r}:{i}: {line.strip()[:220]}")
+        return note + (f"{total} matching lines" + (" (first 200)" if total > 200 else "") + ":\n"
+                       + "\n".join(hits) if hits else f"no lines match /{grep}/")
+    if cls:
+        want = cls.replace(".", "/").lower()
+        exact = [(r, f) for r, f in files if r.lower().rsplit(".", 1)[0] == want
+                 or r.lower().rsplit(".", 1)[0].endswith("/" + want)]
+        hits = exact or [(r, f) for r, f in files if want in r.lower()]
+        if not hits:
+            raise ToolError(f"no class matching '{cls}'. Call without class to list them, or use grep.")
+        start = clamp(a.get("offset"), 0, 10**8, 0)
+        parts = []
+        for r, f in hits[:3]:
+            src = f.read_text(errors="replace")
+            body = src[start:start + 30000]
+            more = len(src) - start - len(body)
+            parts.append(f"// ==== {r} ({len(src)} chars) ====\n{body}"
+                         + (f"\n// [{more} more chars: call again with offset={start + len(body)}]" if more > 0 else ""))
+        extra = f"\n[{len(hits) - 3} more matches: {', '.join(r for r, _ in hits[3:12])}]" if len(hits) > 3 else ""
+        return note + "\n".join(parts) + extra
+    app = [(r, f) for r, f in files if not r.startswith(LIB_PREFIXES)]
+    lib = len(files) - len(app)
+    head = note + f"{kind}: {len(files)} source files ({len(app)} app, {lib} library hidden)\n"
+    man = next(dest.rglob("AndroidManifest.xml"), None)
+    if man:
+        head += "AndroidManifest.xml (start):\n" + man.read_text(errors="replace")[:3000] + "\n----\n"
+    lines = [f"{r}\t{f.stat().st_size} bytes" for r, f in sorted(app, key=lambda x: x[0])][:600]
+    return head + "\n".join(lines) + ("\n[list truncated at 600]" if len(app) > 600 else "") + \
+        "\nCall again with class=<name or path> to read one, or grep=<regex> to search all sources."
+
+
 IMPL = {
+    "decompile_managed": t_decompile_managed,
     "file_info": t_file_info, "strings": t_strings, "hexdump": t_hexdump, "search": t_search,
     "entropy": t_entropy, "find_crypto": t_find_crypto, "r2": t_r2, "decompile": t_decompile,
     "read_symbol": t_read_symbol,

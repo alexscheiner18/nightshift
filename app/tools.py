@@ -64,6 +64,8 @@ SCHEMAS = [
         "are instant. ONLY for raw blobs (not ELF/PE/Mach-O, which are detected automatically) give processor (Ghidra language id, e.g. 'ARM:LE:32:v7', "
         "'MIPS:BE:32:default', 'x86:LE:32:default') and base_address.",
         {"path": P, "function": S, "processor": S, "base_address": S}, ["path"]),
+    _fn("decompile_managed", "Decompile managed code to readable source: Java/Android (APK, DEX, JAR, AAR, .class) with jadx, or .NET assemblies (C#/VB EXE or DLL with a CLR header) with ILSpy. Use this instead of decompile for those. Without class/grep: lists the app's source files (library packages hidden) and, for APKs, the start of AndroidManifest.xml. class=<name, full name or path part>: returns that class's source (page long ones with offset). grep=<regex>: searches all decompiled sources (libraries included), e.g. for keys, URLs, crypto calls or native method declarations. First call decompiles the whole file (seconds to a few minutes); later calls are instant.",
+        {"path": P, "class": S, "grep": S, "offset": I}, ["path"]),
     _fn("read_symbol", "Read the bytes of a global variable/array/table by symbol name (e.g. 'secret', 'key', "
         "'obj.table') or by address (e.g. '0x2040'). Uses the symbol table for the exact size, shows hex + "
         "ASCII. Use this whenever code references a global and you need its contents.",
@@ -112,7 +114,7 @@ SCHEMAS = [
     _fn("python", "Run a Python 3 script for exact computation: decoding/decrypting bytes, XOR, checksums, "
         "struct unpacking, emulating snippets. ALWAYS use this instead of doing byte math in your head. "
         "Project files are readable under os.environ['PROJECT']. Libraries: capstone, unicorn, pycryptodome "
-        "(Crypto), pyelftools, lief. Files written to ./out/ are saved to the project. Print your results.",
+        "(Crypto), pyelftools, lief, z3 (z3-solver: constraint solving, e.g. inverting a key check). Files written to ./out/ are saved to the project. Print your results.",
         {"code": S, "timeout": I}, ["code"]),
     _fn("run", "Execute an ELF binary in an isolated sandbox (no network) and capture stdout/stderr/exit code. "
         "Non-x86-64 binaries (ARM, MIPS, PPC, RISC-V...) run under QEMU; give sysroot (an extracted firmware "
@@ -143,10 +145,10 @@ SCHEMAS = [
         ["title", "detail", "evidence", "confidence"]),
 ]
 
-SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile",
+SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
              "read_symbol", "diff",
              "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb"}
-TIMEOUTS = {"decompile": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
+TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
             "run": 140, "gdb": 200, "binwalk_scan": 320, "yara": 320}
 
 # ---------------------------------------------------------------- local tools

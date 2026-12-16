@@ -1,3 +1,8 @@
+# .NET decompiler (ILSpy command line), built in its own stage so the SDK stays out of the image.
+FROM ubuntu:26.04 AS ilspy
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dotnet-sdk-10.0 ca-certificates \
+ && DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet tool install --tool-path /opt/ilspy ilspycmd --version 11.3.0.10298
+
 FROM ubuntu:26.04
 
 # One image, two containers: "rebench" (web UI + agent, has network to reach Ollama)
@@ -14,6 +19,8 @@ RUN apt-get update \
       tshark sigrok-cli \
       # Android / Java (apktool) and Ghidra both need Java
       apktool default-jdk-headless \
+      # .NET runtime for ILSpy
+      dotnet-runtime-10.0 \
       # dynamic analysis (only ever runs in the no-network sandbox)
       qemu-user gdb-multiarch strace \
  && rm -rf /var/lib/apt/lists/*
@@ -26,6 +33,15 @@ RUN curl -fsSL -o /tmp/ghidra.zip "$GHIDRA_URL" \
  && unzip -q /tmp/ghidra.zip -d /opt && rm /tmp/ghidra.zip \
  && mv /opt/ghidra_* /opt/ghidra \
  && sed -i 's/^MAXMEM=.*/MAXMEM=3G/' /opt/ghidra/support/analyzeHeadless
+
+# Java/Android decompiler (jadx), checksum-verified.
+ARG JADX_URL=https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip
+ARG JADX_SHA256=1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3
+RUN curl -fsSL -o /tmp/jadx.zip "$JADX_URL" \
+ && echo "$JADX_SHA256  /tmp/jadx.zip" | sha256sum -c - \
+ && unzip -q /tmp/jadx.zip -d /opt/jadx && rm /tmp/jadx.zip && chmod +x /opt/jadx/bin/jadx
+COPY --from=ilspy --chmod=755 /opt/ilspy /opt/ilspy
+ENV DOTNET_ROLL_FORWARD=Major DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_ROOT=/usr/lib/dotnet
 
 COPY requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
