@@ -1,0 +1,152 @@
+{
+  "model": "qwen3.5:35b-a3b-q4_K_M",
+  "ctx": 65536,
+  "gpu": null,
+  "results": [
+    {
+      "case": "license",
+      "project": 7,
+      "run": 7,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 770,
+      "tool_calls": 27,
+      "tool_errors": 3,
+      "tools_used": [
+        "decompile",
+        "file_info",
+        "list_files",
+        "python",
+        "r2",
+        "read_symbol",
+        "record_finding",
+        "run",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 1,
+      "gen_tokens": 12768,
+      "ctx_used": 31009,
+      "avg_tps": 25.9
+    },
+    {
+      "case": "implant",
+      "project": 8,
+      "run": 8,
+      "status": "failed",
+      "error": "reached the 40-turn limit without a final answer",
+      "pass": false,
+      "missing": [
+        "update-check.invalid/api/v2/beacon",
+        "OPAL-7731"
+      ],
+      "seconds": 1568,
+      "tool_calls": 40,
+      "tool_errors": 4,
+      "tools_used": [
+        "decompile",
+        "entropy",
+        "file_info",
+        "hexdump",
+        "list_files",
+        "python",
+        "r2",
+        "run",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 0,
+      "gen_tokens": 18057,
+      "ctx_used": 43078,
+      "avg_tps": 24.5
+    },
+    {
+      "case": "firmware",
+      "project": 9,
+      "run": 9,
+      "status": "failed",
+      "error": "reached the 40-turn limit without a final answer",
+      "pass": false,
+      "missing": [
+        "Tw1light-Gate#9"
+      ],
+      "seconds": 1331,
+      "tool_calls": 42,
+      "tool_errors": 6,
+      "tools_used": [
+        "binwalk_scan",
+        "decompile",
+        "entropy",
+        "extract",
+        "file_info",
+        "find_crypto",
+        "get_output",
+        "hexdump",
+        "list_files",
+        "r2",
+        "read_symbol",
+        "run",
+        "search",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 0,
+      "gen_tokens": 5968,
+      "ctx_used": 51670,
+      "avg_tps": 22.9
+    },
+    {
+      "case": "uart",
+      "project": 10,
+      "run": 10,
+      "status": "failed",
+      "error": "reached the 40-turn limit without a final answer",
+      "pass": false,
+      "missing": [
+        "tealCactus42"
+      ],
+      "seconds": 1587,
+      "tool_calls": 39,
+      "tool_errors": 6,
+      "tools_used": [
+        "file_info",
+        "hexdump",
+        "list_files",
+        "python",
+        "search",
+        "sigrok",
+        "strings"
+      ],
+      "verified_by_running": false,
+      "findings": 0,
+      "gen_tokens": 18879,
+      "ctx_used": 42304,
+      "avg_tps": 24.6
+    },
+    {
+      "case": "dns",
+      "project": 11,
+      "run": 11,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 242,
+      "tool_calls": 10,
+      "tool_errors": 0,
+      "tools_used": [
+        "list_files",
+        "pcap",
+        "python",
+        "record_finding"
+      ],
+      "verified_by_running": false,
+      "findings": 1,
+      "gen_tokens": 4022,
+      "ctx_used": 16472,
+      "avg_tps": 26.9
+    }
+  ]
+}
