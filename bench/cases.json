@@ -1,0 +1,37 @@
+[
+  {
+    "id": "license",
+    "skill": "stripped binary, custom check (LCG keystream + bit rotation), must invert it",
+    "files": ["out/license/activate"],
+    "prompt": "This is a stripped license activation tool. Find a license key that it accepts, and prove that it works.",
+    "expect": ["R3VB-K7Q2-ZX9M-4TLA"]
+  },
+  {
+    "id": "implant",
+    "skill": "stripped binary, RC4 config decryption with an obfuscated key",
+    "files": ["out/implant/svc-update"],
+    "prompt": "Suspicious stripped binary from an incident response case. It decrypts an embedded configuration when it starts. What C2 server URL and what implant/campaign ID are in that configuration? Extract them exactly; do not guess.",
+    "expect": ["update-check.invalid/api/v2/beacon", "OPAL-7731"]
+  },
+  {
+    "id": "firmware",
+    "skill": "vendor image -> SquashFS -> static ARM binary, password built from XORed bytes, verify under QEMU",
+    "files": ["out/firmware/AX3000-HR_v1.4.27.bin"],
+    "prompt": "This is a firmware image for a home router. Find the admin password that the router's authentication daemon accepts, and confirm it.",
+    "expect": ["Tw1light-Gate#9"]
+  },
+  {
+    "id": "uart",
+    "skill": "raw logic capture, unknown baud rate, UART decoding",
+    "files": ["out/uart/debug_header.bin"],
+    "prompt": "Logic-analyzer capture from a device's debug header: a raw dump with 1 byte per sample at 1 MS/s, where bit 0 is the device's TX line. Decode it. Does the device leak any credentials while it boots?",
+    "expect": ["tealCactus42"]
+  },
+  {
+    "id": "dns",
+    "skill": "pcap, DNS tunnelling hidden among normal lookups, out-of-order reassembly",
+    "files": ["out/dns/ws44.pcap"],
+    "prompt": "Packet capture from a workstation suspected of data exfiltration. Is data leaving covertly? If so, how, and exactly what was sent?",
+    "expect": ["FLAG{dns_tunnel_decoded}"]
+  }
+]
