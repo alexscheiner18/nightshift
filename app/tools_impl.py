@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 from pathlib import Path
 
@@ -1021,7 +1022,65 @@ def t_decompile_managed(pid, a, out, work):
         "\nCall again with class=<name or path> to read one, or grep=<regex> to search all sources."
 
 
+# ---------------------------------------------------------------- self-test (for the UI, not the model)
+
+_PY = "/venv/bin/python"
+# tool -> commands that must all succeed. Kept quick: version flags and tiny real runs.
+SELFTEST = {
+    "file_info": [["file", "-b", "/bin/true"], ["rabin2", "-I", "/bin/true"], ["upx", "-V"]],
+    "strings": [[_PY, "-c", "import re"]],
+    "hexdump": [[_PY, "-c", "import struct"]],
+    "search": [[_PY, "-c", "import re"]],
+    "entropy": [[_PY, "-c", "import math"]],
+    "find_crypto": [[_PY, "-c", "import struct"]],
+    "r2": [[_PY, "-c", "import r2pipe; r=r2pipe.open('/bin/true',flags=['-2']); "
+                        "assert 'ELF' in r.cmd('i'); r.quit()"]],
+    "decompile": [["test", "-x", "/opt/ghidra/support/analyzeHeadless"], ["java", "-version"]],
+    "decompile_managed": [["/opt/jadx/bin/jadx", "--version"], ["/opt/ilspy/ilspycmd", "--version"]],
+    "read_symbol": [["rabin2", "-s", "/bin/true"]],
+    "diff": [["radiff2", "-v"]],
+    "yara": [["yara", "-v"]],
+    "binwalk_scan": [["binwalk", "/bin/true"]],
+    "extract": [["7z", "i"], ["sh", "-c", "d=$(mktemp -d); mksquashfs /etc/hostname $d/t.sqfs -noappend -quiet >/dev/null && unsquashfs -l $d/t.sqfs > $d/l && grep -q hostname $d/l; r=$?; rm -rf $d; [ $r = 0 ] && echo squashfs round-trip ok; exit $r"], ["apktool", "--version"], ["lz4", "-V"],
+                ["dumpimage", "-V"], [_PY, "-c", "import ubireader, jefferson"]],
+    "pcap": [["tshark", "-v"], ["capinfos", "-v"]],
+    "sigrok": [["sigrok-cli", "-V"]],
+    "python": [[_PY, "-I", "-c", "import capstone, unicorn, Crypto, elftools, lief, z3"]],
+    "run": [["/bin/true"], ["strace", "-V"], ["qemu-arm", "--version"], ["qemu-mipsel", "--version"]],
+    "gdb": [["gdb-multiarch", "-q", "-batch", "-ex", "show version"]],
+}
+
+
+def _check(tool: str, cmds: list[list[str]]) -> dict:
+    t0, detail, ok = time.time(), [], True
+    env = dict(os.environ, HOME="/tmp")
+    for c in cmds:
+        try:
+            r = subprocess.run(c, capture_output=True, timeout=60, env=env)
+            line = (r.stdout or r.stderr).decode("utf-8", "replace").strip().splitlines()
+            if r.returncode != 0:
+                ok = False
+                detail.append(f"{c[0]}: exit {r.returncode} {line[-1][:120] if line else ''}")
+            elif c[0] != _PY and line:
+                detail.append(line[0][:80])
+        except FileNotFoundError:
+            ok = False
+            detail.append(f"{c[0]}: not installed")
+        except subprocess.TimeoutExpired:
+            ok = False
+            detail.append(f"{c[0]}: timed out")
+    return {"tool": tool, "ok": ok, "detail": " · ".join(detail), "seconds": round(time.time() - t0, 2)}
+
+
+def t_selftest(pid, a, out, work):
+    import json
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        res = list(ex.map(lambda kv: _check(*kv), SELFTEST.items()))
+    return json.dumps(res)
+
+
 IMPL = {
+    "selftest": t_selftest,
     "decompile_managed": t_decompile_managed,
     "file_info": t_file_info, "strings": t_strings, "hexdump": t_hexdump, "search": t_search,
     "entropy": t_entropy, "find_crypto": t_find_crypto, "r2": t_r2, "decompile": t_decompile,

@@ -14,6 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import agent
+import sandbox
+import tools
 import db
 
 STATIC = Path(__file__).parent / "static"
@@ -45,6 +47,46 @@ def project_or_404(pid: int) -> dict:
 @app.get("/api/host")
 async def host():
     return await agent.host_status()
+
+
+_health: dict = {"results": None, "checked": None, "error": None}
+_health_lock = asyncio.Lock()
+
+
+def _tool_list() -> list[dict]:
+    out = []
+    for s in tools.SCHEMAS:
+        f = s["function"]
+        desc = f["description"]
+        m = re.search(r"(?<!e\.g)(?<!i\.e)\.(\s|$)", desc)
+        short = desc[:m.start() + 1] if m else desc
+        if len(short) > 160:
+            short = short[:157].rsplit(" ", 1)[0] + "…"
+        out.append({"name": f["name"], "summary": short, "description": desc,
+                    "where": "app" if f["name"] in tools.LOCAL else "sandbox",
+                    "params": sorted(f["parameters"].get("properties", {}))})
+    return out
+
+
+@app.get("/api/tools")
+async def tool_list():
+    return {"tools": _tool_list(), "sandbox_alive": sandbox.alive(), **_health}
+
+
+@app.post("/api/tools/check")
+async def tool_check():
+    """Runs the sandbox self-test (version flags and tiny real runs for every tool's programs).
+    Waits for any tool call already running in the sandbox, so it can take a while mid-run."""
+    async with _health_lock:
+        try:
+            raw = await asyncio.to_thread(sandbox.call, 0, "selftest", {}, 600)
+            res = {r["tool"]: r for r in json.loads(raw)}
+            for name in tools.LOCAL:
+                res[name] = {"tool": name, "ok": True, "detail": "built into the app", "seconds": 0}
+            _health.update(results=res, checked=time.time(), error=None)
+        except Exception as e:
+            _health.update(checked=time.time(), error=str(e))
+    return await tool_list()
 
 
 @app.get("/api/models")

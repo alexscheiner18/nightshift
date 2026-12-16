@@ -81,6 +81,7 @@ function route() {
   cleanup.forEach((f) => f()); cleanup = [];
   const m = location.hash.match(/^#\/p\/(\d+)(?:\/r\/(\d+))?/);
   if (m) renderProject(+m[1], m[2] ? +m[2] : null);
+  else if (location.hash === "#/tools") renderTools();
   else renderHome();
 }
 window.addEventListener("hashchange", route);
@@ -291,6 +292,17 @@ async function showRun(card, rid, onEnd) {
   catch (e) { card.replaceChildren(el("p", { class: "err", text: e.message })); return; }
 
   const head = el("div", { class: "row" });
+  const usage = el("div", { class: "usage" });
+  const used = new Map();
+  function drawUsage() {
+    if (!used.size) { usage.replaceChildren(); return; }
+    const calls = [...used.values()].reduce((a, u) => a + u.n, 0);
+    const errs = [...used.values()].reduce((a, u) => a + u.err, 0);
+    usage.replaceChildren(el("span", { class: "dim small", text: `${calls} tool call(s)${errs ? ", " + errs + " error(s)" : ""}: ` }),
+      ...[...used.entries()].sort((a, b) => b[1].n - a[1].n).map(([t, u]) =>
+        el("span", { class: "chip" + (u.err ? " haserr" : ""), title: u.err ? u.err + " error(s)" : "",
+          text: `${t} ×${u.n}${u.err ? " (" + u.err + " ✖)" : ""}` })));
+  }
   const liveBox = el("div");
   const timeline = el("div");
   let pending = null, lastId = 0, liveState = null, runState = run;
@@ -302,8 +314,8 @@ async function showRun(card, rid, onEnd) {
       el("span", { class: "grow dim small",
         text: `${run.model} · ${kctx(run.num_ctx)}${r.ctx_used ? " · used " + kctx(r.ctx_used) : ""}` +
           (r.started ? " · " + dur((r.finished || Date.now() / 1000) - r.started) : "") }),
-      active && el("button", { class: "danger", text: "Cancel", onclick: async () => {
-        await api("POST", `/api/runs/${rid}/cancel`); } }));
+      active ? el("button", { class: "danger", text: "Cancel", onclick: async () => {
+        await api("POST", `/api/runs/${rid}/cancel`); } }) : "");
   }
 
   function drawLive() {
@@ -330,6 +342,11 @@ async function showRun(card, rid, onEnd) {
   function add(s) {
     if (s.id <= lastId) return; // EventSource reconnects can resend steps
     lastId = s.id;
+    if (s.kind === "tool_call" || s.kind === "tool_error") {
+      const u = used.get(s.tool) || { n: 0, err: 0 };
+      if (s.kind === "tool_call") u.n++; else u.err++;
+      used.set(s.tool, u); drawUsage();
+    }
     if (s.kind === "tool_call") { pending = stepEl(s); timeline.append(pending); return; }
     if ((s.kind === "tool_result" || s.kind === "tool_error") && pending) { pending.remove(); pending = null; }
     timeline.append(stepEl(s));
@@ -337,7 +354,7 @@ async function showRun(card, rid, onEnd) {
 
   card.replaceChildren(el("h2", { text: "Run" }),
     el("div", { class: "step", style: "white-space:pre-wrap;font-weight:600", text: "Q: " + run.prompt }),
-    head, liveBox, timeline);
+    head, usage, liveBox, timeline);
   run.steps.forEach(add);
   drawHead();
   if (run.error && !(run.steps || []).some((s) => s.kind === "error"))
@@ -355,6 +372,52 @@ async function showRun(card, rid, onEnd) {
     });
     es.addEventListener("end", () => { es.close(); clearInterval(tick); drawLive(); onEnd(); });
   }
+}
+
+// ------------------------------------------------------------------ tools
+async function renderTools() {
+  view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
+  let t;
+  try { t = await api("GET", "/api/tools"); }
+  catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+  const status = el("div", { class: "dim small" });
+  const btn = el("button", { text: "Run check", onclick: () => check() });
+  const list = el("div", { class: "tools" });
+  function draw() {
+    const res = t.results || {};
+    const bad = Object.values(res).filter((r) => !r.ok).length;
+    status.replaceChildren(t.checked
+      ? (t.error ? el("span", { class: "err", text: "Check failed: " + t.error })
+        : `Checked ${ago(t.checked)}: ${Object.keys(res).length - bad} working, ${bad} broken`)
+      : "Not checked yet.",
+      t.sandbox_alive ? "" : el("span", { class: "bad", text: " · sandbox is down" }));
+    list.replaceChildren(...t.tools.map((x) => {
+      const r = res[x.name];
+      const icon = !r ? "…" : r.ok ? "✅" : "❌";
+      return el("details", { class: "toolrow" + (r && !r.ok ? " broken" : "") },
+        el("summary", {},
+          el("span", { class: "ticon", text: icon }),
+          el("span", { class: "name mono", text: x.name }),
+          el("span", { class: "grow dim small", text: x.summary }),
+          el("span", { class: "dim small", text: x.where })),
+        r && el("div", { class: "small mono", text: (r.ok ? "" : "Problem: ") + (r.detail || "") + ` (${r.seconds}s)` }),
+        el("div", { class: "small", text: x.description }),
+        x.params.length ? el("div", { class: "dim small", text: "arguments: " + x.params.join(", ") }) : "");
+    }));
+  }
+  async function check() {
+    btn.disabled = true; btn.textContent = "Checking…";
+    status.textContent = "Running the self-test in the sandbox (waits for any tool call in progress)…";
+    try { t = await api("POST", "/api/tools/check"); } catch (e) { t.error = e.message; t.checked = Date.now() / 1000; }
+    btn.disabled = false; btn.textContent = "Run check"; draw();
+  }
+  view.replaceChildren(el("div", { class: "card" },
+    el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" })),
+    el("h1", { style: "font-size:20px;margin:10px 0", text: `Tools (${t.tools.length})` }),
+    el("p", { class: "dim small", text: "Every run gets all of these; the model picks what it needs. The check runs each tool's programs in the sandbox (version flags and tiny real runs)." }),
+    el("div", { class: "row" }, status, el("span", { class: "grow" }), btn), list));
+  draw();
+  if (!t.checked) check();
 }
 
 route();
