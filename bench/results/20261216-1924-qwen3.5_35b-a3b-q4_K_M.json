@@ -1,0 +1,38 @@
+{
+  "model": "qwen3.5:35b-a3b-q4_K_M",
+  "ctx": 65536,
+  "gpu": null,
+  "results": [
+    {
+      "case": "vm",
+      "project": 30,
+      "run": 30,
+      "status": "failed",
+      "error": "model stopped without an answer or a tool call",
+      "pass": false,
+      "missing": [
+        "N3sted-VM_4ever!"
+      ],
+      "seconds": 3007,
+      "tool_calls": 41,
+      "tool_errors": 5,
+      "tools_used": [
+        "decompile",
+        "file_info",
+        "hexdump",
+        "list_files",
+        "python",
+        "r2",
+        "read_symbol",
+        "run",
+        "search",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 0,
+      "gen_tokens": 26615,
+      "ctx_used": 65536,
+      "avg_tps": 22.0
+    }
+  ]
+}

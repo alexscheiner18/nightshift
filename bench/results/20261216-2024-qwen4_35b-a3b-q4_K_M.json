@@ -1,0 +1,34 @@
+{
+  "model": "qwen4:35b-a3b-q4_K_M",
+  "ctx": 131072,
+  "gpu": null,
+  "results": [
+    {
+      "case": "vm",
+      "project": 32,
+      "run": 32,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 1370,
+      "tool_calls": 42,
+      "tool_errors": 0,
+      "tools_used": [
+        "decompile",
+        "file_info",
+        "gdb",
+        "python",
+        "r2",
+        "record_finding",
+        "run",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 1,
+      "gen_tokens": 21101,
+      "ctx_used": 42999,
+      "avg_tps": 18.8
+    }
+  ]
+}
