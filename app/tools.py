@@ -57,10 +57,15 @@ SCHEMAS = [
         ["path", "command"]),
     _fn("decompile", "Ghidra decompiler: real C-like pseudocode, far more readable than disassembly. Without "
         "function: lists all functions. With function (name, part of a name, or address): returns its "
-        "decompiled C. The first call on a file runs full Ghidra analysis (can take 1-10 minutes); later calls "
+        "decompiled C, followed by the actual bytes of every global variable/array the function references "
+        "(so you can read keys, tables and secrets directly). The first call on a file runs full Ghidra analysis (can take 1-10 minutes); later calls "
         "are instant. For raw blobs give processor (Ghidra language id, e.g. 'ARM:LE:32:v7', "
         "'MIPS:BE:32:default', 'x86:LE:32:default') and base_address.",
         {"path": P, "function": S, "processor": S, "base_address": S}, ["path"]),
+    _fn("read_symbol", "Read the bytes of a global variable/array/table by symbol name (e.g. 'secret', 'key', "
+        "'obj.table') or by address (e.g. '0x2040'). Uses the symbol table for the exact size, shows hex + "
+        "ASCII. Use this whenever code references a global and you need its contents.",
+        {"path": P, "name": S, "max_bytes": I, "arch": S, "bits": I, "base_address": S}, ["path", "name"]),
     _fn("diff", "Compare two files. mode summary (sizes, similarity), bytes (byte-level differences) or "
         "functions (which functions changed, for comparing firmware/binary versions).",
         {"path_a": P, "path_b": P, "mode": {"type": "string", "enum": ["summary", "bytes", "functions"]}},
@@ -128,7 +133,8 @@ SCHEMAS = [
         ["title", "detail", "evidence", "confidence"]),
 ]
 
-SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "diff",
+SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile",
+             "read_symbol", "diff",
              "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb"}
 TIMEOUTS = {"decompile": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
             "run": 140, "gdb": 200, "binwalk_scan": 320, "yara": 320}

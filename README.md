@@ -10,16 +10,34 @@ Open it at **http://10.0.0.62:8095** (LAN or Tailscale).
 ## How it works
 
 ```
-phone/PC ──► rebench container (:8095) ──► Ollama on host (:11434) ──► RTX 2070 + P2000 + RAM
-              FastAPI + UI + RE tools
-              SQLite: projects, files, runs, every step, findings
+phone/PC ──► rebench (:8095)  ─────────────► Ollama on host (:11434) ──► RTX 2070 + P2000 + RAM
+             FastAPI + UI + agent loop
+             SQLite: projects, runs, steps, findings
+                 │  jobs via shared /jobs volume
+                 ▼
+             rebench-sandbox   NO network · read-only root fs · project files read-only
+             radare2 · Ghidra · binwalk · tshark · sigrok · yara · python · qemu-user · gdb
 ```
 
 - **Our own agent loop** (`app/agent.py`). It talks straight to Ollama's tool-calling API, with no agent framework in between.
-- **Narrow tools, no shell** (`app/tools.py`). The tools are `list_files`, `file_info`, `strings`,
-  `hexdump`, `r2`, `binwalk_scan`, `binwalk_extract`, `get_output` and `record_finding`.
-  radare2 runs with `cfg.sandbox` on and an allowlist of read-only commands. Paths can't
-  leave the project folder.
+- **Every RE tool runs in the sandbox container** (`app/runner.py`, `app/tools_impl.py`). Even if a
+  malicious sample exploits a parser or gets executed, it has no network and can't modify your files.
+
+### Tools the model can use
+
+| Area | Tools |
+|---|---|
+| Orient | `list_files`, `file_info` (type, arch, protections, libraries, UPX detection) |
+| Bytes | `strings` (ascii/utf-16, grep, paging), `hexdump`, `search` (text/hex/regex across all files), `entropy` (finds packed/encrypted regions), `find_crypto` (AES/SHA/MD5/CRC32/TEA/Blowfish/ChaCha/DES constants, Base64, PEM/DER) |
+| Code | `decompile` (Ghidra 12.2 headless, cached per file), `r2` (read-only radare2 allowlist; arch/bits/base for raw firmware), `diff` (radiff2: bytes or changed functions), `yara` |
+| Firmware | `binwalk_scan`, `extract` (auto: 7z archives, SquashFS, UBI, JFFS2, UPX, APK via apktool, device trees, uImage, recursive binwalk) |
+| Captures | `pcap` (tshark: summary, conversations, filters, fields, stream follow), `sigrok` (UART/I2C/SPI/CAN/100+ decoders) |
+| Compute + run | `python` (exact byte math; capstone, unicorn, pycryptodome, pyelftools, lief; files in `out/` are saved), `run` (execute ELF natively or under QEMU for ARM/MIPS/PPC/RISC-V, optional syscall trace), `gdb` (batch, x86-64) |
+| Report | `record_finding` (must cite real tool-result steps; can replace an earlier finding), `get_output` |
+
+The system prompt requires the model to use `python` for any byte math and to **verify** recovered
+passwords/keys by running the binary before recording them. The first test showed why: the model found
+everything correctly, then got two letters' case wrong doing XOR in its head.
 - **Evidence-backed findings.** `record_finding` is rejected unless it cites real tool-result
   step ids. The exported report shows each finding with the output that supports it.
 - **Every step is visible.** Each step is saved and streamed live. The UI always shows the current phase
@@ -35,7 +53,7 @@ Pick the model per project in the UI.
 | Model | Size | Notes |
 |---|---|---|
 | `qwen3.5:35b-a3b-q4_K_M` | 22.1 GB | MoE with ~3B active parameters per token: fast on this hardware |
-| `qwen3.8:27b-q4_K_M` | 17.7 GB | Dense and newer. Slower, because every token uses all 27B parameters |
+| `qwen3.8:27b-q4_K_M` | 17.7 GB | Dense and newer. Measured 3.8 tok/s: Ollama put only 21/66 layers on the GPUs. Use the per-project **GPU layers** setting to push more |
 
 Context can be set to 16K–256K per project. Bigger holds more, but every step re-reads it.
 
@@ -47,7 +65,7 @@ Omada, ambient, Plex and the other containers together use about 2.5 GB of RAM.
    if loading would leave less than `RESERVE_GB` (6 GB) for everything else. It fails with a
    clear message instead of swapping.
 2. **One run at a time.** Runs are queued.
-3. **Container limits.** The app and its RE tools are capped at 3 GB of RAM and 4 CPUs, run at low CPU priority, and have no Linux capabilities.
+3. **Container limits.** The app is capped at 1 GB of RAM and 2 CPUs, the sandbox at 5 GB and 4 CPUs. Both run at low CPU priority with no Linux capabilities.
 4. **Ollama limits** (`host/50-rebench.conf`, applied with `./host/setup-host.sh`, which needs sudo once):
    - a 32 GB memory ceiling;
    - a CPU cap of 12 of 16 threads, at the lowest scheduling weight;
@@ -68,10 +86,14 @@ docker compose up -d --build
 ## Layout
 
 ```
-app/main.py      HTTP API, SSE live events, report export
-app/agent.py     agent loop, Ollama client, pre-flight memory check
-app/tools.py     RE tools + radare2 session pool
-app/db.py        SQLite schema
+app/main.py        HTTP API, SSE live events, downloads, report export
+app/agent.py       agent loop, Ollama client, pre-flight memory check
+app/tools.py       tool schemas the model sees + dispatch
+app/sandbox.py     app-side job client for the sandbox
+app/runner.py      sandbox entry point (job loop)
+app/tools_impl.py  tool implementations (run only in the sandbox)
+app/db.py          SQLite schema
+ghidra_scripts/    headless Ghidra decompile-all script
 app/static/      UI (plain HTML/CSS/JS, no build step)
 host/            Ollama resource limits (systemd drop-in)
 ```

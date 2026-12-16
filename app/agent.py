@@ -156,8 +156,11 @@ and you can only see them through your tools.
 
 Method:
 1. Orient first: list_files, then file_info on the relevant file.
-2. Investigate. For executables, 'decompile' (Ghidra) gives readable C; use r2 for disassembly, xrefs and \
-quick lookups. For firmware: binwalk_scan, entropy, extract, then list_files. For captures: pcap or sigrok. \
+2. Investigate. For executables, start with 'decompile' (Ghidra): list functions, then decompile the \
+interesting ones (main, anything named check/verify/auth/decrypt/key/license). Each decompiled function ends \
+with the actual bytes of the globals it uses, so read them there; for any other global use read_symbol. \
+Never guess file offsets to hexdump: follow symbols and references. Use r2 for disassembly and xrefs \
+('axt @ sym' to see who uses something). For firmware: binwalk_scan, entropy, extract, then list_files. For captures: pcap or sigrok. \
 Your context window is limited, so prefer targeted calls (strings with grep, one function at a time) over \
 dumping everything.
 3. NEVER do byte arithmetic, XOR, decoding, checksums or base conversions in your head: use the python tool. \

@@ -257,7 +257,7 @@ def t_find_crypto(pid, a, out, work):
 # ---------------------------------------------------------------- radare2
 
 R2_ALLOWED = re.compile(
-    r"^(i[a-zA-Z]*|afl[a-z]*|afi[a-z]*|pdf[a-z]*|pdc|pd[a-z]?|pi[a-z]?|px[a-z]?|ps[a-z]?|"
+    r"^(i[a-zA-Z]*|afl[a-z]*|afi[a-z]*|pdf[a-z]*|pdc|pd[a-z]?|pD|pi[a-z]?|px[a-z]?|ps[a-z]?|"
     r"axt[a-z]?|axf[a-z]?|/[a-zA-Z]*|f[sl]?|\?v|s|agc|agf|afv[a-z]?|afb|pz|pcs|pcp)(\s|$)")
 R2_FORBIDDEN = set("!`|><$#")
 
@@ -316,7 +316,81 @@ class R2Pool:
             raise ToolError(f"radare2 timed out after {timeout}s; session reset")
 
 
+    def raw(self, path: Path, fn, arch=None, bits=None, base=None, timeout=180):
+        """Run fn(r2) against the cached session (internal use, no command allowlist)."""
+        def work():
+            with self.lock:
+                return fn(self._open(path, arch, bits, base))
+        fut = self.pool.submit(work)
+        try:
+            return fut.result(timeout=timeout)
+        except FutTimeout:
+            raise ToolError(f"radare2 timed out after {timeout}s")
+
+
 R2 = R2Pool()
+
+
+def _parse_addr(s) -> int | None:
+    try:
+        return int(str(s), 16) if str(s).lower().startswith("0x") else int(str(s))
+    except (TypeError, ValueError):
+        return None
+
+
+def t_read_symbol(pid, a, out, work):
+    """Bytes of a global variable/array by symbol name or address, sized from the symbol table."""
+    p = resolve(pid, a["path"])
+    want = str(a.get("name") or "").strip()
+    if not want:
+        raise ToolError("name is required (a symbol like 'secret' or an address like 0x2040)")
+    maxlen = clamp(a.get("max_bytes"), 1, 4096, 256)
+
+    def work(r):
+        syms = r.cmdj("isj") or []
+        addr = _parse_addr(want)
+        match = None
+        if addr is not None:
+            for s in syms:
+                if s.get("size") and s["vaddr"] <= addr < s["vaddr"] + s["size"]:
+                    match = s
+                    break
+        else:
+            wl = want.lower()
+            exact = [s for s in syms if wl in (s.get("name", "").lower(), s.get("realname", "").lower(),
+                                               s.get("name", "").lower().split(".")[-1])]
+            part = [s for s in syms if wl in s.get("name", "").lower()]
+            cands = exact or part
+            if len(cands) > 1 and not exact:
+                return "several symbols match; be specific:\n" + "\n".join(
+                    f"  {s.get('name')} @ 0x{s['vaddr']:x} size {s.get('size')} {s.get('type')}" for s in cands[:30])
+            match = cands[0] if cands else None
+            if match is None:
+                fl = r.cmdj("fj") or []
+                hits = [f for f in fl if wl in f.get("name", "").lower()]
+                if hits:
+                    match = {"name": hits[0]["name"], "vaddr": hits[0]["offset"], "size": hits[0].get("size") or 32,
+                             "type": "flag"}
+        if match is None and addr is None:
+            raise ToolError(f"no symbol named '{want}' (try r2 'is' to list symbols)")
+        if match is None:
+            start, size, label = addr, 32, f"0x{addr:x} (no symbol covers it; first 32 bytes)"
+        else:
+            start = addr if addr is not None else match["vaddr"]
+            size = (match["vaddr"] + (match.get("size") or 32)) - start
+            label = (f"{match.get('name')} @ 0x{match['vaddr']:x}, size {match.get('size')} "
+                     f"({match.get('type')}, {match.get('bind', '')})")
+        n = max(1, min(size, maxlen))
+        hx = (r.cmd(f"p8 {n} @ {start}") or "").strip()
+        data = bytes.fromhex(hx) if hx else b""
+        lines = [label, f"bytes at 0x{start:x} ({len(data)} of {size}):", hexrows(data, start)]
+        if data and all(32 <= b < 127 or b in (9, 10, 13) for b in data.rstrip(b"\0")) and data.rstrip(b"\0"):
+            lines.append(f"as text: {data.rstrip(bytes([0])).decode('ascii', 'replace')!r}")
+        if size > n:
+            lines.append(f"[{size - n} more bytes; raise max_bytes]")
+        return "\n".join(lines)
+
+    return R2.raw(p, work, a.get("arch"), a.get("bits"), a.get("base_address"))
 
 
 def t_r2(pid, a, out, work):
@@ -325,10 +399,55 @@ def t_r2(pid, a, out, work):
 
 # ---------------------------------------------------------------- Ghidra decompiler
 
+DATA_LINE = re.compile(r"^//   (\S+) @ 0x([0-9a-fA-F]+) \((\d+) bytes; [^)]*\): ([0-9a-f ]+?)  \|.*$")
+
+
+def _fix_data_sizes(p: Path, section: str, header: str, a: dict) -> str:
+    """Ghidra often doesn't know a global's size. The binary's symbol table usually does:
+    trim each referenced-data line to the exact object, and drop references that just point
+    inside an object already listed (e.g. secret+1 from an indexed loop)."""
+    if "---- global data referenced" not in section:
+        return section
+    try:
+        syms, info = R2.raw(p, lambda r: (r.cmdj("isj") or [], r.cmdj("ij") or {}),
+                            a.get("arch"), a.get("bits"), a.get("base_address"), timeout=60)
+        gbase = int(re.search(r"base: ([0-9a-fA-F]+)", header).group(1), 16)
+        delta = gbase - int(info.get("bin", {}).get("baddr", 0))
+    except Exception:
+        return section
+    sized = [s for s in syms if s.get("size") and s.get("type") in ("OBJ", "OBJECT", "NOTYPE", None)]
+    shown_ranges, out = [], []
+    for line in section.splitlines():
+        m = DATA_LINE.match(line)
+        if not m:
+            out.append(line)
+            continue
+        name, gaddr, hexs = m.group(1), int(m.group(2), 16), m.group(4).split()
+        raddr = gaddr - delta
+        if any(lo <= gaddr < hi for lo, hi in shown_ranges):
+            continue  # element of an object already shown
+        sym = next((s for s in sized if s["vaddr"] <= raddr < s["vaddr"] + s["size"]), None)
+        if sym is None:
+            out.append(line)
+            continue
+        if sym["vaddr"] != raddr:
+            out.append(f"{line}  [inside {sym.get('name')}+{raddr - sym['vaddr']}]")
+            continue
+        size = sym["size"]
+        shown_ranges.append((gaddr, gaddr + size))
+        b = bytes(int(h, 16) for h in hexs[:size])
+        asc = "".join(chr(x) if 32 <= x < 127 else "." for x in b)
+        more = "" if size <= len(hexs) else f"  (first {len(hexs)} of {size} shown; use read_symbol for all)"
+        out.append(f"//   {name} @ 0x{gaddr:x} ({size} bytes, exact size from symbol table): "
+                   f"{' '.join(hexs[:size])}  |{asc}|{more}")
+    return "\n".join(out)
+
+
 def t_decompile(pid, a, out, work):
     p = resolve(pid, a["path"])
     proc, base = a.get("processor"), a.get("base_address")
-    key = hashlib.sha256(f"{sha256(p)}|{proc}|{base}".encode()).hexdigest()[:24]
+    script = (Path(GHIDRA_SCRIPTS) / "DecompileDump.java").read_bytes()
+    key = hashlib.sha256(f"{sha256(p)}|{proc}|{base}|".encode() + script).hexdigest()[:24]
     GHIDRA_CACHE.mkdir(parents=True, exist_ok=True)
     dump = GHIDRA_CACHE / f"{key}.c"
     note = ""
@@ -374,7 +493,8 @@ def t_decompile(pid, a, out, work):
             hits.append(s)
     if not hits:
         raise ToolError(f"no function matching '{want}'. Call decompile without function to list them.")
-    return note + "\n".join(hits[:5]) + (f"\n[{len(hits) - 5} more matches not shown]" if len(hits) > 5 else "")
+    hits = [_fix_data_sizes(p, s, header, a) for s in hits[:5]]
+    return note + "\n".join(hits) + (f"\n[{len(hits) - 5} more matches not shown]" if len(hits) > 5 else "")
 
 # ---------------------------------------------------------------- firmware / archives
 
@@ -656,6 +776,7 @@ def t_gdb(pid, a, out, work):
 IMPL = {
     "file_info": t_file_info, "strings": t_strings, "hexdump": t_hexdump, "search": t_search,
     "entropy": t_entropy, "find_crypto": t_find_crypto, "r2": t_r2, "decompile": t_decompile,
+    "read_symbol": t_read_symbol,
     "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
     "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
 }
