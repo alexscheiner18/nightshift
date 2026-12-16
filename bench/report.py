@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Write bench/REPORT.md comparing the latest result file of each model.
-usage: bench/report.py"""
+"""Write bench/REPORT.md: for each model, the latest result of every case (a partial rerun, e.g.
+--cases implant,uart, replaces only those cases). usage: bench/report.py"""
 import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-latest = {}
-for f in sorted((HERE / "results").glob("*.json")):
-    d = json.loads(f.read_text())
-    latest[d["model"]] = (f.name, d)
-
 cases = [c["id"] for c in json.loads((HERE / "cases.json").read_text())]
+per_case, meta = {}, {}
+for f in sorted((HERE / "results").glob("*.json")):  # filenames start with a timestamp: oldest first
+    d = json.loads(f.read_text())
+    for r in d["results"]:
+        per_case.setdefault(d["model"], {})[r["case"]] = dict(r, file=f.name)
+    meta[d["model"]] = d
+latest = {}
+for model, rs in per_case.items():
+    files = sorted({r["file"] for r in rs.values()})
+    d = dict(meta[model], results=[rs[c] for c in cases if c in rs])
+    latest[model] = (", ".join(files), d)
 lines = ["# RE Bench results", ""]
 for model, (fname, d) in latest.items():
     rs = d["results"]

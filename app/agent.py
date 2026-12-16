@@ -17,7 +17,8 @@ import tools
 OLLAMA = os.environ.get("OLLAMA_URL", "http://host.docker.internal:11434")
 KEEP_ALIVE = os.environ.get("KEEP_ALIVE", "30m")
 NUM_THREAD = int(os.environ.get("NUM_THREAD", "8"))
-MAX_TURNS = int(os.environ.get("MAX_TURNS", "40"))
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "80"))
+MAX_GLITCHES = 3  # malformed model output (e.g. broken tool-call XML) retried per run
 VRAM_GB = float(os.environ.get("VRAM_GB", "12"))      # usable GPU memory across both cards
 RESERVE_GB = float(os.environ.get("RESERVE_GB", "6"))  # RAM always left for other services
 
@@ -42,6 +43,10 @@ class RunError(Exception):
 
 class Cancelled(Exception):
     pass
+
+
+class ModelGlitch(Exception):
+    """The model produced output Ollama couldn't parse; worth retrying the turn."""
 
 # ---------------------------------------------------------------- host + models
 
@@ -157,7 +162,11 @@ and you can only see them through your tools.
 Method:
 1. Orient first: list_files, then file_info on the relevant file.
 2. Investigate. For executables, start with 'decompile' (Ghidra): list functions, then decompile the \
-interesting ones (main, anything named check/verify/auth/decrypt/key/license). Each decompiled function ends \
+interesting ones (main, anything named check/verify/auth/decrypt/key/license). In a stripped binary, find \
+main via the entry point (decompile the entry function: the first argument to __libc_start_main is main) \
+and decompile it by address; decompile works on ANY code address. Recognise standard algorithms from their \
+shape (e.g. a 256-entry swap loop then a keystream XOR is RC4) and re-implement them in python with the \
+real key and data rather than reverse-engineering the optimised assembly. Each decompiled function ends \
 with the actual bytes of the globals it uses, so read them there; for any other global use read_symbol. \
 Never guess file offsets to hexdump: follow symbols and references. Use r2 for disassembly and xrefs \
 ('axt @ sym' to see who uses something). For firmware: binwalk_scan, entropy, extract, then list_files. For captures: pcap or sigrok. \
@@ -201,8 +210,8 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
             if not line.strip():
                 continue
             chunk = json.loads(line)
-            if "error" in chunk:
-                raise RunError(f"Ollama: {chunk['error']}")
+            if "error" in chunk:  # mid-stream: usually the model emitted a tool call Ollama can't parse
+                raise ModelGlitch(str(chunk["error"]))
             msg = chunk.get("message") or {}
             if msg.get("thinking") or msg.get("content") or msg.get("tool_calls"):
                 n += 1
@@ -218,6 +227,8 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
                 calls.extend(msg["tool_calls"])
             if chunk.get("done"):
                 final = chunk
+    if not final:
+        raise ModelGlitch("the model's output stream ended early")
     ctx_used = (final.get("prompt_eval_count") or 0) + (final.get("eval_count") or 0)
     pe_ms = (final.get("prompt_eval_duration") or 0) / 1e6
     ev_ms = (final.get("eval_duration") or 0) / 1e6
@@ -249,7 +260,7 @@ async def run_agent(run_id: int):
         await ensure_loaded(run_id, model, num_ctx)
         messages = [{"role": "system", "content": system_prompt(pid)},
                     {"role": "user", "content": run["prompt"]}]
-        wrap_up_sent, empty_nudges, gen_total = False, 0, 0
+        wrap_up_sent, empty_nudges, gen_total, glitches = False, 0, 0, 0
         for turn in range(MAX_TURNS):
             check_cancel(run_id)
             last = turn == MAX_TURNS - 1
@@ -261,7 +272,18 @@ async def run_agent(run_id: int):
                                  f"record_finding, then give your final answer."})
                 db.add_step(run_id, "status", f"Asked the model to wrap up ({why}).")
                 wrap_up_sent = True
-            res = await chat_turn(run_id, model, num_ctx, messages, use_tools=not last)
+            try:
+                res = await chat_turn(run_id, model, num_ctx, messages, use_tools=not last)
+            except ModelGlitch as g:
+                glitches += 1
+                if glitches > MAX_GLITCHES:
+                    raise RunError(f"Ollama: {g} (gave up after {MAX_GLITCHES} retries)")
+                db.add_step(run_id, "status", f"Model output was malformed ({str(g)[:150]}); retrying.")
+                messages.append({"role": "user", "content":
+                                 "[system] Your previous reply could not be parsed (malformed tool call). "
+                                 "Continue from where you were: make one tool call with valid JSON "
+                                 "arguments, or give your final answer."})
+                continue
             gen_total += res["stats"]["gen_tokens"] or 0
             db.ex("UPDATE runs SET ctx_used=?, gen_tokens=? WHERE id=?",
                   res["stats"]["ctx_used"], gen_total, run_id)

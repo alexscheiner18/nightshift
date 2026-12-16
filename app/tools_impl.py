@@ -256,10 +256,13 @@ def t_find_crypto(pid, a, out, work):
 
 # ---------------------------------------------------------------- radare2
 
+# Everything that only reads, or only changes r2's own in-memory analysis (af*, aa*, ax*), is fine:
+# cfg.sandbox=true already blocks files, network and shell inside r2.
 R2_ALLOWED = re.compile(
-    r"^(i[a-zA-Z]*|afl[a-z]*|afi[a-z]*|pdf[a-z]*|pdc|pd[a-z]?|pD|pi[a-z]?|px[a-z]?|ps[a-z]?|"
-    r"axt[a-z]?|axf[a-z]?|/[a-zA-Z]*|f[sl]?|\?v|s|agc|agf|afv[a-z]?|afb|pz|pcs|pcp)(\s|$)")
+    r"^(i[a-zA-Z]*|a[afxc][a-zA-Z]*|aa[a-zA-Z]*|ao[a-z]?|ag[a-z]*|p[a-zA-Z]*|/[a-zA-Z]*|f[a-z]*|"
+    r"\?v|\?|s[a-z]*|C[a-z]*|e\s+(asm|anal|bin)\.[\w.]+\s*=\s*\S+)(\s|$)")
 R2_FORBIDDEN = set("!`|><$#")
+R2_BLOCKED = re.compile(r"^pf\s*\.")  # persistent format definitions
 
 
 class R2Pool:
@@ -292,9 +295,14 @@ class R2Pool:
             raise ToolError("empty command")
         for c in parts:
             if R2_FORBIDDEN & set(c):
-                raise ToolError(f"character not allowed in '{c}' (no shell/pipes/redirects)")
-            if not R2_ALLOWED.match(c.split("@")[0].strip()):
-                raise ToolError(f"command '{c}' is not allowed (read-only analysis commands only)")
+                raise ToolError(f"character not allowed in '{c}': no shell pipes or redirects. To limit output "
+                                "use a count (pd 40 @ addr, px 128 @ addr); to filter use r2's own grep "
+                                "with ~ (afl~main, iz~http).")
+            head = c.split("@")[0].split("~")[0].strip()
+            if R2_BLOCKED.match(head) or not R2_ALLOWED.match(head):
+                raise ToolError(f"command '{c}' is not allowed. Allowed: i* (info), a* (analysis, e.g. "
+                                "'af @ addr' to define a function), p* (print/disassemble), / (search), "
+                                "ax*/axt/axf (xrefs), f* (flags), s, ?v. Writes and shell are blocked.")
 
         def work():
             with self.lock:
@@ -443,6 +451,28 @@ def _fix_data_sizes(p: Path, section: str, header: str, a: dict) -> str:
     return "\n".join(out)
 
 
+def _decompile_at(p: Path, key: str, gproj: Path, addr: str, work) -> str:
+    """Decompile the function at/containing an address, creating it if analysis missed it."""
+    cached = GHIDRA_CACHE / f"{key}.{addr.lower()}.c"
+    if not cached.exists():
+        if not (gproj / "p.gpr").exists():
+            raise ToolError("the Ghidra project for this file is gone; call decompile without function "
+                            "once to re-analyse, then retry")
+        tmp = Path(str(cached) + ".tmp")
+        cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless"), str(gproj), "p", "-process", p.name,
+               "-noanalysis", "-readOnly", "-scriptPath", GHIDRA_SCRIPTS,
+               "-postScript", "DecompileDump.java", str(tmp), addr]
+        rc, o, e = run(cmd, timeout=600, allow_fail=True, cwd=str(work))
+        if not tmp.exists() or tmp.stat().st_size == 0:
+            tail = "\n".join((o + e).splitlines()[-20:])
+            raise ToolError(f"Ghidra failed decompiling 0x{addr} (exit {rc}):\n{tail}")
+        tmp.rename(cached)
+    body = cached.read_text(errors="replace").split("\n", 1)[1]
+    if "// ==== NOFUNCTION" in body:
+        raise ToolError(body.strip().removeprefix("// ==== NOFUNCTION ").removesuffix(" ===="))
+    return body
+
+
 def t_decompile(pid, a, out, work):
     p = resolve(pid, a["path"])
     proc, base = a.get("processor"), a.get("base_address")
@@ -451,18 +481,17 @@ def t_decompile(pid, a, out, work):
     GHIDRA_CACHE.mkdir(parents=True, exist_ok=True)
     dump = GHIDRA_CACHE / f"{key}.c"
     note = ""
+    gproj = Path("/jobs/ghidra/projects") / key  # kept, so decompiling an address later skips analysis
     if not dump.exists():
-        gproj = Path("/jobs/ghidra/projects") / key
         shutil.rmtree(gproj, ignore_errors=True)
         gproj.mkdir(parents=True)
         cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless"), str(gproj), "p", "-import", str(p),
                "-scriptPath", GHIDRA_SCRIPTS, "-postScript", "DecompileDump.java", str(dump) + ".tmp",
-               "-deleteProject", "-max-cpu", "3", "-analysisTimeoutPerFile", "900"]
+               "-max-cpu", "3", "-analysisTimeoutPerFile", "900"]
         if proc:
             cmd += ["-processor", proc]
             cmd += ["-loader", "BinaryLoader"] + (["-loader-baseAddr", str(base)] if base else [])
         rc, o, e = run(cmd, timeout=1200, allow_fail=True, cwd=str(work))
-        shutil.rmtree(gproj, ignore_errors=True)
         tmp = Path(str(dump) + ".tmp")
         if not tmp.exists() or tmp.stat().st_size == 0:
             tail = "\n".join((o + e).splitlines()[-25:])
@@ -476,8 +505,15 @@ def t_decompile(pid, a, out, work):
     if not want:
         idx = [s.splitlines()[0].replace("// ==== FUNCTION ", "").replace(" ====", "")
                for s in funcs if " thunk" not in s.splitlines()[0]]
-        return (note + header.strip() + f"\n{len(idx)} functions (name @ address size). "
-                "Call decompile again with function=<name or address>.\n" + "\n".join(idx))
+        named = [i for i in idx if not i.startswith("FUN_")]
+        anon = sorted((i for i in idx if i.startswith("FUN_")),
+                      key=lambda i: -int(re.search(r"size=(\d+)", i).group(1)))
+        tip = ""
+        if any(i.startswith("main ") for i in named):
+            tip = "main was identified (for a stripped binary: via the entry point). "
+        return (note + header.strip() + f"\n{len(idx)} functions (name @ address size): named ones first, "
+                f"then unnamed FUN_ ones largest first. {tip}Call decompile again with "
+                "function=<name or address>.\n" + "\n".join(named + anon))
     w = want.lower().removeprefix("0x").lstrip("0")
     hits = []
     for s in funcs:
@@ -491,10 +527,16 @@ def t_decompile(pid, a, out, work):
             break
         if want.lower() in name:
             hits.append(s)
+    if not hits and re.fullmatch(r"(0x)?[0-9a-fA-F]{3,16}|(fcn|sub|fun)[._][0-9a-fA-F]+", want, re.I):
+        addr = re.sub(r"^(0x|fcn[._]|sub[._]|fun[._])", "", want, flags=re.I).lstrip("0") or "0"
+        hits = [_decompile_at(p, key, gproj, addr, work)]
+        header = text.split("\n", 1)[0]
     if not hits:
-        raise ToolError(f"no function matching '{want}'. Call decompile without function to list them.")
+        raise ToolError(f"no function named like '{want}'. Pass an address (e.g. 0x101080) to decompile "
+                        "code that has no function yet, or call decompile without function to list them.")
+    more = len(hits) - 5
     hits = [_fix_data_sizes(p, s, header, a) for s in hits[:5]]
-    return note + "\n".join(hits) + (f"\n[{len(hits) - 5} more matches not shown]" if len(hits) > 5 else "")
+    return note + "\n".join(hits) + (f"\n[{more} more matches not shown]" if more > 0 else "")
 
 # ---------------------------------------------------------------- firmware / archives
 
@@ -645,6 +687,55 @@ def t_pcap(pid, a, out, work):
     raise ToolError("mode must be summary, conversations, packets, detail, fields or follow")
 
 
+STD_BAUDS = [300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 28800, 38400, 57600, 76800, 115200,
+             230400, 250000, 460800, 500000, 921600, 1000000, 1500000, 2000000, 3000000]
+
+
+def _uart_auto(p: Path, a: dict) -> str:
+    """Raw 1-byte-per-sample dump -> measure the bit time on a channel, snap to a standard baud rate,
+    decode 8N1 and return the text. Does the fiddly part (baud detection) for the model."""
+    rate = int(a.get("samplerate") or 0)
+    if rate <= 0:
+        raise ToolError("uart_auto needs samplerate (samples per second of the capture, e.g. 1000000)")
+    ch = int(str(a.get("channel", 0)).lstrip("Dd") or 0)
+    data = p.read_bytes()
+    if p.suffix.lower() in (".sr", ".vcd", ".csv"):
+        raise ToolError("uart_auto reads raw one-byte-per-sample dumps; use mode decode for .sr/.vcd/.csv")
+    bits = bytes((b >> ch) & 1 for b in data)
+    runs, cur, n = [], bits[0], 0
+    for b in bits:
+        if b == cur:
+            n += 1
+        else:
+            runs.append(n)
+            cur, n = b, 1
+    runs = sorted(r for r in runs[1:] if r > 1)  # drop the leading idle and 1-sample glitches
+    if len(runs) < 20:
+        raise ToolError(f"channel {ch} has almost no transitions ({len(runs)}); try another channel")
+    bit = sum(runs[: max(5, len(runs) // 10)]) / max(5, len(runs) // 10)  # shortest pulses ≈ one bit
+    est = rate / bit
+    baud = min(STD_BAUDS, key=lambda s: abs(s - est) / s)
+    inv = sum(bits) < len(bits) / 2  # idle low means an inverted line
+    text = bytearray()
+    step, i, N = rate / baud, 0, len(bits)
+    idle = 0 if inv else 1
+    while i < N - int(10 * step):
+        if bits[i] != idle and (i == 0 or bits[i - 1] == idle):  # start bit edge
+            c = 0
+            for k in range(8):
+                s = bits[int(i + (1.5 + k) * step)]
+                c |= (s ^ inv) << k
+            text.append(c)
+            i = int(i + 9.5 * step)
+        else:
+            i += 1
+    out = text.decode("latin-1")
+    printable = sum(32 <= b < 127 or b in (9, 10, 13) for b in text) / max(len(text), 1)
+    return (f"channel D{ch}: shortest pulses ≈ {bit:.1f} samples -> {est:.0f} baud, snapped to {baud} "
+            f"(8N1{', inverted' if inv else ''}). {len(text)} bytes decoded, {printable:.0%} printable.\n"
+            f"--- decoded text ---\n{out}")
+
+
 def t_sigrok(pid, a, out, work):
     mode = a.get("mode", "decode")
     if mode == "list_decoders":
@@ -654,9 +745,18 @@ def t_sigrok(pid, a, out, work):
     if mode == "decoder_help":
         return sh(["sigrok-cli", "-P", a.get("decoder", "uart"), "--show"], timeout=60, allow_fail=True)
     p = str(resolve(pid, a["path"]))
+    if mode == "uart_auto":
+        return _uart_auto(Path(p), a)
     cmd = ["sigrok-cli", "-i", p]
-    if a.get("input_format"):
-        cmd += ["-I", a["input_format"]]
+    fmt = (a.get("input_format") or "").strip()
+    if fmt.startswith(("raw", "bin:")) or (not fmt and not p.lower().endswith((".sr", ".vcd", ".csv"))):
+        # raw dumps (1 sample per byte) are sigrok's 'binary' input; channels are named 0..7
+        rate = a.get("samplerate") or (re.search(r"samplerate=(\d+)", fmt) or [None, None])[1]
+        fmt = "binary:numchannels=8" + (f":samplerate={rate}" if rate else "")
+    if fmt:
+        cmd += ["-I", fmt]
+    if a.get("decoder"):
+        a["decoder"] = re.sub(r"=D(\d)\b", r"=\1", a["decoder"]) if fmt.startswith("binary") else a["decoder"]
     if mode == "show":
         return sh(cmd + ["--show"], timeout=120, allow_fail=True)
     if not a.get("decoder"):
@@ -667,6 +767,11 @@ def t_sigrok(pid, a, out, work):
     rc, o, e = run(cmd, timeout=600, allow_fail=True)
     if not o.strip():
         raise ToolError((e or "no output").strip()[-2000:])
+    hexes = re.findall(r"(?m)^[\w-]+: ([0-9A-Fa-f]{2})$", o)
+    if hexes and len(hexes) > 0.8 * len(o.splitlines()):  # byte-per-line decoder output: also show it as text
+        txt = bytes(int(h, 16) for h in hexes).decode("latin-1")
+        return f"{len(hexes)} bytes decoded. As text:\n{txt}\n--- raw decoder output (first 200 lines) ---\n" + \
+            "\n".join(o.splitlines()[:200])
     return o
 
 # ---------------------------------------------------------------- code execution (sandbox only)
@@ -765,6 +870,17 @@ def t_gdb(pid, a, out, work):
     for c in cmds:
         if c.strip().startswith(("shell", "!", "pipe", "|", "python", "source", "dump", "restore")):
             raise ToolError(f"gdb command not allowed: {c}")
+    if any("$base" in c for c in cmds):
+        # Stop at the first instruction, read where the binary got loaded, expose it as $base, then let
+        # the model's own run/start continue the same process (restarting would move the base again).
+        first_run = next((c.strip() for c in cmds if c.strip() and c.split()[0] in ("run", "r", "start")), "run")
+        gcmd += ["-ex", "starti " + first_run.partition(" ")[2], "-ex",
+                 "python m=[l.split()[0] for l in gdb.execute('info proc mappings',to_string=True)"
+                 f".splitlines() if l.strip().endswith('{exe}')]; gdb.execute('set $base='+m[0])",
+                 "-ex", "printf \"[$base = 0x%lx: load address of the binary]\\n\", $base"]
+        cmds = [("continue" if c.strip().split()[0] in ("run", "r", "start") else c)
+                for c in cmds if c.strip() and c.strip().split()[0] != "starti"]
+    for c in cmds:
         gcmd += ["-ex", c]
     gcmd += ["--args", str(exe)] + [str(x) for x in (a.get("args") or [])]
     t = clamp(a.get("timeout"), 1, 180, 60)

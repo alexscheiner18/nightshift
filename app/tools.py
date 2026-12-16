@@ -50,13 +50,15 @@ SCHEMAS = [
     _fn("r2", "Run read-only radare2 commands (analysis already done). Separate commands with ';'. Useful: "
         "'iI' info, 'ie' entry, 'iS' sections, 'ii' imports, 'iE' exports, 'iz' data strings, 'afl' functions, "
         "'pdf @ main' disassemble function, 'pdc @ fcn' rough pseudo-C, 'axt @ addr' xrefs to, 'axf @ addr' "
-        "xrefs from, 'px 64 @ addr' hex, 'pz @ addr' string at addr, '/ text' search, '/x 9090' hex search. "
+        "xrefs from, 'px 64 @ addr' hex, 'pz @ addr' string at addr, '/ text' search, '/x 9090' hex search, "
+        "'af @ addr' define a function, 'pd 40 @ addr' N instructions. Filter with ~ (afl~main), no pipes. "
         "For raw firmware blobs set arch (arm, mips, x86, ppc, riscv...), bits (16/32/64) and base_address.",
         {"path": P, "command": S, "arch": S, "bits": I,
          "base_address": {"type": "string", "description": "Load address for raw blobs, e.g. 0x08000000"}},
         ["path", "command"]),
     _fn("decompile", "Ghidra decompiler: real C-like pseudocode, far more readable than disassembly. Without "
-        "function: lists all functions. With function (name, part of a name, or address): returns its "
+        "function: lists all functions. With function (name, part of a name, or ANY code address, even one "
+        "with no function yet, e.g. main of a stripped binary found via the entry point): returns its "
         "decompiled C, followed by the actual bytes of every global variable/array the function references "
         "(so you can read keys, tables and secrets directly). The first call on a file runs full Ghidra analysis (can take 1-10 minutes); later calls "
         "are instant. For raw blobs give processor (Ghidra language id, e.g. 'ARM:LE:32:v7', "
@@ -94,11 +96,17 @@ SCHEMAS = [
          "filter": S, "fields": {"type": "array", "items": {"type": "string"}}, "stream": I,
          "protocol": {"type": "string", "enum": ["tcp", "udp"]}, "limit": I}, ["path"]),
     _fn("sigrok", "Decode logic-analyzer captures (UART, I2C, SPI, CAN, 1-Wire, JTAG, SWD, and 100+ more) with "
-        "sigrok. mode: decode (default), show (channels/samplerate of a capture), list_decoders, decoder_help. "
-        "decoder example: 'uart:rx=D0:baudrate=115200' or 'i2c:scl=D0:sda=D1'. For CSV input set "
-        "input_format like 'csv:samplerate=1000000'.",
-        {"path": P, "mode": {"type": "string", "enum": ["decode", "show", "list_decoders", "decoder_help"]},
-         "decoder": S, "input_format": S,
+        "sigrok. mode uart_auto: for a raw dump (one byte per sample) of a serial line with UNKNOWN baud rate, "
+        "measures the bit time, picks the baud rate and returns the decoded text: give samplerate and "
+        "channel; try this first for serial/debug-header captures. mode decode: any decoder, e.g. "
+        "'uart:rx=0:baudrate=115200' or 'i2c:scl=0:sda=1'; raw dumps are read automatically as sigrok "
+        "'binary' input (channels 0-7, pass samplerate). Other modes: show, list_decoders, decoder_help.",
+        {"path": P, "mode": {"type": "string",
+                             "enum": ["uart_auto", "decode", "show", "list_decoders", "decoder_help"]},
+         "decoder": S, "samplerate": I,
+         "channel": {"type": "integer", "description": "uart_auto: which bit of each sample byte (0-7)"},
+         "input_format": {"type": "string", "description": "Only for .sr/.vcd/csv special cases; raw dumps "
+                          "need nothing"},
          "annotations": {"type": "string", "description": "Optional, e.g. 'uart=rx-data'"}}),
     # ---- compute and run (isolated sandbox, no network)
     _fn("python", "Run a Python 3 script for exact computation: decoding/decrypting bytes, XOR, checksums, "
@@ -114,8 +122,10 @@ SCHEMAS = [
          "trace": {"type": "boolean"}, "timeout": I}, ["path"]),
     _fn("gdb", "Debug an x86-64 binary with gdb in batch mode (sandboxed). Give a list of gdb commands, e.g. "
         "['break *0x401136', 'run', 'info registers', 'x/16bx $rsp']. Program stdin comes from 'stdin' "
-        "(use 'run < input.txt'). Address randomization is on, so for PIE binaries break on a symbol "
-        "(e.g. 'break main') or use 'info proc mappings' after starting to find the load base.",
+        "(use 'run < input.txt'). Address randomization is on, so for PIE binaries write addresses relative "
+        "to $base, the load address: Ghidra address 0x1012ee (base 0x100000) or r2 address 0x12ee is "
+        "'break *($base+0x12ee)'. E.g. ['break *($base+0x12ee)', 'run', 'x/78bx $rsp+0x60', 'x/s $rdi']. "
+        "Useful to dump a buffer after the program decrypted it.",
         {"path": P, "commands": {"type": "array", "items": {"type": "string"}},
          "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "timeout": I}, ["path", "commands"]),
     # ---- bookkeeping
