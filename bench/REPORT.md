@@ -11,28 +11,34 @@ context 64K, GPU layers auto · `20261216-0558-qwen3.5_35b-a3b-q4_K_M.json, 2026
 | uart | PASS (done) | 1m34s | 5 | 0 | no | 26.3 | - |
 | dns | PASS (done) | 4m02s | 10 | 0 | no | 26.9 | - |
 
-## qwen3.8:27b-q4_K_M  (2/5 passed)
-context 32K, GPU layers 38 · `20261216-0840-qwen3.8_27b-q4_K_M.json`
+## qwen3.8:27b-q4_K_M  (5/5 passed)
+context 32K, GPU layers 38 · `20261216-0840-qwen3.8_27b-q4_K_M.json, 20261216-1638-qwen3.8_27b-q4_K_M.json, 20261216-1707-qwen3.8_27b-q4_K_M.json`
 
 | case | result | time | tool calls | errors | verified by running | avg tok/s | missing |
 |---|---|---|---|---|---|---|---|
 | license | PASS (done) | 30m38s | 17 | 2 | yes | 4.1 | - |
-| implant | FAIL (cancelled) | 60m01s | 32 | 9 | yes | 3.9 | update-check.invalid/api/v2/beacon, OPAL-7731 |
-| firmware | FAIL (cancelled) | 60m01s | 25 | 7 | no | 3.9 | Tw1light-Gate#9 |
-| uart | FAIL (failed) | 1m26s | 3 | 0 | no | 4.3 | tealCactus42 |
+| implant | PASS (done) | 75m15s | 18 | 3 | yes | 3.7 | - |
+| firmware | PASS (done) | 24m54s | 23 | 0 | yes | 3.9 | - |
+| uart | PASS (done) | 3m26s | 2 | 0 | no | 4.1 | - |
 | dns | PASS (done) | 9m25s | 7 | 0 | no | 3.9 | - |
 
-Errors:
-- implant: cancelled by user [bench timeout 3600s]
-- firmware: cancelled by user [bench timeout 3600s]
-- uart: Ollama: XML syntax error on line 8: unexpected EOF
+## qwen4:35b-a3b-q4_K_M  (5/5 passed)
+context 64K, GPU layers auto · `20261216-1733-qwen4_35b-a3b-q4_K_M.json`
+
+| case | result | time | tool calls | errors | verified by running | avg tok/s | missing |
+|---|---|---|---|---|---|---|---|
+| license | PASS (done) | 6m22s | 10 | 0 | yes | 19.7 | - |
+| implant | PASS (done) | 7m10s | 14 | 0 | yes | 18.7 | - |
+| firmware | PASS (done) | 6m16s | 16 | 0 | yes | 18.9 | - |
+| uart | PASS (done) | 1m32s | 5 | 1 | no | 19.7 | - |
+| dns | PASS (done) | 2m29s | 6 | 0 | no | 20.1 | - |
 
 ## Side by side
 
-| case | qwen3.5:35b-a3b-q4_K_M | qwen3.8:27b-q4_K_M |
-|---|---|---|
-| license | ✅ 12m | ✅ 30m |
-| implant | ✅ 29m | ❌ 60m |
-| firmware | ✅ 14m | ❌ 60m |
-| uart | ✅ 1m | ❌ 1m |
-| dns | ✅ 4m | ✅ 9m |
+| case | qwen3.5:35b-a3b-q4_K_M | qwen3.8:27b-q4_K_M | qwen4:35b-a3b-q4_K_M |
+|---|---|---|---|
+| license | ✅ 12m | ✅ 30m | ✅ 6m |
+| implant | ✅ 29m | ✅ 75m | ✅ 7m |
+| firmware | ✅ 14m | ✅ 24m | ✅ 6m |
+| uart | ✅ 1m | ✅ 3m | ✅ 1m |
+| dns | ✅ 4m | ✅ 9m | ✅ 2m |

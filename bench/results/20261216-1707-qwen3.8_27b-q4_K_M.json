@@ -1,0 +1,38 @@
+{
+  "model": "qwen3.8:27b-q4_K_M",
+  "ctx": 32768,
+  "gpu": 38,
+  "results": [
+    {
+      "case": "firmware",
+      "project": 23,
+      "run": 23,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 1494,
+      "tool_calls": 23,
+      "tool_errors": 0,
+      "tools_used": [
+        "binwalk_scan",
+        "decompile",
+        "entropy",
+        "extract",
+        "file_info",
+        "list_files",
+        "python",
+        "r2",
+        "read_symbol",
+        "record_finding",
+        "run",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 1,
+      "gen_tokens": 4890,
+      "ctx_used": 21967,
+      "avg_tps": 3.9
+    }
+  ]
+}
