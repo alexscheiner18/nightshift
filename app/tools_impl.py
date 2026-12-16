@@ -488,28 +488,37 @@ def _decompile_at(p: Path, key: str, gproj: Path, addr: str, work) -> str:
 def t_decompile(pid, a, out, work):
     p = resolve(pid, a["path"])
     proc, base = a.get("processor"), a.get("base_address")
+    pre = ""
+    with open(p, "rb") as fh:
+        magic = fh.read(4)
+    if (proc or base) and (magic == b"\x7fELF" or magic[:2] == b"MZ" or
+                           magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")):
+        # Executable formats carry their own architecture and load address; forcing a processor
+        # would load them as a raw blob (BinaryLoader) and lose all structure.
+        pre = "(processor/base_address ignored: this is an ELF/PE/Mach-O file, so Ghidra detects them itself)\n"
+        proc = base = None
     script = (Path(GHIDRA_SCRIPTS) / "DecompileDump.java").read_bytes()
     key = hashlib.sha256(f"{sha256(p)}|{proc}|{base}|".encode() + script).hexdigest()[:24]
     GHIDRA_CACHE.mkdir(parents=True, exist_ok=True)
     dump = GHIDRA_CACHE / f"{key}.c"
-    note = ""
+    note = pre
     gproj = Path("/jobs/ghidra/projects") / key  # kept, so decompiling an address later skips analysis
     if not dump.exists():
         shutil.rmtree(gproj, ignore_errors=True)
         gproj.mkdir(parents=True)
         cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless"), str(gproj), "p", "-import", str(p),
                "-scriptPath", GHIDRA_SCRIPTS, "-postScript", "DecompileDump.java", str(dump) + ".tmp",
-               "-max-cpu", "3", "-analysisTimeoutPerFile", "900"]
+               "-max-cpu", "3", "-analysisTimeoutPerFile", "1800"]
         if proc:
             cmd += ["-processor", proc]
             cmd += ["-loader", "BinaryLoader"] + (["-loader-baseAddr", str(base)] if base else [])
-        rc, o, e = run(cmd, timeout=1200, allow_fail=True, cwd=str(work))
+        rc, o, e = run(cmd, timeout=2400, allow_fail=True, cwd=str(work))
         tmp = Path(str(dump) + ".tmp")
         if not tmp.exists() or tmp.stat().st_size == 0:
             tail = "\n".join((o + e).splitlines()[-25:])
             raise ToolError(f"Ghidra failed (exit {rc}). Last log lines:\n{tail}")
         tmp.rename(dump)
-        note = "(Ghidra analysis complete; later calls on this file are instant)\n"
+        note = pre + "(Ghidra analysis complete; later calls on this file are instant)\n"
     text = dump.read_text(errors="replace")
     sections = re.split(r"(?m)^(?=// ==== FUNCTION )", text)
     header, funcs = sections[0], sections[1:]

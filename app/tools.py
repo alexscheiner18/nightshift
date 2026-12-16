@@ -60,8 +60,8 @@ SCHEMAS = [
         "function: lists all functions. With function (name, part of a name, or ANY code address, even one "
         "with no function yet, e.g. main of a stripped binary found via the entry point): returns its "
         "decompiled C, followed by the actual bytes of every global variable/array the function references "
-        "(so you can read keys, tables and secrets directly). The first call on a file runs full Ghidra analysis (can take 1-10 minutes); later calls "
-        "are instant. For raw blobs give processor (Ghidra language id, e.g. 'ARM:LE:32:v7', "
+        "(so you can read keys, tables and secrets directly). The first call on a file runs full Ghidra analysis (can take 1-20 minutes for big static binaries); later calls "
+        "are instant. ONLY for raw blobs (not ELF/PE/Mach-O, which are detected automatically) give processor (Ghidra language id, e.g. 'ARM:LE:32:v7', "
         "'MIPS:BE:32:default', 'x86:LE:32:default') and base_address.",
         {"path": P, "function": S, "processor": S, "base_address": S}, ["path"]),
     _fn("read_symbol", "Read the bytes of a global variable/array/table by symbol name (e.g. 'secret', 'key', "
