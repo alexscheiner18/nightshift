@@ -101,10 +101,10 @@ async function renderHome() {
 
   const name = el("input", { type: "text", placeholder: "Project name (e.g. router firmware)", class: "grow" });
   const create = el("button", { text: "New project", onclick: async () => {
-    const def = mdl.models.find((m) => m.loaded) || mdl.models[0];
+    const def = mdl.models.find((m) => m.name === mdl.default_model) || mdl.models.find((m) => m.loaded) || mdl.models[0];
     try {
       const p = await api("POST", "/api/projects",
-        { name: name.value || "untitled", model: def ? def.name : null, num_ctx: 65536 });
+        { name: name.value || "untitled", model: def ? def.name : null, num_ctx: mdl.default_ctx || 131072 });
       location.hash = `#/p/${p.id}`;
     } catch (e) { alert(e.message); }
   } });
@@ -153,7 +153,7 @@ async function renderProject(pid, runId) {
             const v = e.target.value.trim();
             try { await api("PATCH", `/api/projects/${pid}`, { num_gpu: v === "" ? -1 : +v }); }
             catch (err) { alert(err.message); } } }))),
-    el("p", { class: "dim small", text: "Bigger context holds more, but every reply re-reads it: full 128K–256K can take many minutes per step on this server." }));
+    el("p", { class: "dim small", text: "Context is a ceiling: it costs nothing until a run fills it. 128K is the tested default; 256K only helps very long sessions." }));
 
   // --- files
   const fileList = el("div");

@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
 import time
@@ -21,6 +22,9 @@ import db
 STATIC = Path(__file__).parent / "static"
 MAX_UPLOAD = 1024 * 1024 * 1024  # 1 GiB
 CTX_CHOICES = [16384, 32768, 65536, 131072, 262144]
+# Defaults for new projects. 128K: as reliable as 256K on the hard benchmark, gives up sooner when lost.
+DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "qwen4:35b-a3b-q4_K_M")
+DEFAULT_CTX = int(os.environ.get("DEFAULT_CTX", "131072"))
 
 
 @asynccontextmanager
@@ -92,7 +96,9 @@ async def tool_check():
 @app.get("/api/models")
 async def models():
     try:
-        return {"models": await agent.list_models(), "ctx_choices": CTX_CHOICES}
+        ms = await agent.list_models()
+        default = DEFAULT_MODEL if any(m["name"] == DEFAULT_MODEL for m in ms) else None
+        return {"models": ms, "ctx_choices": CTX_CHOICES, "default_model": default, "default_ctx": DEFAULT_CTX}
     except Exception as e:
         raise HTTPException(502, f"Ollama unreachable: {e}")
 
@@ -101,7 +107,7 @@ async def models():
 class NewProject(BaseModel):
     name: str
     model: str | None = None
-    num_ctx: int = 65536
+    num_ctx: int = DEFAULT_CTX
 
 
 class PatchProject(BaseModel):
@@ -125,7 +131,7 @@ def create_project(body: NewProject):
     if body.num_ctx not in CTX_CHOICES:
         raise HTTPException(400, "bad context size")
     pid = db.ex("INSERT INTO projects(name,created,model,num_ctx) VALUES(?,?,?,?)",
-                body.name.strip()[:100] or "untitled", time.time(), body.model, body.num_ctx)
+                body.name.strip()[:100] or "untitled", time.time(), body.model or DEFAULT_MODEL, body.num_ctx)
     return db.one("SELECT * FROM projects WHERE id=?", pid)
 
 
