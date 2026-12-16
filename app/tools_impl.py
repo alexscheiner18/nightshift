@@ -353,10 +353,21 @@ def t_read_symbol(pid, a, out, work):
     if not want:
         raise ToolError("name is required (a symbol like 'secret' or an address like 0x2040)")
     maxlen = clamp(a.get("max_bytes"), 1, 4096, 256)
+    g = re.fullmatch(r"&?(?:DAT|PTR_DAT|PTR|BYTE|WORD|DWORD|QWORD|UNK|s)_([0-9a-fA-F]{4,16})", want)
+    if g:  # a Ghidra auto-name is just an address
+        want = "0x" + g.group(1)
 
     def work(r):
         syms = r.cmdj("isj") or []
         addr = _parse_addr(want)
+        note = ""
+        if addr is not None:
+            secs = [(s["vaddr"], s["vaddr"] + s.get("vsize", s.get("size", 0))) for s in (r.cmdj("iSj") or [])
+                    if s.get("vaddr")]
+            inside = lambda x: any(lo <= x < hi for lo, hi in secs)
+            if secs and not inside(addr) and addr >= 0x100000 and inside(addr - 0x100000):
+                note = f"(0x{addr:x} is a Ghidra address; this PIE is loaded at 0 here, so read 0x{addr - 0x100000:x})\n"
+                addr -= 0x100000
         match = None
         if addr is not None:
             for s in syms:
@@ -382,7 +393,8 @@ def t_read_symbol(pid, a, out, work):
         if match is None and addr is None:
             raise ToolError(f"no symbol named '{want}' (try r2 'is' to list symbols)")
         if match is None:
-            start, size, label = addr, 32, f"0x{addr:x} (no symbol covers it; first 32 bytes)"
+            size = int(a["max_bytes"]) if a.get("max_bytes") else 32
+            start, label = addr, f"0x{addr:x} (no symbol covers it; showing {min(size, maxlen)} bytes, set max_bytes for more)"
         else:
             start = addr if addr is not None else match["vaddr"]
             size = (match["vaddr"] + (match.get("size") or 32)) - start
@@ -396,7 +408,7 @@ def t_read_symbol(pid, a, out, work):
             lines.append(f"as text: {data.rstrip(bytes([0])).decode('ascii', 'replace')!r}")
         if size > n:
             lines.append(f"[{size - n} more bytes; raise max_bytes]")
-        return "\n".join(lines)
+        return note + "\n".join(lines)
 
     return R2.raw(p, work, a.get("arch"), a.get("bits"), a.get("base_address"))
 

@@ -1,0 +1,92 @@
+{
+  "model": "qwen3.5:35b-a3b-q4_K_M",
+  "ctx": 65536,
+  "gpu": null,
+  "results": [
+    {
+      "case": "implant",
+      "project": 17,
+      "run": 17,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 1781,
+      "tool_calls": 53,
+      "tool_errors": 3,
+      "tools_used": [
+        "decompile",
+        "file_info",
+        "gdb",
+        "get_output",
+        "hexdump",
+        "list_files",
+        "python",
+        "r2",
+        "read_symbol",
+        "record_finding",
+        "run",
+        "search",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 2,
+      "gen_tokens": 22019,
+      "ctx_used": 53859,
+      "avg_tps": 22.5
+    },
+    {
+      "case": "firmware",
+      "project": 18,
+      "run": 18,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 868,
+      "tool_calls": 22,
+      "tool_errors": 1,
+      "tools_used": [
+        "binwalk_scan",
+        "decompile",
+        "extract",
+        "file_info",
+        "list_files",
+        "python",
+        "r2",
+        "read_symbol",
+        "record_finding",
+        "run",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 1,
+      "gen_tokens": 4440,
+      "ctx_used": 18715,
+      "avg_tps": 25.8
+    },
+    {
+      "case": "uart",
+      "project": 19,
+      "run": 19,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 94,
+      "tool_calls": 5,
+      "tool_errors": 0,
+      "tools_used": [
+        "file_info",
+        "list_files",
+        "record_finding",
+        "sigrok"
+      ],
+      "verified_by_running": false,
+      "findings": 2,
+      "gen_tokens": 1747,
+      "ctx_used": 6689,
+      "avg_tps": 26.3
+    }
+  ]
+}
