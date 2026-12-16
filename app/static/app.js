@@ -1,0 +1,360 @@
+// RE Bench UI. Plain JS, no build step.
+// All server/tool text is inserted with textContent only: analyzed files are untrusted.
+"use strict";
+
+const $ = (s) => document.querySelector(s);
+const view = $("#view");
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
+  return e;
+}
+
+async function api(method, path, body, isForm) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    if (isForm) opts.body = body;
+    else { opts.body = JSON.stringify(body); opts.headers["Content-Type"] = "application/json"; }
+  }
+  const r = await fetch(path, opts);
+  if (!r.ok) {
+    let msg = r.status + " " + r.statusText;
+    try { const j = await r.json(); msg = j.detail || msg; } catch {}
+    throw new Error(msg);
+  }
+  const ct = r.headers.get("content-type") || "";
+  return ct.includes("json") ? r.json() : r.text();
+}
+
+const gb = (n) => (n == null ? "?" : (n / 1e9).toFixed(1) + " GB");
+const kctx = (n) => Math.round(n / 1024) + "K";
+const ago = (t) => {
+  const s = Math.max(0, Date.now() / 1000 - t);
+  if (s < 60) return Math.round(s) + "s ago";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  if (s < 86400) return Math.round(s / 3600) + "h ago";
+  return Math.round(s / 86400) + "d ago";
+};
+const dur = (s) => (s < 60 ? Math.round(s) + "s" : Math.floor(s / 60) + "m " + Math.round(s % 60) + "s");
+
+function showModal(title, text) {
+  $("#modal-title").textContent = title;
+  $("#modal-body").textContent = text;
+  $("#modal").showModal();
+}
+$("#modal-close").onclick = () => $("#modal").close();
+async function showStep(sid) {
+  showModal("step " + sid, "loading…");
+  try { $("#modal-body").textContent = await api("GET", `/api/steps/${sid}/full`); }
+  catch (e) { $("#modal-body").textContent = "Error: " + e.message; }
+}
+
+// ------------------------------------------------------------------ host bar
+async function pollHost() {
+  const bar = $("#hostbar");
+  try {
+    const h = await api("GET", "/api/host");
+    bar.replaceChildren(...[
+      el("div", {}, "RAM free ", el("b", { text: gb(h.mem_available) }), " / " + gb(h.mem_total)),
+      h.ollama
+        ? el("div", {}, h.loaded.length
+            ? ["loaded: ", el("b", { text: h.loaded.map((m) => m.name).join(", ") })]
+            : "no model loaded")
+        : el("div", { class: "bad", text: "Ollama unreachable" }),
+      h.sandbox ? null : el("div", { class: "bad", text: "sandbox down" })].filter(Boolean));
+  } catch { bar.replaceChildren(el("span", { class: "bad", text: "server unreachable" })); }
+}
+pollHost();
+setInterval(pollHost, 5000);
+
+// ------------------------------------------------------------------ router
+let cleanup = [];
+function route() {
+  cleanup.forEach((f) => f()); cleanup = [];
+  const m = location.hash.match(/^#\/p\/(\d+)(?:\/r\/(\d+))?/);
+  if (m) renderProject(+m[1], m[2] ? +m[2] : null);
+  else renderHome();
+}
+window.addEventListener("hashchange", route);
+
+let MODELS = null;
+async function models() {
+  if (!MODELS) MODELS = await api("GET", "/api/models");
+  return MODELS;
+}
+
+// ------------------------------------------------------------------ home
+async function renderHome() {
+  view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
+  let projects, mdl;
+  try { [projects, mdl] = await Promise.all([api("GET", "/api/projects"), models()]); }
+  catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+
+  const name = el("input", { type: "text", placeholder: "Project name (e.g. router firmware)", class: "grow" });
+  const create = el("button", { text: "New project", onclick: async () => {
+    const def = mdl.models.find((m) => m.loaded) || mdl.models[0];
+    try {
+      const p = await api("POST", "/api/projects",
+        { name: name.value || "untitled", model: def ? def.name : null, num_ctx: 65536 });
+      location.hash = `#/p/${p.id}`;
+    } catch (e) { alert(e.message); }
+  } });
+  name.addEventListener("keydown", (e) => e.key === "Enter" && create.click());
+
+  view.replaceChildren(
+    el("div", { class: "card" }, el("h2", { text: "New project" }), el("div", { class: "row" }, name, create)),
+    el("div", { class: "card" }, el("h2", { text: "Projects" }),
+      projects.length
+        ? el("div", { class: "plist" }, projects.map((p) =>
+            el("a", { href: `#/p/${p.id}` },
+              el("div", { class: "row" },
+                el("strong", { class: "grow", text: p.name }),
+                p.last_status && el("span", { class: "pill " + p.last_status, text: p.last_status })),
+              el("div", { class: "dim small",
+                text: `${p.n_files} file(s) · ${p.n_findings} finding(s) · ${p.model || "no model"} · ${kctx(p.num_ctx)} · ${ago(p.created)}` }))))
+        : el("p", { class: "dim", text: "No projects yet." })));
+}
+
+// ------------------------------------------------------------------ project
+async function renderProject(pid, runId) {
+  view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
+  let p, mdl;
+  try { [p, mdl] = await Promise.all([api("GET", `/api/projects/${pid}`), models()]); }
+  catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+
+  // --- settings
+  const modelSel = el("select", { onchange: async () => {
+    await api("PATCH", `/api/projects/${pid}`, { model: modelSel.value }); } },
+    mdl.models.map((m) => el("option", { value: m.name, selected: m.name === p.model,
+      text: `${m.name} (${gb(m.size)}${m.loaded ? ", loaded" : ""})` })));
+  if (!p.model && mdl.models.length) modelSel.dispatchEvent(new Event("change"));
+  const ctxSel = el("select", { onchange: async () => {
+    await api("PATCH", `/api/projects/${pid}`, { num_ctx: +ctxSel.value }); } },
+    mdl.ctx_choices.map((c) => el("option", { value: c, selected: c === p.num_ctx, text: kctx(c) + " context" })));
+
+  const settings = el("div", { class: "card" },
+    el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" }), el("span", { class: "grow" }),
+      el("a", { href: `/api/projects/${pid}/report.md`, text: "Export report" })),
+    el("h1", { style: "font-size:20px;margin:10px 0", text: p.name }),
+    el("div", { class: "row" }, modelSel, ctxSel,
+      el("label", { class: "dim small", title: "How many model layers to put on the GPUs. Blank = let Ollama decide. Higher is faster until the cards run out of memory." },
+        "GPU layers ",
+        el("input", { type: "number", min: 0, max: 999, placeholder: "auto", value: p.num_gpu ?? "",
+          style: "width:5.5em", onchange: async (e) => {
+            const v = e.target.value.trim();
+            try { await api("PATCH", `/api/projects/${pid}`, { num_gpu: v === "" ? -1 : +v }); }
+            catch (err) { alert(err.message); } } }))),
+    el("p", { class: "dim small", text: "Bigger context holds more, but every reply re-reads it: full 128K–256K can take many minutes per step on this server." }));
+
+  // --- files
+  const fileList = el("div");
+  const size = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB");
+  async function drawFiles() {
+    let t;
+    try { t = await api("GET", `/api/projects/${pid}/tree`); }
+    catch (e) { fileList.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+    if (!t.length) {
+      fileList.replaceChildren(el("p", { class: "dim", text: "No files yet. Upload a binary, firmware image, capture or APK." }));
+      return;
+    }
+    const uploads = t.filter((f) => f.upload_id), made = t.filter((f) => !f.upload_id);
+    const row = (f) => el("div", { class: "file" },
+      el("a", { class: "grow mono", href: `/api/projects/${pid}/raw?path=${encodeURIComponent(f.path)}`,
+        text: f.path, title: "Download" }),
+      el("span", { class: "dim small", text: size(f.size) }),
+      f.upload_id && el("button", { class: "danger", text: "×", title: "Remove", onclick: async () => {
+        if (!confirm(`Remove ${f.path}?`)) return;
+        await api("DELETE", `/api/projects/${pid}/files/${f.upload_id}`); refresh(); } }));
+    fileList.replaceChildren(...uploads.map(row),
+      made.length ? el("details", { style: "margin-top:8px" },
+        el("summary", { class: "dim small", text: `${made.length} extracted / generated file(s)` }),
+        made.slice(0, 500).map(row)) : "");
+  }
+  drawFiles();
+  const upMsg = el("span", { class: "dim small" });
+  const upInput = el("input", { type: "file", multiple: true, onchange: async () => {
+    for (const f of upInput.files) {
+      upMsg.textContent = `Uploading ${f.name}…`;
+      const fd = new FormData(); fd.append("file", f);
+      try { await api("POST", `/api/projects/${pid}/files`, fd, true); }
+      catch (e) { upMsg.textContent = "Upload failed: " + e.message; return; }
+    }
+    upMsg.textContent = ""; upInput.value = ""; refresh();
+  } });
+  const filesCard = el("div", { class: "card" }, el("h2", { text: "Files" }), fileList,
+    el("div", { class: "row", style: "margin-top:8px" }, upInput, upMsg));
+
+  // --- ask
+  const q = el("textarea", { placeholder: "Ask about these files, e.g. “What does this binary do, and how does it check the password?”" });
+  const askBtn = el("button", { text: "Ask", onclick: async () => {
+    if (!q.value.trim()) return;
+    askBtn.disabled = true;
+    try {
+      const r = await api("POST", `/api/projects/${pid}/runs`, { prompt: q.value });
+      q.value = ""; location.hash = `#/p/${pid}/r/${r.id}`;
+    } catch (e) { alert(e.message); }
+    askBtn.disabled = false;
+  } });
+  const askCard = el("div", { class: "card" }, el("h2", { text: "Ask" }), q,
+    el("div", { class: "row", style: "margin-top:8px" }, el("span", { class: "grow" }), askBtn));
+
+  // --- run view, findings, history
+  const runCard = el("div", { class: "card" });
+  const findCard = el("div", { class: "card" });
+  const histCard = el("div", { class: "card" });
+
+  function drawFindings(fs) {
+    findCard.replaceChildren(el("h2", { text: `Findings (${fs.length})` }),
+      fs.length ? fs.map((f) => el("div", { class: "finding" },
+        el("div", { class: "row" }, el("strong", { class: "grow", text: `#${f.id} ${f.title}` }),
+          el("span", { class: "pill " + f.confidence, text: f.confidence }),
+          el("button", { class: "danger", text: "×", title: "Delete finding", onclick: async () => {
+            if (!confirm("Delete this finding?")) return;
+            await api("DELETE", `/api/findings/${f.id}`); refresh(); } })),
+        el("div", { class: "detail", text: f.detail }),
+        el("div", { class: "evid" }, el("span", { class: "dim small", text: "evidence: " }),
+          f.evidence.map((sid) => el("a", { href: "javascript:void 0", text: `step ${sid}`,
+            onclick: () => showStep(sid) })))))
+      : el("p", { class: "dim", text: "No findings yet. Findings are only recorded with tool evidence." }));
+  }
+
+  function drawHistory(runs, sel) {
+    histCard.replaceChildren(el("h2", { text: "Questions" }),
+      runs.length ? el("div", { class: "runs" }, runs.map((r) =>
+        el("a", { href: `#/p/${pid}/r/${r.id}`, class: r.id === sel ? "sel" : null },
+          el("span", { class: "pill " + r.status, text: r.status }),
+          el("span", { class: "q", text: r.prompt }),
+          el("span", { class: "dim small", text: ago(r.created) }))))
+      : el("p", { class: "dim", text: "Nothing asked yet." }));
+  }
+
+  async function refresh() {
+    const np = await api("GET", `/api/projects/${pid}`);
+    drawFiles(); drawFindings(np.findings); drawHistory(np.runs, selected);
+  }
+
+  const selected = runId || (p.runs[0] && p.runs[0].id) || null;
+  drawFindings(p.findings);
+  drawHistory(p.runs, selected);
+  view.replaceChildren(settings, askCard, runCard, findCard, filesCard, histCard);
+  if (selected) showRun(runCard, selected, refresh);
+  else runCard.replaceChildren(el("h2", { text: "Run" }), el("p", { class: "dim", text: "Ask a question to start." }));
+}
+
+// ------------------------------------------------------------------ run view
+function argText(tool, a) {
+  if (!a) return "";
+  if (tool === "r2") return `${a.path}: ${a.command}`;
+  if (tool === "record_finding") return a.title || "";
+  return Object.entries(a).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" ");
+}
+
+function stepEl(s) {
+  const k = s.kind;
+  if (k === "status") return el("div", { class: "step status", text: "• " + s.content });
+  if (k === "error") return el("div", { class: "step error", text: "✖ " + s.content });
+  if (k === "answer") return el("div", { class: "step answer", text: s.content });
+  if (k === "assistant") return el("div", { class: "step assistant", text: s.content });
+  if (k === "thinking") {
+    const m = s.meta || {};
+    return el("div", { class: "step thinking" }, el("details", {},
+      el("summary", { text: `💭 Thinking (${s.content.length} chars${m.gen_tps ? ", " + m.gen_tps + " tok/s" : ""}${m.ctx_used ? ", context " + kctx(m.ctx_used) : ""})` }),
+      el("pre", { text: s.content })));
+  }
+  if (k === "tool_call") return el("div", { class: "step tool_call" },
+    el("div", { class: "tool" }, "⏳ ", el("span", { class: "name", text: s.tool }), " ", argText(s.tool, s.args)));
+  if (k === "tool_result" || k === "tool_error") {
+    const m = s.meta || {};
+    const more = s.full_len > (s.content || "").length;
+    return el("div", { class: "step " + k }, el("details", { open: k === "tool_error" || s.tool === "record_finding" },
+      el("summary", { class: "tool" }, k === "tool_error" ? "✖ " : "▸ ",
+        el("span", { class: "name", text: s.tool }), " ", argText(s.tool, s.args), " ",
+        el("span", { class: "sid", text: `[step ${s.id}] ${m.ms ?? "?"}ms · ${m.chars ?? 0} chars` })),
+      el("pre", { text: s.content || "" }),
+      more && el("a", { href: "javascript:void 0", class: "small", text: "Show full output",
+        onclick: () => showStep(s.id) })));
+  }
+  return el("div", { class: "step", text: `[${k}] ${s.content || ""}` });
+}
+
+async function showRun(card, rid, onEnd) {
+  let run;
+  try { run = await api("GET", `/api/runs/${rid}`); }
+  catch (e) { card.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+
+  const head = el("div", { class: "row" });
+  const liveBox = el("div");
+  const timeline = el("div");
+  let pending = null, lastId = 0, liveState = null, runState = run;
+
+  function drawHead() {
+    const r = runState;
+    const active = r.status === "queued" || r.status === "running";
+    head.replaceChildren(el("span", { class: "pill " + r.status, text: r.status }),
+      el("span", { class: "grow dim small",
+        text: `${run.model} · ${kctx(run.num_ctx)}${r.ctx_used ? " · used " + kctx(r.ctx_used) : ""}` +
+          (r.started ? " · " + dur((r.finished || Date.now() / 1000) - r.started) : "") }),
+      active && el("button", { class: "danger", text: "Cancel", onclick: async () => {
+        await api("POST", `/api/runs/${rid}/cancel`); } }));
+  }
+
+  function drawLive() {
+    const lv = liveState, r = runState;
+    if (!(r.status === "queued" || r.status === "running") || !lv) { liveBox.replaceChildren(); return; }
+    const used = lv.ctx_used || r.ctx_used || 0, total = lv.num_ctx || r.num_ctx;
+    const pct = total ? Math.min(100, (100 * used) / total) : 0;
+    const streamTxt = lv.phase === "thinking" ? lv.thinking : lv.phase === "writing" ? lv.text : "";
+    const since = lv.updated ? Date.now() / 1000 - lv.updated : 0;
+    const stream = el("div", { class: "stream", text: streamTxt ? streamTxt.slice(-1500) : "" });
+    liveBox.replaceChildren(el("div", { class: "live" },
+      el("div", { class: "row" },
+        el("span", { class: "phase", text: lv.phase || "working" }),
+        el("span", { class: "grow dim small mono", text: lv.detail || "" }),
+        lv.tps && el("span", { class: "dim small", text: lv.tps + " tok/s" })),
+      lv.phase === "reading context" && el("div", { class: "dim small",
+        text: `Model is reading ${kctx(used)}+ of context before replying${since > 5 ? ` (${Math.round(since)}s)` : ""}…` }),
+      el("div", { class: "ctxbar" + (pct > 80 ? " hot" : "") }, el("div", { style: `width:${pct}%` })),
+      el("div", { class: "dim small", text: `context ${kctx(used)} / ${kctx(total)}` }),
+      streamTxt && stream));
+    stream.scrollTop = stream.scrollHeight;
+  }
+
+  function add(s) {
+    if (s.id <= lastId) return; // EventSource reconnects can resend steps
+    lastId = s.id;
+    if (s.kind === "tool_call") { pending = stepEl(s); timeline.append(pending); return; }
+    if ((s.kind === "tool_result" || s.kind === "tool_error") && pending) { pending.remove(); pending = null; }
+    timeline.append(stepEl(s));
+  }
+
+  card.replaceChildren(el("h2", { text: "Run" }),
+    el("div", { class: "step", style: "white-space:pre-wrap;font-weight:600", text: "Q: " + run.prompt }),
+    head, liveBox, timeline);
+  run.steps.forEach(add);
+  drawHead();
+  if (run.error && !(run.steps || []).some((s) => s.kind === "error"))
+    timeline.append(el("div", { class: "step error", text: "✖ " + run.error }));
+
+  if (run.status === "queued" || run.status === "running") {
+    const es = new EventSource(`/api/runs/${rid}/events?after=${lastId}`);
+    const tick = setInterval(drawLive, 1000);
+    cleanup.push(() => { es.close(); clearInterval(tick); });
+    es.addEventListener("step", (e) => add(JSON.parse(e.data)));
+    es.addEventListener("state", (e) => {
+      const d = JSON.parse(e.data);
+      runState = d.run; liveState = d.live;
+      drawHead(); drawLive();
+    });
+    es.addEventListener("end", () => { es.close(); clearInterval(tick); drawLive(); onEnd(); });
+  }
+}
+
+route();

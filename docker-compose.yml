@@ -1,0 +1,60 @@
+services:
+  # Web UI + agent loop. The only container with network (it must reach Ollama).
+  rebench:
+    build: .
+    image: rebench:latest
+    container_name: rebench
+    restart: unless-stopped
+    ports:
+      - "8095:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      OLLAMA_URL: http://host.docker.internal:11434
+      NUM_THREAD: "8"      # CPU threads Ollama may use per request (16 on the box)
+      VRAM_GB: "12"        # usable GPU memory, RTX 2070 + P2000
+      RESERVE_GB: "6"      # RAM the pre-flight check always leaves for other services
+      KEEP_ALIVE: "30m"    # unload the model after 30 min idle
+    volumes:
+      - rebench-data:/data
+      - rebench-jobs:/jobs
+    mem_limit: 1g
+    cpus: 2
+    cpu_shares: 256
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Runs every RE tool (radare2, Ghidra, binwalk, tshark, sigrok, python, qemu, gdb...).
+  # No network at all, read-only root filesystem, read-only project files.
+  rebench-sandbox:
+    image: rebench:latest
+    container_name: rebench-sandbox
+    restart: unless-stopped
+    depends_on:
+      - rebench
+    command: ["python3", "/app/runner.py"]
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,exec
+    environment:
+      HOME: /jobs/home
+      JAVA_TOOL_OPTIONS: "-Djava.io.tmpdir=/tmp -Duser.home=/jobs/home"
+    volumes:
+      - rebench-data:/data:ro
+      - rebench-jobs:/jobs
+    mem_limit: 5g
+    cpus: 4
+    cpu_shares: 256
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  rebench-data:
+  rebench-jobs:

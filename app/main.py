@@ -1,0 +1,327 @@
+"""HTTP API + static UI."""
+import asyncio
+import hashlib
+import json
+import re
+import shutil
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import agent
+import db
+
+STATIC = Path(__file__).parent / "static"
+MAX_UPLOAD = 1024 * 1024 * 1024  # 1 GiB
+CTX_CHOICES = [16384, 32768, 65536, 131072, 262144]
+
+
+@asynccontextmanager
+async def lifespan(app):
+    # Runs that were in flight when the server stopped did not finish: say so.
+    db.ex("UPDATE runs SET status='failed', error='server restarted during run', finished=? "
+          "WHERE status IN ('queued','running')", time.time())
+    task = asyncio.create_task(agent.worker())
+    yield
+    task.cancel()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+def project_or_404(pid: int) -> dict:
+    p = db.one("SELECT * FROM projects WHERE id=?", pid)
+    if not p:
+        raise HTTPException(404, "project not found")
+    return p
+
+# ---------------------------------------------------------------- system
+
+@app.get("/api/host")
+async def host():
+    return await agent.host_status()
+
+
+@app.get("/api/models")
+async def models():
+    try:
+        return {"models": await agent.list_models(), "ctx_choices": CTX_CHOICES}
+    except Exception as e:
+        raise HTTPException(502, f"Ollama unreachable: {e}")
+
+# ---------------------------------------------------------------- projects
+
+class NewProject(BaseModel):
+    name: str
+    model: str | None = None
+    num_ctx: int = 65536
+
+
+class PatchProject(BaseModel):
+    name: str | None = None
+    model: str | None = None
+    num_ctx: int | None = None
+    num_gpu: int | None = None  # GPU layers; -1 = let Ollama decide
+
+
+@app.get("/api/projects")
+def projects():
+    return db.q("""SELECT p.*,
+        (SELECT count(*) FROM files f WHERE f.project_id=p.id) AS n_files,
+        (SELECT count(*) FROM findings x WHERE x.project_id=p.id) AS n_findings,
+        (SELECT status FROM runs r WHERE r.project_id=p.id ORDER BY id DESC LIMIT 1) AS last_status
+        FROM projects p ORDER BY p.id DESC""")
+
+
+@app.post("/api/projects")
+def create_project(body: NewProject):
+    if body.num_ctx not in CTX_CHOICES:
+        raise HTTPException(400, "bad context size")
+    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx) VALUES(?,?,?,?)",
+                body.name.strip()[:100] or "untitled", time.time(), body.model, body.num_ctx)
+    return db.one("SELECT * FROM projects WHERE id=?", pid)
+
+
+@app.get("/api/projects/{pid}")
+def get_project(pid: int):
+    p = project_or_404(pid)
+    p["files"] = db.q("SELECT * FROM files WHERE project_id=? ORDER BY id", pid)
+    p["runs"] = db.q("SELECT id,prompt,model,num_ctx,status,error,created,started,finished,ctx_used,"
+                     "gen_tokens FROM runs WHERE project_id=? ORDER BY id DESC", pid)
+    p["findings"] = findings(pid)
+    return p
+
+
+@app.patch("/api/projects/{pid}")
+def patch_project(pid: int, body: PatchProject):
+    project_or_404(pid)
+    if body.num_ctx is not None:
+        if body.num_ctx not in CTX_CHOICES:
+            raise HTTPException(400, "bad context size")
+        db.ex("UPDATE projects SET num_ctx=? WHERE id=?", body.num_ctx, pid)
+    if body.model is not None:
+        db.ex("UPDATE projects SET model=? WHERE id=?", body.model, pid)
+    if body.num_gpu is not None:
+        db.ex("UPDATE projects SET num_gpu=? WHERE id=?",
+              None if body.num_gpu < 0 else min(body.num_gpu, 999), pid)
+    if body.name:
+        db.ex("UPDATE projects SET name=? WHERE id=?", body.name.strip()[:100], pid)
+    return get_project(pid)
+
+
+@app.delete("/api/projects/{pid}")
+def delete_project(pid: int):
+    project_or_404(pid)
+    if db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
+        raise HTTPException(409, "a run is active in this project; cancel it first")
+    for t in ("findings", "files"):
+        db.ex(f"DELETE FROM {t} WHERE project_id=?", pid)
+    db.ex("DELETE FROM steps WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", pid)
+    db.ex("DELETE FROM runs WHERE project_id=?", pid)
+    db.ex("DELETE FROM projects WHERE id=?", pid)
+    shutil.rmtree(db.project_dir(pid), ignore_errors=True)
+    return {"ok": True}
+
+# ---------------------------------------------------------------- files
+
+def safe_name(name: str) -> str:
+    name = Path(name or "upload.bin").name
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", name).lstrip(".")
+    return name[:120] or "upload.bin"
+
+
+@app.post("/api/projects/{pid}/files")
+async def upload(pid: int, file: UploadFile):
+    project_or_404(pid)
+    d = db.project_dir(pid)
+    name = safe_name(file.filename)
+    stem, suf, i = Path(name).stem, Path(name).suffix, 1
+    while (d / name).exists():
+        name, i = f"{stem}-{i}{suf}", i + 1
+    h, size = hashlib.sha256(), 0
+    with open(d / name, "wb") as out:
+        while chunk := await file.read(1 << 20):
+            size += len(chunk)
+            if size > MAX_UPLOAD:
+                out.close()
+                (d / name).unlink(missing_ok=True)
+                raise HTTPException(413, "file larger than 1 GiB")
+            h.update(chunk)
+            out.write(chunk)
+    fid = db.ex("INSERT INTO files(project_id,name,size,sha256,created) VALUES(?,?,?,?,?)",
+                pid, name, size, h.hexdigest(), time.time())
+    return db.one("SELECT * FROM files WHERE id=?", fid)
+
+
+@app.get("/api/projects/{pid}/tree")
+def tree(pid: int):
+    project_or_404(pid)
+    base = db.project_dir(pid)
+    uploads = {f["name"]: f["id"] for f in db.q("SELECT id,name FROM files WHERE project_id=?", pid)}
+    out = []
+    for p in sorted(base.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(base).as_posix()
+            out.append({"path": rel, "size": p.stat().st_size, "upload_id": uploads.get(rel)})
+            if len(out) >= 2000:
+                break
+    return out
+
+
+@app.get("/api/projects/{pid}/raw")
+def raw(pid: int, path: str):
+    project_or_404(pid)
+    base = db.project_dir(pid).resolve()
+    p = (base / path.lstrip("/")).resolve()
+    if base not in p.parents or not p.is_file():
+        raise HTTPException(404, "file not found")
+    # Always a download, never rendered: these files are untrusted / model-generated.
+    return FileResponse(p, media_type="application/octet-stream", filename=p.name,
+                        headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.delete("/api/projects/{pid}/files/{fid}")
+def delete_file(pid: int, fid: int):
+    f = db.one("SELECT * FROM files WHERE id=? AND project_id=?", fid, pid)
+    if not f:
+        raise HTTPException(404, "file not found")
+    (db.project_dir(pid) / f["name"]).unlink(missing_ok=True)
+    db.ex("DELETE FROM files WHERE id=?", fid)
+    return {"ok": True}
+
+# ---------------------------------------------------------------- runs
+
+class NewRun(BaseModel):
+    prompt: str
+
+
+@app.post("/api/projects/{pid}/runs")
+async def create_run(pid: int, body: NewRun):
+    p = project_or_404(pid)
+    if not body.prompt.strip():
+        raise HTTPException(400, "empty question")
+    if not p["model"]:
+        raise HTTPException(400, "pick a model for this project first")
+    rid = db.ex("INSERT INTO runs(project_id,prompt,model,num_ctx,num_gpu,status,created) VALUES(?,?,?,?,?,?,?)",
+                pid, body.prompt.strip(), p["model"], p["num_ctx"], p.get("num_gpu"), "queued", time.time())
+    await agent.QUEUE.put(rid)
+    return {"id": rid}
+
+
+@app.post("/api/runs/{rid}/cancel")
+def cancel(rid: int):
+    r = db.one("SELECT status FROM runs WHERE id=?", rid)
+    if not r:
+        raise HTTPException(404)
+    if r["status"] in ("queued", "running"):
+        agent.CANCEL.add(rid)
+        if r["status"] == "queued":
+            db.ex("UPDATE runs SET status='cancelled', finished=? WHERE id=?", time.time(), rid)
+    return {"ok": True}
+
+
+@app.get("/api/runs/{rid}")
+def get_run(rid: int):
+    r = db.one("SELECT * FROM runs WHERE id=?", rid)
+    if not r:
+        raise HTTPException(404)
+    r["steps"] = db.steps_after(rid, 0)
+    return r
+
+
+@app.get("/api/steps/{sid}/full")
+def step_full(sid: int):
+    s = db.one("SELECT full, content FROM steps WHERE id=?", sid)
+    if not s:
+        raise HTTPException(404)
+    return PlainTextResponse(s["full"] if s["full"] is not None else s["content"] or "")
+
+
+@app.get("/api/runs/{rid}/events")
+async def events(rid: int, after: int = 0):
+    """Server-sent events: new steps + live state, until the run ends."""
+    if not db.one("SELECT id FROM runs WHERE id=?", rid):
+        raise HTTPException(404)
+
+    async def gen():
+        last, last_live = after, None
+        while True:
+            for s in db.steps_after(rid, last):
+                last = s["id"]
+                yield f"event: step\ndata: {json.dumps(s)}\n\n"
+            run = db.one("SELECT id,status,error,ctx_used,num_ctx,gen_tokens,started,finished "
+                          "FROM runs WHERE id=?", rid)
+            lv = agent.LIVE.get(rid)
+            if run["status"] == "queued":
+                ahead = db.one("SELECT count(*) AS n FROM runs WHERE status IN ('queued','running') "
+                               "AND id<?", rid)["n"]
+                lv = {"phase": "queued", "detail": f"{ahead} run(s) ahead"}
+            payload = json.dumps({"run": run, "live": lv})
+            if payload != last_live:
+                last_live = payload
+                yield f"event: state\ndata: {payload}\n\n"
+            if run["status"] not in ("queued", "running"):
+                yield "event: end\ndata: {}\n\n"
+                return
+            await asyncio.sleep(0.4)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+# ---------------------------------------------------------------- findings + report
+
+def findings(pid: int) -> list[dict]:
+    rows = db.q("SELECT * FROM findings WHERE project_id=? ORDER BY id", pid)
+    for f in rows:
+        f["evidence"] = json.loads(f["evidence"])
+    return rows
+
+
+@app.delete("/api/findings/{fid}")
+def delete_finding(fid: int):
+    db.ex("DELETE FROM findings WHERE id=?", fid)
+    return {"ok": True}
+
+
+@app.get("/api/projects/{pid}/report.md")
+def report(pid: int):
+    p = project_or_404(pid)
+    files = db.q("SELECT * FROM files WHERE project_id=? ORDER BY id", pid)
+    out = [f"# {p['name']}", "", "## Files", ""]
+    out += [f"- `{f['name']}` — {f['size']} bytes, sha256 `{f['sha256']}`" for f in files]
+    out += ["", "## Findings", ""]
+    for f in findings(pid):
+        out += [f"### #{f['id']} {f['title']}  ({f['confidence']} confidence)", "", f["detail"], "",
+                "Evidence:", ""]
+        for sid in f["evidence"]:
+            s = db.one("SELECT tool,args,full FROM steps WHERE id=?", sid)
+            if s:
+                args = json.loads(s["args"]) if s["args"] else {}
+                body = (s["full"] or "")[:1500]
+                out += [f"- step {sid}: `{s['tool']}` {json.dumps(args)}", "", "```", body, "```", ""]
+    out += ["## Questions asked", ""]
+    for r in db.q("SELECT * FROM runs WHERE project_id=? ORDER BY id", pid):
+        out += [f"### Run {r['id']} — {r['status']} ({r['model']}, {r['num_ctx'] // 1024}K)", "",
+                f"**Q:** {r['prompt']}", ""]
+        if r["answer"]:
+            out += [r["answer"], ""]
+        if r["error"]:
+            out += [f"_Error: {r['error']}_", ""]
+    md = "\n".join(out)
+    fname = re.sub(r"[^A-Za-z0-9_-]", "_", p["name"]) + "-report.md"
+    return PlainTextResponse(md, media_type="text/markdown",
+                             headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+# ---------------------------------------------------------------- UI
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html")

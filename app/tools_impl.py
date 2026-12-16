@@ -1,0 +1,661 @@
+"""RE tool implementations. These run ONLY inside the rebench-sandbox container
+(no network, read-only root fs, project files mounted read-only).
+
+Each tool gets: pid, args, out (a job-private dir that mirrors the project dir; files
+written there are copied into the project by the app afterwards), work (scratch)."""
+import hashlib
+import math
+import os
+import re
+import resource
+import shlex
+import shutil
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
+from pathlib import Path
+
+import r2pipe
+
+DATA = Path("/data/projects")
+GHIDRA_CACHE = Path("/jobs/ghidra/cache")
+GHIDRA_HOME = Path("/opt/ghidra")
+GHIDRA_SCRIPTS = "/opt/rebench/ghidra_scripts"
+
+
+class ToolError(Exception):
+    pass
+
+# ---------------------------------------------------------------- helpers
+
+def proj(pid: int) -> Path:
+    return DATA / str(pid)
+
+
+def resolve(pid: int, rel: str, must_exist=True) -> Path:
+    base = proj(pid).resolve()
+    p = (base / str(rel or "").lstrip("/")).resolve()
+    if p != base and base not in p.parents:
+        raise ToolError(f"path '{rel}' is outside the project")
+    if must_exist and not p.exists():
+        raise ToolError(f"no such file '{rel}' (call list_files)")
+    return p
+
+
+def rel(pid: int, p: Path) -> str:
+    return p.resolve().relative_to(proj(pid).resolve()).as_posix()
+
+
+def run(cmd: list[str], timeout=120, cwd=None, stdin: bytes | None = None, env=None,
+        allow_fail=False, limit_mem=None) -> tuple[int, str, str]:
+    def pre():
+        os.setsid()
+        if limit_mem:
+            resource.setrlimit(resource.RLIMIT_AS, (limit_mem, limit_mem))
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd, input=stdin,
+                           env=env, preexec_fn=pre)
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"").decode("utf-8", "replace")
+        raise ToolError(f"timed out after {timeout}s: {shlex.join(cmd)}\n{out[-4000:]}")
+    except FileNotFoundError:
+        raise ToolError(f"tool not installed: {cmd[0]}")
+    out = r.stdout.decode("utf-8", "replace")
+    err = r.stderr.decode("utf-8", "replace")
+    if r.returncode != 0 and not allow_fail and not out.strip():
+        raise ToolError((err.strip() or f"exit code {r.returncode}")[-4000:])
+    return r.returncode, out, err
+
+
+def sh(cmd, **kw) -> str:
+    return run(cmd, **kw)[1]
+
+
+def sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def filetype(p: Path) -> str:
+    return sh(["file", "-b", str(p)], timeout=15).strip()
+
+
+def iter_files(pid: int, path: str | None):
+    if path:
+        p = resolve(pid, path)
+        yield from ([p] if p.is_file() else [x for x in sorted(p.rglob("*")) if x.is_file()])
+    else:
+        yield from (x for x in sorted(proj(pid).rglob("*")) if x.is_file())
+
+
+def clamp(v, lo, hi, default):
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, v))
+
+# ---------------------------------------------------------------- identify / view
+
+def t_file_info(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    lines = [f"path: {a['path']}", f"size: {p.stat().st_size} bytes", f"sha256: {sha256(p)}",
+             f"type: {filetype(p)}"]
+    rc, info, _ = run(["rabin2", "-I", str(p)], timeout=30, allow_fail=True)
+    if rc == 0 and "arch" in info:
+        lines.append("--- binary info (rabin2 -I) ---\n" + info.strip())
+        libs = sh(["rabin2", "-l", str(p)], timeout=30, allow_fail=True).strip()
+        if libs:
+            lines.append("--- linked libraries ---\n" + libs)
+    rc, upx, _ = run(["upx", "-t", str(p)], timeout=30, allow_fail=True)
+    if rc == 0:
+        lines.append("--- packer --- UPX packed (use extract to unpack)")
+    return "\n".join(lines)
+
+
+def t_strings(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    enc = {"ascii": "s", "utf16le": "l", "utf16be": "b"}.get(a.get("encoding") or "ascii", "s")
+    n = clamp(a.get("min_len"), 3, 64, 6)
+    lines = sh(["strings", "-a", "-t", "x", "-e", enc, "-n", str(n), str(p)]).splitlines()
+    if a.get("grep"):
+        try:
+            rx = re.compile(a["grep"], re.I)
+        except re.error as e:
+            raise ToolError(f"bad regex: {e}")
+        lines = [l for l in lines if rx.search(l)]
+    off, lim = clamp(a.get("offset"), 0, 10**9, 0), clamp(a.get("limit"), 1, 500, 150)
+    page = lines[off:off + lim]
+    return f"{len(lines)} matching strings (showing {off}..{off + len(page)}; hex offset, string)\n" + "\n".join(page)
+
+
+def hexrows(data: bytes, base: int) -> str:
+    rows = []
+    for i in range(0, len(data), 16):
+        c = data[i:i + 16]
+        rows.append(f"{base + i:08x}  {' '.join(f'{b:02x}' for b in c):<47}  "
+                    + "".join(chr(b) if 32 <= b < 127 else "." for b in c))
+    return "\n".join(rows)
+
+
+def t_hexdump(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    off, ln = clamp(a.get("offset"), 0, 1 << 40, 0), clamp(a.get("length"), 1, 4096, 256)
+    with open(p, "rb") as f:
+        f.seek(off)
+        data = f.read(ln)
+    return hexrows(data, off) or "(no bytes at that offset)"
+
+
+def t_search(pid, a, out, work):
+    mode, pat = a.get("mode", "text"), a.get("pattern") or ""
+    if not pat:
+        raise ToolError("pattern is required")
+    try:
+        if mode == "hex":
+            needles = [bytes.fromhex(re.sub(r"[\s:]", "", pat))]
+        elif mode == "regex":
+            rx = re.compile(pat.encode(), re.S)
+        else:
+            needles = [pat.encode(), pat.encode("utf-16-le")]
+    except (ValueError, re.error) as e:
+        raise ToolError(f"bad pattern: {e}")
+    hits, limit = [], clamp(a.get("limit"), 1, 500, 100)
+    for f in iter_files(pid, a.get("path")):
+        if f.stat().st_size > 512 * 1024 * 1024:
+            continue
+        data = f.read_bytes()
+        found = ([(m.start(), m.end()) for m in rx.finditer(data)] if mode == "regex" else
+                 [(m.start(), m.start() + len(n)) for n in needles for m in re.finditer(re.escape(n), data)])
+        for s, e in sorted(found)[:limit]:
+            ctx = data[max(0, s - 8): e + 8]
+            asc = "".join(chr(b) if 32 <= b < 127 else "." for b in ctx)
+            hits.append(f"{rel(pid, f)} @ 0x{s:x}: {ctx.hex(' ')}  |{asc}|")
+        if len(hits) >= limit:
+            break
+    return f"{len(hits)} hit(s)\n" + "\n".join(hits[:limit]) if hits else "no matches"
+
+
+def t_entropy(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    size = p.stat().st_size
+    bs = clamp(a.get("block_size"), 256, 1 << 20, max(1024, min(65536, size // 256 or 1024)))
+    blocks = []
+    with open(p, "rb") as f:
+        off = 0
+        while chunk := f.read(bs):
+            counts = [0] * 256
+            for b in chunk:
+                counts[b] += 1
+            e = -sum(c / len(chunk) * math.log2(c / len(chunk)) for c in counts if c)
+            blocks.append((off, e))
+            off += len(chunk)
+
+    def cls(e):
+        return "empty/padding" if e < 1 else "code/data" if e < 6.0 else "dense data" if e < 7.2 else \
+            "COMPRESSED or ENCRYPTED"
+    regions, start = [], 0
+    for i in range(1, len(blocks) + 1):
+        if i == len(blocks) or cls(blocks[i][1]) != cls(blocks[start][1]):
+            es = [e for _, e in blocks[start:i]]
+            end = blocks[i][0] if i < len(blocks) else size
+            regions.append(f"0x{blocks[start][0]:08x}-0x{end:08x}  {cls(es[0]):<24} "
+                           f"entropy avg {sum(es) / len(es):.2f} max {max(es):.2f}")
+            start = i
+    overall = sum(e for _, e in blocks) / max(1, len(blocks))
+    return (f"file size {size}, block {bs} bytes, mean entropy {overall:.2f}/8\n"
+            "Regions (8.0 = random; >7.2 usually compressed or encrypted):\n" + "\n".join(regions[:300]))
+
+
+def _w(vals, size=4):
+    le = b"".join(v.to_bytes(size, "little") for v in vals)
+    be = b"".join(v.to_bytes(size, "big") for v in vals)
+    return [le, be] if le != be else [le]
+
+
+CRYPTO = [
+    ("AES S-box", [bytes.fromhex("637c777bf26b6fc53001672bfed7ab76")]),
+    ("AES inverse S-box", [bytes.fromhex("52096ad53036a538bf40a39e81f3d7fb")]),
+    ("AES T-table (Te0)", _w([0xc66363a5, 0xf87c7c84, 0xee777799])),
+    ("SHA-256 round constants", _w([0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5])),
+    ("SHA-256 initial hash", _w([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a])),
+    ("SHA-512 round constants", _w([0x428a2f98d728ae22, 0x7137449123ef65cd], 8)),
+    ("MD5/SHA-1 initial state", _w([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476])),
+    ("SHA-1 5th init word", _w([0xc3d2e1f0])),
+    ("MD5 T table", _w([0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee])),
+    ("CRC-32 table", _w([0x00000000, 0x77073096, 0xee0e612c, 0x990951ba])),
+    ("CRC-32 reversed polynomial 0xEDB88320", _w([0xedb88320])),
+    ("TEA/XTEA delta 0x9E3779B9", _w([0x9e3779b9])),
+    ("Blowfish P-array", _w([0x243f6a88, 0x85a308d3, 0x13198a2e])),
+    ("ChaCha/Salsa constant", [b"expand 32-byte k", b"expand 16-byte k"]),
+    ("DES initial permutation table", [bytes([58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36])]),
+    ("Base64 alphabet", [b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"]),
+    ("PEM block", [b"-----BEGIN "]),
+    ("DER certificate/key (SEQUENCE)", [bytes.fromhex("3082")]),
+]
+
+
+def t_find_crypto(pid, a, out, work):
+    lines = []
+    for f in iter_files(pid, a.get("path")):
+        if f.stat().st_size > 512 * 1024 * 1024:
+            continue
+        data = f.read_bytes()
+        for name, pats in CRYPTO:
+            offs = sorted({m.start() for p in pats for m in re.finditer(re.escape(p), data)})
+            if not offs:
+                continue
+            if name.startswith("DER") and len(offs) > 20:
+                continue  # 0x3082 is common noise in large files
+            shown = ", ".join(f"0x{o:x}" for o in offs[:8]) + (f" (+{len(offs) - 8} more)" if len(offs) > 8 else "")
+            lines.append(f"{rel(pid, f)}: {name} at {shown}")
+    return "\n".join(lines) or "no known crypto constants found (custom or table-free crypto is still possible)"
+
+# ---------------------------------------------------------------- radare2
+
+R2_ALLOWED = re.compile(
+    r"^(i[a-zA-Z]*|afl[a-z]*|afi[a-z]*|pdf[a-z]*|pdc|pd[a-z]?|pi[a-z]?|px[a-z]?|ps[a-z]?|"
+    r"axt[a-z]?|axf[a-z]?|/[a-zA-Z]*|f[sl]?|\?v|s|agc|agf|afv[a-z]?|afb|pz|pcs|pcp)(\s|$)")
+R2_FORBIDDEN = set("!`|><$#")
+
+
+class R2Pool:
+    """One long-lived radare2 per (file, arch options), so 'aaa' runs only once."""
+
+    def __init__(self):
+        self.sessions = {}
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=1)
+
+    def _open(self, path: Path, arch, bits, base):
+        key = (str(path), arch, bits, base)
+        if key not in self.sessions:
+            flags = ["-2", "-e", "scr.color=0", "-e", "scr.interactive=false", "-e", "bin.cache=true"]
+            if arch:
+                flags += ["-a", arch]
+            if bits:
+                flags += ["-b", str(bits)]
+            if base:
+                flags += ["-m", str(base)]
+            r = r2pipe.open(str(path), flags=flags)
+            r.cmd("e cfg.sandbox=true")  # after open; can't be turned off again
+            r.cmd("aaa" if path.stat().st_size < 8_000_000 else "aa")
+            self.sessions[key] = r
+        return self.sessions[key]
+
+    def cmd(self, path: Path, command: str, arch=None, bits=None, base=None, timeout=180) -> str:
+        parts = [c.strip() for c in command.split(";") if c.strip()]
+        if not parts:
+            raise ToolError("empty command")
+        for c in parts:
+            if R2_FORBIDDEN & set(c):
+                raise ToolError(f"character not allowed in '{c}' (no shell/pipes/redirects)")
+            if not R2_ALLOWED.match(c.split("@")[0].strip()):
+                raise ToolError(f"command '{c}' is not allowed (read-only analysis commands only)")
+
+        def work():
+            with self.lock:
+                r = self._open(path, arch, bits, base)
+                if len(parts) == 1:
+                    return r.cmd(parts[0])
+                return "\n".join(f"[{c}]\n{r.cmd(c)}" for c in parts)
+
+        fut = self.pool.submit(work)
+        try:
+            return fut.result(timeout=timeout)
+        except FutTimeout:
+            r = self.sessions.pop((str(path), arch, bits, base), None)
+            if r is not None:
+                try:
+                    r.process.kill()
+                except Exception:
+                    pass
+            raise ToolError(f"radare2 timed out after {timeout}s; session reset")
+
+
+R2 = R2Pool()
+
+
+def t_r2(pid, a, out, work):
+    return R2.cmd(resolve(pid, a["path"]), str(a.get("command", "")), a.get("arch"),
+                  a.get("bits"), a.get("base_address")) or "(no output)"
+
+# ---------------------------------------------------------------- Ghidra decompiler
+
+def t_decompile(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    proc, base = a.get("processor"), a.get("base_address")
+    key = hashlib.sha256(f"{sha256(p)}|{proc}|{base}".encode()).hexdigest()[:24]
+    GHIDRA_CACHE.mkdir(parents=True, exist_ok=True)
+    dump = GHIDRA_CACHE / f"{key}.c"
+    note = ""
+    if not dump.exists():
+        gproj = Path("/jobs/ghidra/projects") / key
+        shutil.rmtree(gproj, ignore_errors=True)
+        gproj.mkdir(parents=True)
+        cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless"), str(gproj), "p", "-import", str(p),
+               "-scriptPath", GHIDRA_SCRIPTS, "-postScript", "DecompileDump.java", str(dump) + ".tmp",
+               "-deleteProject", "-max-cpu", "3", "-analysisTimeoutPerFile", "900"]
+        if proc:
+            cmd += ["-processor", proc]
+            cmd += ["-loader", "BinaryLoader"] + (["-loader-baseAddr", str(base)] if base else [])
+        rc, o, e = run(cmd, timeout=1200, allow_fail=True, cwd=str(work))
+        shutil.rmtree(gproj, ignore_errors=True)
+        tmp = Path(str(dump) + ".tmp")
+        if not tmp.exists() or tmp.stat().st_size == 0:
+            tail = "\n".join((o + e).splitlines()[-25:])
+            raise ToolError(f"Ghidra failed (exit {rc}). Last log lines:\n{tail}")
+        tmp.rename(dump)
+        note = "(Ghidra analysis complete; later calls on this file are instant)\n"
+    text = dump.read_text(errors="replace")
+    sections = re.split(r"(?m)^(?=// ==== FUNCTION )", text)
+    header, funcs = sections[0], sections[1:]
+    want = (a.get("function") or "").strip()
+    if not want:
+        idx = [s.splitlines()[0].replace("// ==== FUNCTION ", "").replace(" ====", "")
+               for s in funcs if " thunk" not in s.splitlines()[0]]
+        return (note + header.strip() + f"\n{len(idx)} functions (name @ address size). "
+                "Call decompile again with function=<name or address>.\n" + "\n".join(idx))
+    w = want.lower().removeprefix("0x").lstrip("0")
+    hits = []
+    for s in funcs:
+        h = s.splitlines()[0]
+        m = re.match(r"// ==== FUNCTION (\S+) @ 0x(\S+)", h)
+        if not m:
+            continue
+        name, addr = m.group(1).lower(), m.group(2).lower().lstrip("0")
+        if want.lower() == name or (w and w == addr):
+            hits = [s]
+            break
+        if want.lower() in name:
+            hits.append(s)
+    if not hits:
+        raise ToolError(f"no function matching '{want}'. Call decompile without function to list them.")
+    return note + "\n".join(hits[:5]) + (f"\n[{len(hits) - 5} more matches not shown]" if len(hits) > 5 else "")
+
+# ---------------------------------------------------------------- firmware / archives
+
+def t_binwalk_scan(pid, a, out, work):
+    return sh(["binwalk", str(resolve(pid, a["path"]))], timeout=300)
+
+
+def t_extract(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    ft = filetype(p)
+    dest = out / "extracted" / p.name
+    dest.mkdir(parents=True, exist_ok=True)
+    method = a.get("method") or "auto"
+    log = []
+
+    if method == "auto":
+        low = ft.lower()
+        if p.suffix.lower() == ".apk" or "android package" in low:
+            method = "apktool"
+        elif "upx" in sh(["upx", "-t", str(p)], timeout=30, allow_fail=True).lower() and \
+                run(["upx", "-t", str(p)], timeout=30, allow_fail=True)[0] == 0:
+            method = "upx"
+        elif "squashfs" in low:
+            method = "unsquashfs"
+        elif "device tree blob" in low:
+            method = "dtc"
+        elif "ubi image" in low:
+            method = "ubi"
+        elif "jffs2" in low:
+            method = "jffs2"
+        elif "u-boot legacy uimage" in low:
+            method = "uimage"
+        elif any(k in low for k in ("zip", "7-zip", "rar", "gzip", "bzip2", "xz ", "xz compressed",
+                                     "zstandard", "tar archive", "cpio", "iso 9660", "cab", "lzma",
+                                     "microsoft cabinet", "posix tar")):
+            method = "7z"
+        elif "lz4" in low:
+            method = "lz4"
+        else:
+            method = "binwalk"
+    log.append(f"type: {ft}\nmethod: {method}")
+
+    if method == "apktool":
+        rc, o, e = run(["apktool", "d", "-f", "-o", str(dest / "apktool"), str(p)], timeout=600, allow_fail=True)
+        log.append((o + e)[-2000:])
+        run(["7z", "x", "-y", f"-o{dest / 'raw'}", str(p)], timeout=600, allow_fail=True)
+    elif method == "upx":
+        rc, o, e = run(["upx", "-d", "-o", str(dest / p.name), str(p)], timeout=300, allow_fail=True)
+        log.append((o + e)[-1500:])
+    elif method == "unsquashfs":
+        rc, o, e = run(["unsquashfs", "-n", "-no-xattrs", "-ignore-errors", "-d", str(dest / "root"), str(p)],
+                       timeout=600, allow_fail=True)
+        log.append((o + e)[-1500:])
+    elif method == "dtc":
+        rc, o, e = run(["dtc", "-I", "dtb", "-O", "dts", "-o", str(dest / (p.stem + ".dts")), str(p)],
+                       timeout=60, allow_fail=True)
+        log.append((o + e)[-1500:])
+    elif method == "ubi":
+        rc, o, e = run(["ubireader_extract_files", "-k", "-o", str(dest), str(p)], timeout=600, allow_fail=True)
+        log.append((o + e)[-1500:])
+    elif method == "jffs2":
+        rc, o, e = run(["jefferson", "-f", "-d", str(dest / "root"), str(p)], timeout=600, allow_fail=True)
+        log.append((o + e)[-1500:])
+    elif method == "uimage":
+        log.append(sh(["dumpimage", "-l", str(p)], timeout=60, allow_fail=True))
+        run(["dumpimage", "-T", "kernel", "-p", "0", "-o", str(dest / "image0.bin"), str(p)],
+            timeout=120, allow_fail=True)
+    elif method == "7z":
+        rc, o, e = run(["7z", "x", "-y", f"-o{dest}", str(p)], timeout=600, allow_fail=True)
+        log.append((o + e)[-1500:])
+    elif method == "lz4":
+        rc, o, e = run(["lz4", "-d", "-f", str(p), str(dest / (p.stem or "out"))], timeout=300, allow_fail=True)
+        log.append((o + e)[-1500:])
+    elif method == "binwalk":
+        rc, o, e = run(["binwalk", "-e", "-M", "-d", "3", "-C", str(dest), str(p)], timeout=900, allow_fail=True)
+        log.append(o[-3000:])
+    else:
+        raise ToolError(f"unknown method '{method}'")
+
+    files = [x for x in dest.rglob("*") if x.is_file()]
+    base = out
+    listing = "\n".join(f"{x.relative_to(base).as_posix()}  ({x.stat().st_size} bytes)" for x in files[:150])
+    more = f"\n... and {len(files) - 150} more (use list_files)" if len(files) > 150 else ""
+    return "\n".join(log) + f"\n\nExtracted {len(files)} files:\n{listing}{more}"
+
+# ---------------------------------------------------------------- compare / signatures
+
+def t_diff(pid, a, out, work):
+    pa, pb = resolve(pid, a["path_a"]), resolve(pid, a["path_b"])
+    mode = a.get("mode", "summary")
+    if mode == "functions":
+        return sh(["radiff2", "-AC", str(pa), str(pb)], timeout=600, allow_fail=True) or "(no output)"
+    if mode == "bytes":
+        o = sh(["radiff2", str(pa), str(pb)], timeout=300, allow_fail=True)
+        lines = o.splitlines()
+        return f"{len(lines)} differing byte runs (offset a / bytes a / bytes b / offset b):\n" + "\n".join(lines[:400])
+    sa, sb = pa.stat().st_size, pb.stat().st_size
+    sim = sh(["radiff2", "-s", str(pa), str(pb)], timeout=300, allow_fail=True).strip()
+    return (f"a: {a['path_a']} {sa} bytes sha256 {sha256(pa)}\nb: {a['path_b']} {sb} bytes sha256 {sha256(pb)}\n"
+            f"{sim}\nUse mode=bytes for byte differences or mode=functions for function-level changes.")
+
+
+def t_yara(pid, a, out, work):
+    rules = a.get("rules") or ""
+    if not rules.strip():
+        raise ToolError("rules text is required")
+    rf = work / "rules.yar"
+    rf.write_text(rules)
+    target = resolve(pid, a["path"]) if a.get("path") else proj(pid)
+    rc, o, e = run(["yara", "-s", "-r", "-w", str(rf), str(target)], timeout=300, allow_fail=True)
+    if rc != 0 and e.strip():
+        raise ToolError(f"yara error: {e.strip()[-2000:]}")
+    o = o.replace(str(proj(pid)) + "/", "")
+    return o.strip() or "no rule matched"
+
+# ---------------------------------------------------------------- captures
+
+def t_pcap(pid, a, out, work):
+    p = str(resolve(pid, a["path"]))
+    mode, flt = a.get("mode", "summary"), a.get("filter")
+    lim = str(clamp(a.get("limit"), 1, 2000, 200))
+    if mode == "summary":
+        info = sh(["capinfos", p], timeout=120, allow_fail=True)
+        phs = sh(["tshark", "-n", "-r", p, "-q", "-z", "io,phs"], timeout=300, allow_fail=True)
+        return info + "\n" + phs
+    if mode == "conversations":
+        return "\n".join(sh(["tshark", "-n", "-r", p, "-q", "-z", f"conv,{proto}"], timeout=300, allow_fail=True)
+                         for proto in ("tcp", "udp"))
+    if mode == "packets":
+        cmd = ["tshark", "-n", "-r", p, "-c", lim] + (["-Y", flt] if flt else [])
+        return sh(cmd, timeout=300, allow_fail=True) or "no packets matched"
+    if mode == "detail":
+        cmd = ["tshark", "-n", "-r", p, "-V", "-c", str(clamp(a.get("limit"), 1, 20, 3))] + (["-Y", flt] if flt else [])
+        return sh(cmd, timeout=300, allow_fail=True) or "no packets matched"
+    if mode == "fields":
+        fields = a.get("fields") or []
+        if not fields:
+            raise ToolError("fields mode needs fields, e.g. ['ip.src','tcp.dstport']")
+        cmd = ["tshark", "-n", "-r", p, "-T", "fields", "-E", "header=y", "-E", "separator=\t"]
+        for f in fields:
+            cmd += ["-e", str(f)]
+        cmd += (["-Y", flt] if flt else []) + ["-c", lim]
+        return sh(cmd, timeout=300, allow_fail=True)
+    if mode == "follow":
+        proto = a.get("protocol", "tcp")
+        return sh(["tshark", "-n", "-r", p, "-q", "-z", f"follow,{proto},ascii,{clamp(a.get('stream'), 0, 10**6, 0)}"],
+                  timeout=300, allow_fail=True)
+    raise ToolError("mode must be summary, conversations, packets, detail, fields or follow")
+
+
+def t_sigrok(pid, a, out, work):
+    mode = a.get("mode", "decode")
+    if mode == "list_decoders":
+        o = sh(["sigrok-cli", "-L"], timeout=60)
+        m = re.search(r"Supported protocol decoders:\n(.*?)(\n\n|\Z)", o, re.S)
+        return m.group(1) if m else o
+    if mode == "decoder_help":
+        return sh(["sigrok-cli", "-P", a.get("decoder", "uart"), "--show"], timeout=60, allow_fail=True)
+    p = str(resolve(pid, a["path"]))
+    cmd = ["sigrok-cli", "-i", p]
+    if a.get("input_format"):
+        cmd += ["-I", a["input_format"]]
+    if mode == "show":
+        return sh(cmd + ["--show"], timeout=120, allow_fail=True)
+    if not a.get("decoder"):
+        raise ToolError("decoder is required, e.g. 'uart:rx=D0:baudrate=115200' or 'i2c:scl=D0:sda=D1'")
+    cmd += ["-P", a["decoder"]]
+    if a.get("annotations"):
+        cmd += ["-A", a["annotations"]]
+    rc, o, e = run(cmd, timeout=600, allow_fail=True)
+    if not o.strip():
+        raise ToolError((e or "no output").strip()[-2000:])
+    return o
+
+# ---------------------------------------------------------------- code execution (sandbox only)
+
+ARCH_QEMU = [
+    (r"aarch64|arm64", "qemu-aarch64"), (r"\bARM\b", "qemu-arm"),
+    (r"MIPS.*MSB.*64|MIPS64.*MSB", "qemu-mips64"), (r"MIPS.*LSB.*64|MIPS64.*LSB", "qemu-mips64el"),
+    (r"MIPS.*MSB", "qemu-mips"), (r"MIPS.*LSB", "qemu-mipsel"),
+    (r"PowerPC.*64|64-bit PowerPC", "qemu-ppc64"), (r"PowerPC", "qemu-ppc"),
+    (r"RISC-V.*64", "qemu-riscv64"), (r"RISC-V", "qemu-riscv32"),
+    (r"Intel 80386|i386", "qemu-i386"), (r"SPARC", "qemu-sparc"), (r"Motorola|m68k", "qemu-m68k"),
+]
+
+
+def runner_for(ft: str) -> str | None:
+    if "x86-64" in ft:
+        return None  # native
+    for rx, q in ARCH_QEMU:
+        if re.search(rx, ft):
+            return q
+    raise ToolError(f"don't know how to run this file type: {ft}")
+
+
+def t_python(pid, a, out, work):
+    code = a.get("code") or ""
+    if not code.strip():
+        raise ToolError("code is required")
+    (work / "out").mkdir(exist_ok=True)
+    (work / "main.py").write_text(code)
+    env = {"PATH": "/venv/bin:/usr/bin:/bin", "PROJECT": str(proj(pid)), "HOME": str(work),
+           "PYTHONIOENCODING": "utf-8"}
+    t = clamp(a.get("timeout"), 1, 300, 60)
+    rc, o, e = run(["/venv/bin/python", "-I", "main.py"], timeout=t, cwd=str(work), env=env,
+                   allow_fail=True, limit_mem=2 << 30)
+    produced = [x for x in (work / "out").rglob("*") if x.is_file()]
+    if produced:
+        shutil.copytree(work / "out", out / "out", dirs_exist_ok=True)
+    res = o
+    if e.strip():
+        res += ("\n--- stderr ---\n" if o else "") + e[-6000:]
+    if rc != 0:
+        res += f"\n[exit code {rc}]"
+    if produced:
+        res += "\n[saved to project: " + ", ".join("out/" + x.relative_to(work / "out").as_posix()
+                                                     for x in produced[:30]) + "]"
+    return res.strip() or "(no output; use print())"
+
+
+def t_run(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    ft = filetype(p)
+    if "ELF" not in ft:
+        raise ToolError(f"only ELF executables can be run (this is: {ft})")
+    q = runner_for(ft)
+    exe = work / p.name
+    shutil.copy(p, exe)
+    exe.chmod(0o755)
+    args = [str(x) for x in (a.get("args") or [])]
+    t = clamp(a.get("timeout"), 1, 120, 20)
+    trace = bool(a.get("trace"))
+    sysroot = str(resolve(pid, a["sysroot"])) if a.get("sysroot") else None
+    if q:
+        cmd = [q] + (["-L", sysroot] if sysroot else []) + (["-strace"] if trace else []) + [str(exe)] + args
+    else:
+        cmd = (["strace", "-f", "-s", "200", "-o", str(work / "trace.txt")] if trace else []) + [str(exe)] + args
+    stdin = (a.get("stdin") or "").encode()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+    try:
+        rc, o, e = run(cmd, timeout=t, cwd=str(work), stdin=stdin, env=env, allow_fail=True)
+    except ToolError as err:
+        return f"{err}"
+    res = [f"runner: {'native' if not q else q}{' + syscall trace' if trace else ''}", f"exit code: {rc}",
+           "--- stdout ---", o[-20000:] or "(empty)"]
+    if e.strip():
+        res += ["--- stderr ---", e[-20000:]]
+    tf = work / "trace.txt"
+    if tf.exists():
+        res += ["--- strace ---", tf.read_text(errors="replace")[-30000:]]
+    return "\n".join(res)
+
+
+def t_gdb(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    ft = filetype(p)
+    if "x86-64" not in ft:
+        raise ToolError("gdb is available for x86-64 binaries only; use run with trace for other architectures")
+    exe = work / p.name
+    shutil.copy(p, exe)
+    exe.chmod(0o755)
+    (work / "input.txt").write_text(a.get("stdin") or "")
+    cmds = a.get("commands") or []
+    if isinstance(cmds, str):
+        cmds = [c for c in cmds.splitlines() if c.strip()]
+    gcmd = ["gdb-multiarch", "-batch", "-nx", "-ex", "set pagination off", "-ex", "set confirm off",
+            "-ex", "set disable-randomization on"]
+    for c in cmds:
+        if c.strip().startswith(("shell", "!", "pipe", "|", "python", "source", "dump", "restore")):
+            raise ToolError(f"gdb command not allowed: {c}")
+        gcmd += ["-ex", c]
+    gcmd += ["--args", str(exe)] + [str(x) for x in (a.get("args") or [])]
+    t = clamp(a.get("timeout"), 1, 180, 60)
+    rc, o, e = run(gcmd, timeout=t, cwd=str(work), env={"PATH": "/usr/bin:/bin", "HOME": str(work)},
+                   allow_fail=True)
+    return (o + ("\n--- stderr ---\n" + e if e.strip() else ""))[-40000:] or "(no output)"
+
+
+IMPL = {
+    "file_info": t_file_info, "strings": t_strings, "hexdump": t_hexdump, "search": t_search,
+    "entropy": t_entropy, "find_crypto": t_find_crypto, "r2": t_r2, "decompile": t_decompile,
+    "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
+    "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
+}

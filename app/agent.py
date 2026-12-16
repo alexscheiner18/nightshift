@@ -1,0 +1,339 @@
+"""The agent loop: our own, talking straight to Ollama's tool-calling API.
+
+Every phase is explicit and visible (queued -> loading model -> reading context ->
+thinking -> writing -> running tool -> done/failed/cancelled), and every step is
+saved before the next one starts."""
+import asyncio
+import json
+import os
+import time
+
+import httpx
+
+import db
+import sandbox
+import tools
+
+OLLAMA = os.environ.get("OLLAMA_URL", "http://host.docker.internal:11434")
+KEEP_ALIVE = os.environ.get("KEEP_ALIVE", "30m")
+NUM_THREAD = int(os.environ.get("NUM_THREAD", "8"))
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "40"))
+VRAM_GB = float(os.environ.get("VRAM_GB", "12"))      # usable GPU memory across both cards
+RESERVE_GB = float(os.environ.get("RESERVE_GB", "6"))  # RAM always left for other services
+
+LIVE: dict[int, dict] = {}   # run_id -> live state for the UI
+CANCEL: set[int] = set()
+QUEUE: asyncio.Queue = asyncio.Queue()
+
+client = httpx.AsyncClient(base_url=OLLAMA, timeout=httpx.Timeout(30, connect=5))
+NUM_GPU: dict[int, int | None] = {}  # run_id -> forced GPU layer count (None = Ollama decides)
+
+
+def options(run_id: int, num_ctx: int) -> dict:
+    o = {"num_ctx": num_ctx, "num_thread": NUM_THREAD}
+    if NUM_GPU.get(run_id) is not None:
+        o["num_gpu"] = NUM_GPU[run_id]
+    return o
+
+
+class RunError(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+# ---------------------------------------------------------------- host + models
+
+def meminfo() -> dict:
+    out = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            out[k] = int(v.split()[0]) * 1024
+    return out
+
+
+async def ollama_ps() -> list[dict]:
+    try:
+        return (await client.get("/api/ps")).json().get("models", [])
+    except Exception:
+        return []
+
+
+async def list_models() -> list[dict]:
+    r = await client.get("/api/tags")
+    r.raise_for_status()
+    loaded = {m["name"] for m in await ollama_ps()}
+    out = []
+    for m in r.json().get("models", []):
+        d = m.get("details", {})
+        out.append({"name": m["name"], "size": m["size"], "params": d.get("parameter_size"),
+                    "quant": d.get("quantization_level"), "family": d.get("family"),
+                    "loaded": m["name"] in loaded})
+    return sorted(out, key=lambda x: -x["size"])
+
+
+async def host_status() -> dict:
+    mi = meminfo()
+    try:
+        with open("/proc/loadavg") as f:
+            load = [float(x) for x in f.read().split()[:3]]
+    except Exception:
+        load = []
+    ollama_ok = True
+    try:
+        await client.get("/api/version")
+    except Exception:
+        ollama_ok = False
+    return {
+        "mem_total": mi.get("MemTotal"), "mem_available": mi.get("MemAvailable"),
+        "swap_total": mi.get("SwapTotal"), "swap_free": mi.get("SwapFree"),
+        "load": load, "cpus": os.cpu_count(), "ollama": ollama_ok, "sandbox": sandbox.alive(),
+        "loaded": [{"name": m["name"], "size": m.get("size"), "size_vram": m.get("size_vram"),
+                    "context": m.get("context_length"), "until": m.get("expires_at")}
+                   for m in await ollama_ps()],
+        "busy": [{"run_id": k, **v} for k, v in LIVE.items()],
+    }
+
+# ---------------------------------------------------------------- helpers
+
+def live(run_id: int, **kw):
+    st = LIVE.setdefault(run_id, {})
+    st.update(kw)
+    st["updated"] = time.time()
+
+
+def check_cancel(run_id: int):
+    if run_id in CANCEL:
+        raise Cancelled()
+
+
+def gb(n) -> str:
+    return f"{n / 1e9:.1f} GB"
+
+
+async def ensure_loaded(run_id: int, model: str, num_ctx: int):
+    """Pre-flight memory check, then load the model explicitly so 'loading' is its own
+    visible phase instead of looking like a hang."""
+    loaded = {m["name"]: m for m in await ollama_ps()}
+    if model not in loaded:
+        tags = {m["name"]: m for m in (await client.get("/api/tags")).json().get("models", [])}
+        if model not in tags:
+            raise RunError(f"model '{model}' is not installed in Ollama")
+        size = tags[model]["size"]
+        ctx_est = num_ctx * 40_000  # conservative KV-cache estimate
+        need = max(0, size - VRAM_GB * 1e9) + ctx_est + RESERVE_GB * 1e9
+        avail = meminfo()["MemAvailable"] + sum(m.get("size", 0) - m.get("size_vram", 0)
+                                                for m in loaded.values())
+        if avail < need:
+            raise RunError(
+                f"not enough free RAM to load {model}: needs ~{gb(need)} "
+                f"(incl. {RESERVE_GB:.0f} GB kept for other services), only {gb(avail)} available. "
+                f"Try a smaller context or model.")
+        db.add_step(run_id, "status", f"Loading {model} ({gb(size)}) at {num_ctx // 1024}K context…")
+    live(run_id, phase="loading model", detail=model)
+    t0 = time.time()
+    r = await client.post("/api/generate", json={
+        "model": model, "prompt": "", "keep_alive": KEEP_ALIVE,
+        "options": options(run_id, num_ctx)}, timeout=900)
+    if r.status_code != 200:
+        hint = (" (the forced GPU-layers setting may be too high for the cards: lower it or set it to auto)"
+                if NUM_GPU.get(run_id) is not None else "")
+        raise RunError(f"Ollama could not load {model}: {r.text[:500]}{hint}")
+    dt = time.time() - t0
+    if dt > 3:
+        db.add_step(run_id, "status", f"Model ready in {dt:.0f}s")
+
+
+def system_prompt(pid: int) -> str:
+    files = db.q("SELECT name,size FROM files WHERE project_id=? ORDER BY id", pid)
+    flist = "\n".join(f"- {f['name']} ({f['size']} bytes)" for f in files) or "- (none)"
+    prior = db.q("SELECT id,title,confidence FROM findings WHERE project_id=? ORDER BY id", pid)
+    plist = "\n".join(f"- #{f['id']} [{f['confidence']}] {f['title']}" for f in prior) or "- (none yet)"
+    return f"""You are a careful reverse-engineering analyst. You examine files the user uploaded, \
+and you can only see them through your tools.
+
+Method:
+1. Orient first: list_files, then file_info on the relevant file.
+2. Investigate. For executables, 'decompile' (Ghidra) gives readable C; use r2 for disassembly, xrefs and \
+quick lookups. For firmware: binwalk_scan, entropy, extract, then list_files. For captures: pcap or sigrok. \
+Your context window is limited, so prefer targeted calls (strings with grep, one function at a time) over \
+dumping everything.
+3. NEVER do byte arithmetic, XOR, decoding, checksums or base conversions in your head: use the python tool. \
+Mental byte math is where you make mistakes.
+4. VERIFY before concluding. If you recover a password, key, flag or input, prove it: use 'run' to execute the \
+binary with it (or python to re-implement the check) and confirm the expected output.
+5. Every tool result is labelled [step N]. When you establish a verified fact, call record_finding once, citing \
+the step ids that prove it (include the verification step). Never record guesses as findings and never record \
+the same fact twice; to correct an earlier finding use replaces=<id>.
+6. When the question is answered, stop calling tools and write the final answer: first a short, direct \
+answer, then the key evidence (addresses, offsets, strings, values) with the step ids.
+
+Never invent addresses, strings or values that did not appear in tool output. If a tool errors, adapt and try \
+another approach.
+
+Files in this project:
+{flist}
+
+Findings already recorded in this project (from earlier questions):
+{plist}"""
+
+# ---------------------------------------------------------------- one model turn
+
+async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_tools: bool) -> dict:
+    payload = {"model": model, "messages": messages, "stream": True, "think": True,
+               "keep_alive": KEEP_ALIVE, "options": options(run_id, num_ctx)}
+    if use_tools:
+        payload["tools"] = tools.SCHEMAS
+    thinking, content, calls, final = "", "", [], {}
+    t0, first, n = time.time(), None, 0
+    live(run_id, phase="reading context", detail="", thinking="", text="", tps=None)
+    async with client.stream("POST", "/api/chat", json=payload,
+                             timeout=httpx.Timeout(None, connect=10)) as resp:
+        if resp.status_code != 200:
+            raise RunError(f"Ollama error {resp.status_code}: {(await resp.aread())[:500].decode()}")
+        async for line in resp.aiter_lines():
+            check_cancel(run_id)
+            if not line.strip():
+                continue
+            chunk = json.loads(line)
+            if "error" in chunk:
+                raise RunError(f"Ollama: {chunk['error']}")
+            msg = chunk.get("message") or {}
+            if msg.get("thinking") or msg.get("content") or msg.get("tool_calls"):
+                n += 1
+                first = first or time.time()
+                rate = n / max(time.time() - first, 1e-3)
+            if msg.get("thinking"):
+                thinking += msg["thinking"]
+                live(run_id, phase="thinking", thinking=thinking[-4000:], tps=round(rate, 1))
+            if msg.get("content"):
+                content += msg["content"]
+                live(run_id, phase="writing", text=content[-4000:], tps=round(rate, 1))
+            if msg.get("tool_calls"):
+                calls.extend(msg["tool_calls"])
+            if chunk.get("done"):
+                final = chunk
+    ctx_used = (final.get("prompt_eval_count") or 0) + (final.get("eval_count") or 0)
+    pe_ms = (final.get("prompt_eval_duration") or 0) / 1e6
+    ev_ms = (final.get("eval_duration") or 0) / 1e6
+    stats = {
+        "ctx_used": ctx_used, "num_ctx": num_ctx,
+        "prompt_tokens": final.get("prompt_eval_count"), "gen_tokens": final.get("eval_count"),
+        "prefill_tps": round(final["prompt_eval_count"] / (pe_ms / 1000), 1) if pe_ms else None,
+        "gen_tps": round(final["eval_count"] / (ev_ms / 1000), 1) if ev_ms else None,
+        "seconds": round(time.time() - t0, 1),
+    }
+    live(run_id, ctx_used=ctx_used, num_ctx=num_ctx, last_stats=stats)
+    return {"thinking": thinking, "content": content, "tool_calls": calls, "stats": stats}
+
+# ---------------------------------------------------------------- the run
+
+async def run_agent(run_id: int):
+    run = db.one("SELECT * FROM runs WHERE id=?", run_id)
+    if not run or run["status"] != "queued":
+        return
+    if run_id in CANCEL:
+        db.ex("UPDATE runs SET status='cancelled', finished=? WHERE id=?", time.time(), run_id)
+        return
+    pid, model, num_ctx = run["project_id"], run["model"], run["num_ctx"]
+    NUM_GPU[run_id] = run.get("num_gpu")
+    db.ex("UPDATE runs SET status='running', started=? WHERE id=?", time.time(), run_id)
+    live(run_id, phase="starting", detail="", num_ctx=num_ctx, ctx_used=0, started=time.time())
+    status, error, answer = "done", None, None
+    try:
+        await ensure_loaded(run_id, model, num_ctx)
+        messages = [{"role": "system", "content": system_prompt(pid)},
+                    {"role": "user", "content": run["prompt"]}]
+        wrap_up_sent, empty_nudges, gen_total = False, 0, 0
+        for turn in range(MAX_TURNS):
+            check_cancel(run_id)
+            last = turn == MAX_TURNS - 1
+            ctx_used = LIVE.get(run_id, {}).get("ctx_used", 0)
+            if not wrap_up_sent and (ctx_used > 0.8 * num_ctx or turn >= MAX_TURNS - 4):
+                why = "context is nearly full" if ctx_used > 0.8 * num_ctx else "step limit is near"
+                messages.append({"role": "user", "content":
+                                 f"[system] The {why}. Record any remaining findings now with "
+                                 f"record_finding, then give your final answer."})
+                db.add_step(run_id, "status", f"Asked the model to wrap up ({why}).")
+                wrap_up_sent = True
+            res = await chat_turn(run_id, model, num_ctx, messages, use_tools=not last)
+            gen_total += res["stats"]["gen_tokens"] or 0
+            db.ex("UPDATE runs SET ctx_used=?, gen_tokens=? WHERE id=?",
+                  res["stats"]["ctx_used"], gen_total, run_id)
+            if res["thinking"].strip():
+                db.add_step(run_id, "thinking", res["thinking"].strip(), meta=res["stats"])
+            calls = res["tool_calls"]
+            if not calls:
+                if res["content"].strip():
+                    answer = res["content"].strip()
+                    db.add_step(run_id, "answer", answer, meta=res["stats"])
+                    break
+                empty_nudges += 1
+                if empty_nudges > 1:
+                    raise RunError("model stopped without an answer or a tool call")
+                messages.append({"role": "user", "content":
+                                 "[system] Continue: call a tool, or give your final answer."})
+                continue
+            if res["content"].strip():
+                db.add_step(run_id, "assistant", res["content"].strip(), meta=res["stats"])
+            messages.append({"role": "assistant", "content": res["content"], "tool_calls": calls})
+            for call in calls:
+                check_cancel(run_id)
+                fn = call.get("function", {})
+                name, args = fn.get("name", "?"), fn.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {}
+                db.add_step(run_id, "tool_call", "", tool=name, args=args)
+                live(run_id, phase="running tool", detail=f"{name} {json.dumps(args)[:200]}")
+                t0 = time.time()
+                try:
+                    out = await asyncio.to_thread(tools.execute, pid, run_id, name, args)
+                    ok = True
+                except tools.ToolError as e:
+                    out, ok = f"ERROR: {e}", False
+                except Exception as e:  # tool bug: report to the model, keep going
+                    out, ok = f"ERROR: {type(e).__name__}: {e}", False
+                ms = int((time.time() - t0) * 1000)
+                sid = db.add_step(run_id, "tool_result" if ok else "tool_error", out[:3000],
+                                  tool=name, args=args, full=out,
+                                  meta={"ok": ok, "ms": ms, "chars": len(out)})
+                shown = out[:tools.MODEL_CAP]
+                if len(out) > tools.MODEL_CAP:
+                    shown += (f"\n[truncated: {len(out)} chars total. Call get_output(step_id={sid}, "
+                              f"offset={tools.MODEL_CAP}) for more, or use a narrower command.]")
+                messages.append({"role": "tool", "tool_name": name, "content": f"[step {sid}]\n{shown}"})
+        else:
+            raise RunError(f"reached the {MAX_TURNS}-turn limit without a final answer")
+    except Cancelled:
+        status, error = "cancelled", "cancelled by user"
+        db.add_step(run_id, "status", "Cancelled.")
+    except RunError as e:
+        status, error = "failed", str(e)
+        db.add_step(run_id, "error", str(e))
+    except httpx.HTTPError as e:
+        status, error = "failed", f"lost connection to Ollama: {e!r}"
+        db.add_step(run_id, "error", error)
+    except Exception as e:
+        status, error = "failed", f"internal error: {type(e).__name__}: {e}"
+        db.add_step(run_id, "error", error)
+    finally:
+        db.ex("UPDATE runs SET status=?, error=?, answer=?, finished=? WHERE id=?",
+              status, error, answer, time.time(), run_id)
+        CANCEL.discard(run_id)
+        LIVE.pop(run_id, None)
+        NUM_GPU.pop(run_id, None)
+
+
+async def worker():
+    """One run at a time: the GPUs and RAM only fit one model working."""
+    while True:
+        run_id = await QUEUE.get()
+        try:
+            await run_agent(run_id)
+        except Exception:
+            pass

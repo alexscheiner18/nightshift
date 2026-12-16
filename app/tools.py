@@ -1,0 +1,201 @@
+"""Tool definitions the model sees, and dispatch.
+
+Only list_files, get_output and record_finding run in this (networked) app container.
+Every other tool is sent to the rebench-sandbox container (no network) via sandbox.py."""
+import json
+
+import db
+import sandbox
+
+MODEL_CAP = 6000  # chars of a tool result the model sees per call
+
+
+class ToolError(Exception):
+    pass
+
+
+def _fn(name, desc, props=None, required=None):
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": props or {}, "required": required or []}}}
+
+
+P = {"type": "string", "description": "File path relative to the project, as shown by list_files"}
+S = {"type": "string"}
+I = {"type": "integer"}
+
+SCHEMAS = [
+    # ---- orient
+    _fn("list_files", "List all files in the project (uploads, extracted files, outputs) with size and type."),
+    _fn("file_info", "Identify a file: type, size, sha256; for executables also arch, format, protections "
+        "(canary/nx/pic/relro), linked libraries, and whether it is UPX-packed.", {"path": P}, ["path"]),
+    # ---- look at bytes
+    _fn("strings", "Printable strings with hex offsets. Filter with grep (regex, case-insensitive); page with "
+        "offset/limit. encoding: ascii (default), utf16le (Windows), utf16be.",
+        {"path": P, "grep": S, "encoding": {"type": "string", "enum": ["ascii", "utf16le", "utf16be"]},
+         "min_len": I, "offset": I, "limit": I}, ["path"]),
+    _fn("hexdump", "Hex + ASCII dump of raw bytes at a file offset (decimal). Max 4096 bytes.",
+        {"path": P, "offset": I, "length": I}, ["path"]),
+    _fn("search", "Search for a text string (ascii and utf-16), hex bytes ('de ad be ef') or a regex across one "
+        "file or all project files. Returns offsets with surrounding bytes.",
+        {"pattern": S, "mode": {"type": "string", "enum": ["text", "hex", "regex"]},
+         "path": {"type": "string", "description": "Optional file or folder; default all files"}, "limit": I},
+        ["pattern"]),
+    _fn("entropy", "Entropy map of a file: finds compressed/encrypted regions, padding and code. "
+        "Use on firmware to spot packed or encrypted blobs.", {"path": P, "block_size": I}, ["path"]),
+    _fn("find_crypto", "Scan for known crypto constants (AES S-box/T-tables, SHA/MD5 init values and round "
+        "constants, CRC32 tables, TEA delta, Blowfish, ChaCha, DES tables, Base64 alphabet, PEM/DER keys).",
+        {"path": {"type": "string", "description": "Optional file or folder; default all files"}}),
+    # ---- code analysis
+    _fn("r2", "Run read-only radare2 commands (analysis already done). Separate commands with ';'. Useful: "
+        "'iI' info, 'ie' entry, 'iS' sections, 'ii' imports, 'iE' exports, 'iz' data strings, 'afl' functions, "
+        "'pdf @ main' disassemble function, 'pdc @ fcn' rough pseudo-C, 'axt @ addr' xrefs to, 'axf @ addr' "
+        "xrefs from, 'px 64 @ addr' hex, 'pz @ addr' string at addr, '/ text' search, '/x 9090' hex search. "
+        "For raw firmware blobs set arch (arm, mips, x86, ppc, riscv...), bits (16/32/64) and base_address.",
+        {"path": P, "command": S, "arch": S, "bits": I,
+         "base_address": {"type": "string", "description": "Load address for raw blobs, e.g. 0x08000000"}},
+        ["path", "command"]),
+    _fn("decompile", "Ghidra decompiler: real C-like pseudocode, far more readable than disassembly. Without "
+        "function: lists all functions. With function (name, part of a name, or address): returns its "
+        "decompiled C. The first call on a file runs full Ghidra analysis (can take 1-10 minutes); later calls "
+        "are instant. For raw blobs give processor (Ghidra language id, e.g. 'ARM:LE:32:v7', "
+        "'MIPS:BE:32:default', 'x86:LE:32:default') and base_address.",
+        {"path": P, "function": S, "processor": S, "base_address": S}, ["path"]),
+    _fn("diff", "Compare two files. mode summary (sizes, similarity), bytes (byte-level differences) or "
+        "functions (which functions changed, for comparing firmware/binary versions).",
+        {"path_a": P, "path_b": P, "mode": {"type": "string", "enum": ["summary", "bytes", "functions"]}},
+        ["path_a", "path_b"]),
+    _fn("yara", "Scan files with YARA rules you write (e.g. to find a byte pattern family or confirm "
+        "signatures). Shows matching strings with offsets.",
+        {"rules": {"type": "string", "description": "Full YARA rule source"},
+         "path": {"type": "string", "description": "Optional file or folder; default all files"}}, ["rules"]),
+    # ---- firmware
+    _fn("binwalk_scan", "Scan a firmware/blob for embedded files, filesystems, compression and headers.",
+        {"path": P}, ["path"]),
+    _fn("extract", "Unpack something into extracted/<name>/. method auto picks by file type: archives "
+        "(zip/7z/tar/gz/xz/zstd/cpio/iso/cab) via 7z, SquashFS, UBI, JFFS2, UPX-packed binaries, Android APK "
+        "(apktool: manifest, resources, smali), device-tree blobs (to .dts), U-Boot uImages; anything else "
+        "goes to recursive binwalk extraction. Then call list_files.",
+        {"path": P, "method": {"type": "string", "enum": ["auto", "binwalk", "7z", "unsquashfs", "ubi", "jffs2",
+                                                          "upx", "apktool", "dtc", "uimage", "lz4"]}},
+        ["path"]),
+    # ---- captures
+    _fn("pcap", "Analyze a network capture with tshark. mode: summary (capture info + protocol hierarchy), "
+        "conversations, packets (one line each; use filter), detail (full decode of a few packets), fields "
+        "(extract fields, e.g. ['ip.src','dns.qry.name']), follow (reassemble TCP/UDP stream number). "
+        "filter is a Wireshark display filter.",
+        {"path": P, "mode": {"type": "string", "enum": ["summary", "conversations", "packets", "detail", "fields",
+                                                        "follow"]},
+         "filter": S, "fields": {"type": "array", "items": {"type": "string"}}, "stream": I,
+         "protocol": {"type": "string", "enum": ["tcp", "udp"]}, "limit": I}, ["path"]),
+    _fn("sigrok", "Decode logic-analyzer captures (UART, I2C, SPI, CAN, 1-Wire, JTAG, SWD, and 100+ more) with "
+        "sigrok. mode: decode (default), show (channels/samplerate of a capture), list_decoders, decoder_help. "
+        "decoder example: 'uart:rx=D0:baudrate=115200' or 'i2c:scl=D0:sda=D1'. For CSV input set "
+        "input_format like 'csv:samplerate=1000000'.",
+        {"path": P, "mode": {"type": "string", "enum": ["decode", "show", "list_decoders", "decoder_help"]},
+         "decoder": S, "input_format": S,
+         "annotations": {"type": "string", "description": "Optional, e.g. 'uart=rx-data'"}}),
+    # ---- compute and run (isolated sandbox, no network)
+    _fn("python", "Run a Python 3 script for exact computation: decoding/decrypting bytes, XOR, checksums, "
+        "struct unpacking, emulating snippets. ALWAYS use this instead of doing byte math in your head. "
+        "Project files are readable under os.environ['PROJECT']. Libraries: capstone, unicorn, pycryptodome "
+        "(Crypto), pyelftools, lief. Files written to ./out/ are saved to the project. Print your results.",
+        {"code": S, "timeout": I}, ["code"]),
+    _fn("run", "Execute an ELF binary in an isolated sandbox (no network) and capture stdout/stderr/exit code. "
+        "Non-x86-64 binaries (ARM, MIPS, PPC, RISC-V...) run under QEMU; give sysroot (an extracted firmware "
+        "root folder) for dynamically linked ones. trace=true logs syscalls. Use it to verify conclusions, "
+        "e.g. try a recovered password.",
+        {"path": P, "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "sysroot": S,
+         "trace": {"type": "boolean"}, "timeout": I}, ["path"]),
+    _fn("gdb", "Debug an x86-64 binary with gdb in batch mode (sandboxed). Give a list of gdb commands, e.g. "
+        "['break *0x401136', 'run', 'info registers', 'x/16bx $rsp']. Program stdin comes from 'stdin' "
+        "(use 'run < input.txt'). Address randomization is on, so for PIE binaries break on a symbol "
+        "(e.g. 'break main') or use 'info proc mappings' after starting to find the load base.",
+        {"path": P, "commands": {"type": "array", "items": {"type": "string"}},
+         "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "timeout": I}, ["path", "commands"]),
+    # ---- bookkeeping
+    _fn("get_output", "Read more of an earlier tool result that was truncated.",
+        {"step_id": I, "offset": I}, ["step_id", "offset"]),
+    _fn("record_finding", "Record ONE finding for the report. Must cite the step ids ([step N]) of tool results "
+        "that prove it. Only record verified facts. Do not record the same fact twice; if you made a mistake in "
+        "an earlier finding, call record_finding with replaces=<finding id>.",
+        {"title": {"type": "string", "description": "One-line finding"},
+         "detail": {"type": "string", "description": "Explanation with addresses/offsets/values"},
+         "evidence": {"type": "array", "items": {"type": "integer"},
+                      "description": "Step ids of tool results that support this"},
+         "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+         "replaces": {"type": "integer", "description": "Optional id of an earlier finding this corrects"}},
+        ["title", "detail", "evidence", "confidence"]),
+]
+
+SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "diff",
+             "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb"}
+TIMEOUTS = {"decompile": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
+            "run": 140, "gdb": 200, "binwalk_scan": 320, "yara": 320}
+
+# ---------------------------------------------------------------- local tools
+
+def t_list_files(pid, run_id, **_):
+    base = db.project_dir(pid)
+    lines = []
+    for p in sorted(base.rglob("*")):
+        if p.is_file():
+            lines.append(f"{p.relative_to(base).as_posix()}\t{p.stat().st_size} bytes")
+            if len(lines) >= 400:
+                lines.append("... (more than 400 files, list truncated)")
+                break
+    return "\n".join(lines) or "(no files uploaded)"
+
+
+def t_get_output(pid, run_id, step_id, offset=0, **_):
+    s = db.one("SELECT s.full, r.project_id FROM steps s JOIN runs r ON r.id=s.run_id WHERE s.id=?", int(step_id))
+    if not s or s["project_id"] != pid or s["full"] is None:
+        raise ToolError(f"no stored output for step {step_id}")
+    offset = max(0, int(offset or 0))
+    chunk = s["full"][offset:offset + MODEL_CAP]
+    rest = len(s["full"]) - offset - len(chunk)
+    return chunk + (f"\n[... {rest} more chars; get_output(step_id={step_id}, offset={offset + len(chunk)})]"
+                    if rest > 0 else "\n[end of output]")
+
+
+def t_record_finding(pid, run_id, title, detail, evidence, confidence="medium", replaces=None, **_):
+    ids = [int(e) for e in (evidence or [])]
+    if not ids:
+        raise ToolError("a finding needs at least one evidence step id")
+    ok = {r["id"] for r in db.q(
+        f"SELECT s.id FROM steps s JOIN runs r ON r.id=s.run_id WHERE r.project_id=? "
+        f"AND s.kind='tool_result' AND s.id IN ({','.join('?' * len(ids))})", pid, *ids)}
+    bad = [i for i in ids if i not in ok]
+    if bad:
+        raise ToolError(f"evidence step(s) {bad} are not successful tool results in this project; "
+                        f"cite the [step N] numbers shown on tool results")
+    if confidence not in ("low", "medium", "high"):
+        confidence = "medium"
+    note = ""
+    if replaces:
+        old = db.one("SELECT id FROM findings WHERE id=? AND project_id=?", int(replaces), pid)
+        if old:
+            db.ex("DELETE FROM findings WHERE id=?", int(replaces))
+            note = f" (replaced finding #{replaces})"
+    fid = db.ex("INSERT INTO findings(project_id,run_id,title,detail,confidence,evidence,created) "
+                "VALUES(?,?,?,?,?,?,strftime('%s','now'))",
+                pid, run_id, str(title)[:300], str(detail)[:8000], confidence, json.dumps(ids))
+    return f"finding #{fid} recorded{note}"
+
+
+LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding": t_record_finding}
+
+
+def execute(pid: int, run_id: int, name: str, args: dict) -> str:
+    args = args or {}
+    if name in LOCAL:
+        try:
+            return LOCAL[name](pid, run_id, **args)
+        except TypeError as e:
+            raise ToolError(f"bad arguments for {name}: {e}")
+    if name in SANDBOXED:
+        try:
+            return sandbox.call(pid, name, args, TIMEOUTS.get(name, 200))
+        except sandbox.SandboxError as e:
+            raise ToolError(str(e))
+    raise ToolError(f"unknown tool '{name}'")

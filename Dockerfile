@@ -1,0 +1,41 @@
+FROM ubuntu:26.04
+
+# One image, two containers: "rebench" (web UI + agent, has network to reach Ollama)
+# and "rebench-sandbox" (runs every RE tool, no network). See docker-compose.yml.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      python3 python3-venv ca-certificates curl unzip file \
+      # static analysis
+      radare2 binutils-multiarch yara openssl \
+      # firmware / archives / filesystems
+      binwalk 7zip squashfs-tools cpio mtd-utils lz4 zstd xz-utils lzop upx-ucl \
+      u-boot-tools device-tree-compiler \
+      # captures
+      tshark sigrok-cli \
+      # Android / Java (apktool) and Ghidra both need Java
+      apktool default-jdk-headless \
+      # dynamic analysis (only ever runs in the no-network sandbox)
+      qemu-user gdb-multiarch strace \
+ && rm -rf /var/lib/apt/lists/*
+
+# Ghidra headless decompiler, official NSA release, checksum-verified.
+ARG GHIDRA_URL=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+ARG GHIDRA_SHA256=2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67
+RUN curl -fsSL -o /tmp/ghidra.zip "$GHIDRA_URL" \
+ && echo "$GHIDRA_SHA256  /tmp/ghidra.zip" | sha256sum -c - \
+ && unzip -q /tmp/ghidra.zip -d /opt && rm /tmp/ghidra.zip \
+ && mv /opt/ghidra_* /opt/ghidra \
+ && sed -i 's/^MAXMEM=.*/MAXMEM=3G/' /opt/ghidra/support/analyzeHeadless
+
+COPY requirements.txt /tmp/requirements.txt
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+ENV PATH="/venv/bin:$PATH" PYTHONUNBUFFERED=1
+
+RUN useradd -u 10001 -m app && mkdir -p /data /jobs && chown app:app /data /jobs
+COPY ghidra_scripts /opt/rebench/ghidra_scripts
+COPY app /app
+WORKDIR /app
+USER app
+
+EXPOSE 8000
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]

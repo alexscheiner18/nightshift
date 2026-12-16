@@ -1,0 +1,16 @@
+# web app
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9
+httpx>=0.27
+# tool runtime
+r2pipe>=1.9
+# available to the model's python tool (sandbox)
+capstone>=5.0
+unicorn>=2.1
+pycryptodome>=3.20
+pyelftools>=0.31
+lief>=0.15
+# filesystem extractors binwalk/extract use
+ubi_reader>=0.8
+jefferson>=0.4
