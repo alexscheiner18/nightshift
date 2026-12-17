@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import agent
+import hardware
 import sandbox
 import tools
 import db
@@ -73,6 +74,8 @@ ENGINES = {
     "disk": "The Sleuth Kit, foremost, PhotoRec, libewf", "metadata": "ExifTool", "tool_catalog": "RE Bench", "load_tools": "RE Bench",
     "browser_test": "Chromium (Playwright)", "capa": "Mandiant capa", "floss": "Mandiant FLOSS",
     "goresym": "Mandiant GoReSym", "demangle": "c++filt",
+    "hw_devices": "RE Bench hardware bridge", "hw_read": "bridge: ddrescue, smartctl, pyserial, sigrok-cli, flashrom, i2c-tools",
+    "hw_write": "bridge: pyserial, flashrom, OpenOCD, i2c-tools (your approval)", "hw_job": "RE Bench hardware bridge",
 }
 
 
@@ -107,6 +110,18 @@ async def tool_check():
             res = {r["tool"]: r for r in json.loads(raw)}
             for name in tools.LOCAL:
                 res[name] = {"tool": name, "ok": True, "detail": "built into the app", "seconds": 0}
+            hw = {"ok": True, "detail": "no hardware bridge set up (Hardware page)"}
+            if hardware.configured():
+                try:
+                    h = await asyncio.to_thread(hardware.bridge, "GET", "/health", None, 8)
+                    missing = [k for k, v in h["tools"].items() if not v]
+                    hw = {"ok": True, "detail": f"bridge {h['host']} {h['version']}"
+                          + (" TEST MODE" if h.get("test_mode") else "")
+                          + (f"; not installed there: {', '.join(missing)}" if missing else "")}
+                except hardware.HwError as e:
+                    hw = {"ok": False, "detail": str(e)}
+            for name in ("hw_devices", "hw_read", "hw_write", "hw_job"):
+                res[name] = {"tool": name, "seconds": 0, **hw}
             _health.update(results=res, checked=time.time(), error=None)
         except Exception as e:
             _health.update(checked=time.time(), error=str(e))
@@ -187,7 +202,7 @@ def delete_project(pid: int):
     project_or_404(pid)
     if db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
         raise HTTPException(409, "a run is active in this project; cancel it first")
-    for t in ("findings", "files"):
+    for t in ("findings", "files", "hw_allowed"):
         db.ex(f"DELETE FROM {t} WHERE project_id=?", pid)
     db.ex("DELETE FROM steps WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", pid)
     db.ex("DELETE FROM runs WHERE project_id=?", pid)
@@ -357,6 +372,91 @@ async def events(rid: int, after: int = 0):
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+# ---------------------------------------------------------------- hardware bridge
+
+class BridgeSettings(BaseModel):
+    url: str
+    token: str | None = None   # None/empty keeps the saved token
+
+
+@app.get("/api/hardware")
+def hw_status():
+    out = {"configured": hardware.configured(), "url": hardware.get_setting("bridge_url"),
+           "token_set": bool(hardware.get_setting("bridge_token")), "ops": hardware.OPS}
+    if out["configured"]:
+        try:
+            out["health"] = hardware.bridge("GET", "/health", timeout=8)
+            out["devices"] = hardware.bridge_devices()
+        except hardware.HwError as e:
+            out["error"] = str(e)
+    return out
+
+
+@app.put("/api/hardware")
+def hw_save(body: BridgeSettings):
+    url = body.url.strip().rstrip("/")
+    if url and not re.fullmatch(r"https?://[\w.\-\[\]:]+(:\d+)?", url):
+        raise HTTPException(400, "address like http://100.64.1.2:8765")
+    hardware.set_setting("bridge_url", url)
+    if body.token:
+        hardware.set_setting("bridge_token", body.token.strip())
+    return hw_status()
+
+
+@app.get("/api/hardware/audit")
+def hw_audit_log():
+    local = db.q("SELECT a.*, p.name AS project FROM hw_audit a LEFT JOIN projects p ON p.id=a.project_id "
+                 "ORDER BY a.id DESC LIMIT 200")
+    appr = db.q("SELECT id,run_id,project_id,op,device,risk,status,scope,created,decided FROM approvals "
+                "ORDER BY id DESC LIMIT 100")
+    remote = None
+    if hardware.configured():
+        try:
+            remote = hardware.bridge("GET", "/audit?n=200", timeout=8)["entries"][::-1]
+        except hardware.HwError as e:
+            remote = [{"error": str(e)}]
+    return {"local": local, "approvals": appr, "bridge": remote}
+
+
+class AllowedDevices(BaseModel):
+    devices: list[dict]
+
+
+@app.get("/api/projects/{pid}/hardware")
+def hw_project(pid: int):
+    project_or_404(pid)
+    return {"allowed": hardware.allowed(pid)}
+
+
+@app.put("/api/projects/{pid}/hardware")
+def hw_project_set(pid: int, body: AllowedDevices):
+    project_or_404(pid)
+    hardware.set_allowed(pid, body.devices)
+    return {"allowed": hardware.allowed(pid)}
+
+
+class Decision(BaseModel):
+    decision: str      # approve | deny
+    scope: str = "once"
+
+
+@app.get("/api/approvals/{aid}")
+def approval(aid: int):
+    a = db.one("SELECT * FROM approvals WHERE id=?", aid)
+    if not a:
+        raise HTTPException(404)
+    return a
+
+
+@app.post("/api/approvals/{aid}")
+def approval_decide(aid: int, body: Decision):
+    if body.decision not in ("approve", "deny"):
+        raise HTTPException(400, "decision must be approve or deny")
+    try:
+        return hardware.decide(aid, body.decision, body.scope)
+    except hardware.HwError as e:
+        raise HTTPException(404, str(e))
 
 # ---------------------------------------------------------------- findings + report
 

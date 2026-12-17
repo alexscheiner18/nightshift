@@ -30,6 +30,16 @@ CREATE TABLE IF NOT EXISTS findings(
   id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, run_id INTEGER NOT NULL,
   title TEXT NOT NULL, detail TEXT NOT NULL, confidence TEXT NOT NULL,
   evidence TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS hw_allowed(
+  project_id INTEGER NOT NULL, device TEXT NOT NULL, label TEXT, kind TEXT, PRIMARY KEY(project_id, device));
+CREATE TABLE IF NOT EXISTS approvals(
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, project_id INTEGER NOT NULL, op TEXT NOT NULL,
+  device TEXT NOT NULL, params TEXT, risk TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'once', created REAL NOT NULL, decided REAL);
+CREATE TABLE IF NOT EXISTS hw_audit(
+  id INTEGER PRIMARY KEY, project_id INTEGER, run_id INTEGER, op TEXT, device TEXT, params TEXT, job TEXT,
+  status TEXT, detail TEXT, created REAL NOT NULL);
 """
 
 

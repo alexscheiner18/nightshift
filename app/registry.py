@@ -30,6 +30,9 @@ CATEGORIES = {
     "build": ("Build deliverables: write files for the user and test HTML tools in a browser",
               ["write_file", "edit_file", "browser_test"]),
     "compare": ("Compare files or versions, match byte patterns", ["diff", "yara"]),
+    "hardware": ("Real hardware on the bridge machine (only devices the user enabled): drive health and imaging, "
+                 "serial consoles, logic analyzer, I2C, SPI flash, SWD/JTAG debug probes",
+                 ["hw_devices", "hw_read", "hw_write", "hw_job"]),
     "forensics": ("Disk images (dd, E01): partitions, files incl. deleted, recovery, timelines, carving; file "
                   "metadata (EXIF, GPS, documents)", ["disk", "metadata", "extract", "entropy"]),
 }
@@ -143,6 +146,12 @@ def initial_tools(pid: int, prompt: str, schemas) -> tuple[set, list[str]]:
     for rx, c in PROMPT_HINTS:
         if re.search(rx, prompt or "", re.I):
             cats.add(c)
+    hw = db.q("SELECT kind FROM hw_allowed WHERE project_id=?", pid)
+    if hw:
+        cats.add("hardware")
+        for h in hw:
+            cats |= {"serial": {"captures"}, "logic": {"captures"}, "block": {"forensics"}, "spi": {"firmware"},
+                     "swd": {"firmware"}, "i2c": {"captures"}}.get(h["kind"], set())
     if not cats:
         cats = {"native", "firmware"}
     names = set(CORE)

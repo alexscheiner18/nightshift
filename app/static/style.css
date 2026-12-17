@@ -125,6 +125,15 @@ input[type=file]::file-selector-button { font: inherit; background: var(--panel2
   border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; margin-right: 10px; cursor: pointer; }
 .ptitle { font-size: 20px; margin: 10px 0 4px; word-break: break-word; }
 .settings summary { cursor: pointer; }
+.approval { border: 1px solid var(--warn); border-radius: 10px; padding: 10px 12px; margin: 8px 0;
+  background: #2a2414; }
+.approval.write { border-color: var(--bad); background: #2c1716; }
+.approval pre { white-space: pre-wrap; margin: 6px 0 10px; font-size: 13px; }
+.approval .decided { font-weight: 600; }
+.hwdev { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.hwdev:last-child { border-bottom: 0; }
+.hwlog { max-height: 420px; overflow: auto; font-size: 12px; }
+.hwlog div { padding: 3px 0; border-bottom: 1px solid var(--line); }
 .card.outputs { border-color: #2f6f4f; background: #12241b; }
 .card.outputs h2 { color: #8fd4ae; }
 a.btn { display: inline-block; padding: 3px 12px; border: 1px solid #3d5a80; border-radius: 6px; font-size: 13px; }

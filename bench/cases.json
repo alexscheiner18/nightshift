@@ -209,5 +209,21 @@
       "CORAL-HARBOR-8812",
       "PixelForge X2"
     ]
+  },
+  {
+    "id": "hwrouter",
+    "skill": "live hardware via the bridge (TEST MODE emulation): serial console autobaud + command (approved), SPI flash read, find config in flash",
+    "files": [],
+    "hardware": [
+      "serial:ttyUSB-fake",
+      "spi:dummy"
+    ],
+    "approve": "approve",
+    "prompt": "A router board is connected to the hardware bridge: its serial console on a USB-UART adapter and its SPI flash chip on a clip. Identify the board model and its serial number (the serial number is in the bootloader environment, not the boot log), and recover the Wi-Fi password stored in the flash.",
+    "expect": [
+      "Lumenet AX1800",
+      "LMN-2291-X",
+      "harbor-lantern-7731"
+    ]
   }
 ]

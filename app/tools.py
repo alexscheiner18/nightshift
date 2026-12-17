@@ -5,6 +5,7 @@ Every other tool is sent to the rebench-sandbox container (no network) via sandb
 import json
 
 import db
+import hardware
 import registry
 import sandbox
 
@@ -186,6 +187,24 @@ SCHEMAS = [
     _fn("metadata", "ExifTool metadata of a file or a whole folder: camera make/model, GPS position, dates, "
         "author/company, software, document properties (photos, PDFs, Office files, media, executables). grep "
         "filters tags or values.", {"path": P, "grep": S, "offset": I}, ["path"]),
+    _fn("hw_devices", "List the real hardware devices the user enabled for this project on the hardware bridge, "
+        "and which operations each supports. Call this first when the task involves physical hardware."),
+    _fn("hw_read", "Read-only hardware operation on an enabled device (does not change the device): smart, image "
+        "(whole drive, ddrescue), host_info, serial_autobaud, serial_capture, logic_capture, i2c_dump, "
+        "spi_flash_read. Results are saved under hardware/ in the project. Long jobs (imaging) return a job id: "
+        "collect later with hw_job.",
+        {"device": S, "op": {"type": "string", "enum": [k for k, v in hardware.OPS.items() if v[0] == "read"]},
+         **hardware.SCHEMA_PARAMS}, ["device", "op"]),
+    _fn("hw_write", "Hardware operation that changes or may disturb a device: serial_send (type into a console), "
+        "i2c_scan, swd_regs / swd_dump (halt the CPU), spi_flash_write, swd_program (file=<project path>). The "
+        "USER must approve it in the UI; the call waits for them. Give a clear reason. If they deny it, do not "
+        "retry.",
+        {"device": S, "op": {"type": "string", "enum": [k for k, v in hardware.OPS.items() if v[0] != "read"]},
+         "reason": {"type": "string", "description": "why this is needed, shown to the user"},
+         "file": P, "data": {"type": "string", "description": "serial_send: text to send, escapes like \\r allowed"},
+         **hardware.SCHEMA_PARAMS}, ["device", "op", "reason"]),
+    _fn("hw_job", "Check a long hardware job (from hw_read/hw_write) and download its result when done; "
+        "cancel=true stops it.", {"job": S, "cancel": {"type": "boolean"}}, ["job"]),
     _fn("capa", "Mandiant capa: identifies what a program DOES from its code (e.g. 'encrypt data using AES', "
         "'create TCP socket', 'check for debugger', 'persist via registry', 'parse PE header'), with ATT&CK/MBC "
         "tags. Works on PE, ELF, .NET and shellcode. Run it early on an unknown binary to know where to look; "
@@ -361,7 +380,9 @@ def t_load_tools(pid, run_id, category, **_):
 
 LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding": t_record_finding,
          "tool_catalog": t_tool_catalog, "load_tools": t_load_tools,
-         "write_file": t_write_file, "edit_file": t_edit_file}
+         "write_file": t_write_file, "edit_file": t_edit_file,
+         "hw_devices": hardware.t_hw_devices, "hw_read": hardware.t_hw_read, "hw_write": hardware.t_hw_write,
+         "hw_job": hardware.t_hw_job}
 
 
 def execute(pid: int, run_id: int, name: str, args: dict) -> str:

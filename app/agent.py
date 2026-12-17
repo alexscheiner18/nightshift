@@ -163,6 +163,13 @@ def system_prompt(pid: int) -> str:
     flist = "\n".join(f"- {f['name']} ({f['size']} bytes)" for f in files) or "- (none)"
     prior = db.q("SELECT id,title,confidence FROM findings WHERE project_id=? ORDER BY id", pid)
     plist = "\n".join(f"- #{f['id']} [{f['confidence']}] {f['title']}" for f in prior) or "- (none yet)"
+    hwdev = db.q("SELECT device, label FROM hw_allowed WHERE project_id=?", pid)
+    hw = ("Real hardware is attached to this project through the hardware bridge: "
+          + "; ".join(f"{d['device']} ({d['label']})" for d in hwdev)
+          + ". Start with hw_devices. Prefer read-only operations (hw_read); save results, then analyse the files "
+          "with the normal tools. hw_write asks the user and waits: use it only when reading is not enough, "
+          "say exactly why in reason, and never retry a denied action. For an unknown serial port run "
+          "serial_autobaud first. Never image or write a device the user did not enable.\n\n") if hwdev else ""
     return f"""You are a careful reverse-engineering analyst. You examine files the user uploaded, \
 and you can only see them through your tools.
 
@@ -211,7 +218,7 @@ You start with the tools that fit these files; if you need another kind (decompi
 captures, building files...), call tool_catalog, then load_tools. Never invent addresses, strings or values that \
 did not appear in tool output. If a tool errors, read the error, adapt and try another approach.
 
-Files in this project:
+{hw}Files in this project:
 {flist}
 
 Findings already recorded in this project (from earlier questions):

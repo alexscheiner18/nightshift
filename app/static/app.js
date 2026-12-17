@@ -151,6 +151,7 @@ function route() {
   const m = location.hash.match(/^#\/p\/(\d+)(?:\/r\/(\d+))?/);
   if (m) renderProject(+m[1], m[2] ? +m[2] : null);
   else if (location.hash === "#/tools") renderTools();
+  else if (location.hash === "#/hardware") renderHardware();
   else renderHome();
 }
 window.addEventListener("hashchange", route);
@@ -340,7 +341,9 @@ async function renderProject(pid, runId) {
   const selected = runId || (p.runs[0] && p.runs[0].id) || null;
   drawFindings(p.findings);
   drawHistory(p.runs, selected);
-  view.replaceChildren(settings, askCard, runCard, outCard, findCard, filesCard, histCard);
+  const hwCard = el("div", { class: "card", hidden: true });
+  drawHardwareCard(hwCard, pid);
+  view.replaceChildren(settings, askCard, runCard, outCard, findCard, filesCard, hwCard, histCard);
   if (selected) showRun(runCard, selected, refresh);
   else runCard.replaceChildren(el("h2", { text: "Run" }), el("p", { class: "dim", text: "Ask a question to start." }));
 }
@@ -356,6 +359,7 @@ function argText(tool, a) {
 function stepEl(s) {
   const k = s.kind;
   if (k === "status") return el("div", { class: "step status", text: "• " + s.content });
+  if (k === "approval") return approvalEl(s);
   if (k === "error") return el("div", { class: "step error", text: "✖ " + s.content });
   if (k === "answer") return el("div", { class: "step answer" }, md(s.content));
   if (k === "assistant") return el("div", { class: "step assistant" }, md(s.content));
@@ -490,6 +494,155 @@ async function showRun(card, rid, onEnd) {
       drawHead(); drawLive(); drawAnswer(); onEnd();
     });
   }
+}
+
+// ------------------------------------------------------------------ hardware
+function approvalEl(s) {
+  const m = s.meta || {};
+  const box = el("div", { class: "approval" + (m.risk === "write" ? " write" : "") });
+  const head = el("div", {}, "✋ ", el("b", { text: "The model asks to use hardware" }),
+    el("span", { class: "dim small", text: "  · it waits for your answer (30 min)" }));
+  const btns = el("div", { class: "row" });
+  const pre = el("pre", { text: s.content || "" });
+  box.append(head, pre, btns);
+  async function decide(decision, scope) {
+    btns.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    try { draw(await api("POST", `/api/approvals/${m.approval_id}`, { decision, scope })); }
+    catch (e) { btns.append(el("span", { class: "err", text: e.message })); }
+  }
+  function draw(a) {
+    if (a.status === "pending") {
+      btns.replaceChildren(
+        el("button", { text: "Approve", onclick: () => decide("approve", "once") }),
+        m.run_scope_ok ? el("button", { class: "ghost", text: "Approve for this run",
+          title: "Also allow further text sent to this serial port during this run",
+          onclick: () => decide("approve", "run") }) : "",
+        el("button", { class: "danger", text: "Deny", onclick: () => decide("deny") }));
+      return true;
+    }
+    const txt = { approved: a.scope === "run" ? "✅ Approved for this run" : "✅ Approved", denied: "⛔ Denied",
+      expired: "⌛ Not answered in time (treated as denied)" }[a.status] || a.status;
+    btns.replaceChildren(el("span", { class: "decided", text: txt }),
+      a.decided ? el("span", { class: "dim small", text: " · " + ago(a.decided) }) : "");
+    return false;
+  }
+  let seen = false;
+  (async function poll() {
+    if (box.isConnected) seen = true; else if (seen) return;   // card left the page: stop
+    let again = true;
+    try { again = draw(await api("GET", `/api/approvals/${m.approval_id}`)); } catch {}
+    if (again) setTimeout(poll, 2000);
+  })();
+  return box;
+}
+
+async function drawHardwareCard(card, pid) {
+  let hw, al;
+  try { [hw, al] = await Promise.all([api("GET", "/api/hardware"), api("GET", `/api/projects/${pid}/hardware`)]); }
+  catch { return; }
+  if (!hw.configured) return;
+  card.hidden = false;
+  const allowed = new Map(al.allowed.map((d) => [d.id, d]));
+  const devs = new Map((hw.devices || []).map((d) => [d.id, d]));
+  for (const [id, d] of allowed) if (!devs.has(id)) devs.set(id, { ...d, missing: true });
+  const note = el("span", { class: "dim small" });
+  async function save() {
+    try {
+      await api("PUT", `/api/projects/${pid}/hardware`, { devices: [...allowed.values()] });
+      note.textContent = `saved · ${allowed.size} enabled`;
+    } catch (e) { note.textContent = e.message; }
+  }
+  const rows = [...devs.values()].map((d) => {
+    const cb = el("input", { type: "checkbox", checked: allowed.has(d.id), onchange: () => {
+      if (cb.checked) allowed.set(d.id, { id: d.id, label: d.label, kind: d.kind }); else allowed.delete(d.id);
+      save(); } });
+    return el("label", { class: "hwdev" }, cb,
+      el("span", { class: "mono small", text: d.id }),
+      el("span", { class: "grow small", text: d.label || "" }),
+      d.missing ? el("span", { class: "bad small", text: "not connected" }) : "",
+      d.protected ? el("span", { class: "dim small", title: d.why_protected || "",
+        text: d.kind === "block" ? "in use: health only" : "protected" }) : "");
+  });
+  card.replaceChildren(el("details", { open: allowed.size > 0 },
+    el("summary", {}, el("h2", { style: "display:inline", text: `Hardware (${allowed.size} enabled)` })),
+    el("p", { class: "dim small", text: "Tick the devices this project's runs may use. Reading is automatic; " +
+      "anything that changes or disturbs a device asks you first. " +
+      (hw.error ? "Bridge: " + hw.error : `Bridge: ${hw.health.host}${hw.health.test_mode ? " (TEST MODE)" : ""}`) }),
+    ...(rows.length ? rows : [el("p", { class: "dim small", text: "No devices on the bridge." })]),
+    el("div", { class: "row" }, note)));
+}
+
+async function renderHardware() {
+  view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
+  let hw;
+  try { hw = await api("GET", "/api/hardware"); }
+  catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+  const url = el("input", { type: "url", placeholder: "http://100.x.y.z:8765", value: hw.url || "", style: "min-width:18em" });
+  const tok = el("input", { type: "password", placeholder: hw.token_set ? "(saved; type to replace)" : "token from install.sh",
+    style: "min-width:18em", autocomplete: "off" });
+  const msg = el("span", { class: "small" });
+  const statusBox = el("div");
+  const devBox = el("div");
+  const logBox = el("div", { class: "hwlog" });
+  function draw() {
+    statusBox.replaceChildren(!hw.configured ? el("p", { class: "dim", text: "Not set up yet." })
+      : hw.error ? el("p", { class: "err", text: hw.error })
+      : el("p", {}, "✅ Connected to ", el("b", { text: hw.health.host }),
+          ` · bridge ${hw.health.version}`, hw.health.test_mode ? el("b", { class: "bad", text: " · TEST MODE (emulated devices)" }) : "",
+          hw.health.allow_writes ? "" : " · read-only",
+          ` · ${gb(hw.health.free_bytes)} free for images`,
+          el("div", { class: "dim small", text: "Tools on the bridge: " + Object.entries(hw.health.tools)
+            .map(([k, v]) => (v ? "✓ " : "✗ ") + k).join("  ") })));
+    devBox.replaceChildren(...(hw.devices || []).map((d) => el("div", { class: "hwdev" },
+      el("span", { class: "mono small", text: d.id }), el("span", { class: "grow small", text: d.label }),
+      el("span", { class: "dim small", text: d.ops.join(", ") }),
+      d.protected ? el("span", { class: "dim small", title: d.why_protected, text: "🔒 " + (d.why_protected || "protected") }) : "")));
+  }
+  async function save() {
+    msg.textContent = "Saving…";
+    try { hw = await api("PUT", "/api/hardware", { url: url.value, token: tok.value || null }); tok.value = "";
+      msg.textContent = hw.error ? "Saved, but: " + hw.error : "Saved."; draw(); }
+    catch (e) { msg.textContent = e.message; }
+  }
+  async function loadLog() {
+    let a;
+    try { a = await api("GET", "/api/hardware/audit"); } catch (e) { logBox.textContent = e.message; return; }
+    const t = (x) => (x ? new Date(x * 1000).toLocaleString() : "");
+    const items = [
+      ...a.approvals.map((x) => el("div", {}, el("span", { class: "dim", text: t(x.created) + "  " }),
+        `approval #${x.id}: ${x.op} on ${x.device} (${x.risk}) → `, el("b", { text: x.status + (x.scope === "run" ? " for run" : "") }),
+        el("a", { href: `#/p/${x.project_id}/r/${x.run_id}`, text: "  run " + x.run_id }))),
+      ...a.local.map((x) => el("div", {}, el("span", { class: "dim", text: t(x.created) + "  " }),
+        `${x.op} on ${x.device} · job ${x.job} → `, el("b", { text: x.status }), x.detail ? " · " + x.detail.slice(0, 160) : "",
+        x.project ? el("span", { class: "dim", text: "  (" + x.project + ")" }) : ""))];
+    logBox.replaceChildren(el("h3", { class: "small", text: "In RE Bench" }), ...(items.length ? items : [el("div", { class: "dim", text: "Nothing yet." })]),
+      el("h3", { class: "small", text: "On the bridge (append-only, the model cannot change it)" }),
+      ...((a.bridge || []).length ? a.bridge.map((x) => el("div", { class: "mono" },
+        x.error ? el("span", { class: "err", text: x.error })
+          : `${x.time} ${x.event} ${x.op || ""} ${x.device || ""} ${x.status || ""} ${x.job || ""} ${(x.message || "").slice(0, 120)}`))
+        : [el("div", { class: "dim", text: hw.configured ? "Empty." : "No bridge." })]));
+  }
+  view.replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" })),
+      el("h1", { style: "font-size:20px;margin:10px 0", text: "Hardware bridge" }),
+      el("p", { class: "dim small", text: "A small service on the machine your hardware plugs into (spare laptop or Pi). " +
+        "The model can only use devices you tick in a project, reads freely, and must ask you before anything that " +
+        "changes or disturbs a device. Disks are imaged through read-only access; flash and microcontrollers are " +
+        "backed up before any write." }),
+      el("div", { class: "row" }, url, tok, el("button", { text: "Save", onclick: save }), msg),
+      statusBox),
+    el("div", { class: "card" }, el("h2", { text: "Devices on the bridge" }), devBox,
+      el("p", { class: "dim small", text: "Disks with anything mounted are locked to health checks: unmount them to image." })),
+    el("div", { class: "card" }, el("details", { open: !hw.configured },
+      el("summary", {}, el("h2", { style: "display:inline", text: "Set up a bridge" })),
+      el("ol", { class: "small" },
+        el("li", { text: "Copy the bridge folder from the RE Bench repo to the laptop or Pi (scp -r bridge user@laptop:)." }),
+        el("li", { text: "On it: cd bridge && sudo sh install.sh (Kali, Raspberry Pi OS, Debian, Ubuntu)." }),
+        el("li", { text: "Paste the address and token it prints here and Save. Use its Tailscale address if you have Tailscale." }),
+        el("li", { text: "Plug in adapters (USB-serial, CH341A, logic analyzer, ST-Link...) and reload this page." })))),
+    el("div", { class: "card" }, el("h2", { text: "Activity log" }), logBox));
+  draw(); loadLog();
 }
 
 // ------------------------------------------------------------------ tools

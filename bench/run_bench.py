@@ -79,10 +79,24 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
         call(base, "PATCH", f"/api/projects/{pid}", {"num_gpu": gpu})
     for f in case["files"]:
         call(base, "POST", f"/api/projects/{pid}/files", form_file=HERE / f)
+    if case.get("hardware"):  # devices on the (test) hardware bridge this project may use
+        have = {d["id"]: d for d in call(base, "GET", "/api/hardware").get("devices", [])}
+        missing = [d for d in case["hardware"] if d not in have]
+        if missing:
+            return {"case": case["id"], "pass": False, "status": "skipped", "error": f"bridge lacks {missing}",
+                    "missing": [], "seconds": 0, "tool_calls": 0, "tool_errors": 0, "verified_by_running": False}
+        call(base, "PUT", f"/api/projects/{pid}/hardware", {"devices": [have[d] for d in case["hardware"]]})
     rid = call(base, "POST", f"/api/projects/{pid}/runs", {"prompt": case["prompt"]})["id"]
     t0 = time.time()
+    approvals = {}
     while True:
         r = call(base, "GET", f"/api/runs/{rid}")
+        for s in r["steps"]:  # play the user: approve (or deny) what the model asks for
+            aid = (s.get("meta") or {}).get("approval_id") if s["kind"] == "approval" else None
+            if aid and aid not in approvals:
+                d = case.get("approve", "approve")
+                call(base, "POST", f"/api/approvals/{aid}", {"decision": d, "scope": "once"})
+                approvals[aid] = f"{s['tool']}: {d}"
         if r["status"] not in ("queued", "running"):
             break
         if time.time() - t0 > timeout:
@@ -111,6 +125,7 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
         "findings": len(findings), "gen_tokens": r.get("gen_tokens"), "ctx_used": r.get("ctx_used"),
         "avg_tps": round(sum(tps) / len(tps), 1) if tps else None,
         **({"html_grade": graded} if graded is not None else {}),
+        **({"approvals": list(approvals.values())} if approvals else {}),
     }
 
 
