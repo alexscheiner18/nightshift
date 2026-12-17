@@ -1,77 +1,77 @@
-# Hardware bridge: design proposal
+# Hardware bridge
 
-Status: **proposal only, not built.** Everything RE Bench does today works on files. This page covers how it
-could talk to real hardware (a failing drive, a board's UART/SWD header, a laptop's SPI flash) without weakening
-the sandbox. A few decisions are yours, listed at the end.
+Lets RE Bench's model work with real hardware (drives, serial consoles, flash chips, debug probes) plugged into
+a **separate machine** (your Kali ThinkPad, or a Pi 5), never the homeserver.
 
-## The rule it keeps
+## How it stays safe
 
-The model never touches a device directly. It asks, a small separate service on the machine the hardware is
-plugged into does the work, and **anything that writes needs your click in the UI**. Reads produce files
-(disk images, flash dumps, captures, logs) that land in the project, and from there the existing tools take over.
-For example, recovery runs on the image, never on the original drive.
+- **No shell.** The bridge (`bridge/rebench_bridge.py`) accepts only 14 named operations, each with checked
+  settings. Anything else is refused.
+- **You choose the devices.** Each project has a Hardware card; the model can only use devices you tick there.
+- **Reads are automatic; anything else asks you.** Operations that change a device (serial_send, flash write,
+  microcontroller programming) or may disturb it (I2C scan, halting a CPU over SWD) show an approval card in the
+  run. The run waits up to 30 minutes; no answer counts as "no". A denied action is not retried. There is no
+  "write without asking" switch. Typing into a serial console can be approved for the rest of one run.
+- **Drives can't be written.** To image a drive, the root helper gives the bridge user a temporary *read-only*
+  permission on that one disk. Disks with anything mounted (or used by swap, LVM or RAID), and the bridge
+  machine's own system disk, can't be imaged; SMART health checks still work on them.
+- **Backups before writes.** Before writing a flash chip, the bridge reads it until two reads match and saves
+  that as backup_before_write.bin. The image must match the chip size, and flashrom must report VERIFIED after
+  writing. Before programming a microcontroller, the bridge saves the current contents first.
+- **Audit log.** The bridge appends every request to `/var/lib/rebench-bridge/audit.jsonl`, which the model
+  can't reach. RE Bench keeps its own log and every approval decision (Hardware page, Activity log).
+- **Token + private network.** The bridge requires a random token, and it's best reached over Tailscale.
 
-## Pieces
+## Operations
 
-1. **Bridge agent** (`rebench-bridge`): a small Python service on the machine with the USB devices (the server,
-   or a separate box: see decisions). It is the only process with device access, and it runs as its own user.
-   It talks to the app over one authenticated local channel. It exposes **only an allow-list of operations**, never
-   a shell:
+| Op | Risk | Device | Tool on the bridge |
+|---|---|---|---|
+| smart | read | drive | smartctl (SATA/NVMe health) |
+| image | read | drive | ddrescue (fast pass, then retries; map of unreadable areas) |
+| host_info | read | the bridge machine | dmidecode, acpidump, lspci, lsusb, sensors |
+| serial_autobaud / serial_capture | read | USB-serial adapter | pyserial |
+| logic_capture | read | logic analyzer | sigrok-cli (.sr, decoded in RE Bench) |
+| i2c_dump | read | I2C bus | i2cdump |
+| spi_flash_read | read | CH341A / FT2232 / Pi SPI | flashrom (read until two reads match) |
+| i2c_scan, swd_regs, swd_dump | caution | I2C / debug probe | i2cdetect, OpenOCD |
+| serial_send, spi_flash_write, swd_program | write | | pyserial, flashrom, OpenOCD |
 
-   | Operation | Program | Reads / writes |
-   |---|---|---|
-   | list devices (USB, block, serial, PCI) | lsusb, lsblk, lspci, udevadm | read |
-   | drive health | smartctl -a, nvme smart-log/error-log | read |
-   | image a drive | ddrescue (with mapfile, so it can resume and retry bad sectors) | read source, write image file |
-   | serial console capture | pyserial (fixed baud list), timed | read |
-   | logic analyzer capture | sigrok-cli with a supported analyzer | read |
-   | I²C scan / read | i2cdetect, i2cget / i2cdump | read; scans can confuse some chips, so ask first |
-   | SPI flash read | flashrom -p <programmer> -r | read |
-   | SWD/JTAG halt, dump memory | OpenOCD / pyOCD: halt, mdw, dump_image | read (halting affects the target) |
-   | host info | dmidecode, acpidump, sensors | read |
-   | **write ops** (flash, write disk, set registers, I²C/SPI write, erase) | flashrom -w, openocd program, i2cset | **write: needs your approval each time** |
+Results land in the project under `hardware/` and the normal tools analyse them (disk, binwalk, sigrok,
+decompile...).
 
-2. **Device selection.** The UI gets a "Hardware" panel listing what the bridge sees. You tick the devices a
-   project may use (by stable ID: USB serial number or WWN, never /dev/sdX, which changes between boots). The
-   model can only name devices you ticked, so it can't wander onto the server's own disks.
+## Setting up the ThinkPad (or a Pi 5)
 
-3. **Approvals.** Write operations become a pending card in the run view ("flashrom will WRITE 8 MB to
-   W25Q64 on CH341A #A1B2. Approve / Deny"). The run waits. Nothing destructive happens from a model decision
-   alone. A per-project "allow writes" switch could exist for bench setups, off by default.
+1. Copy the `bridge` folder from the repo to it, e.g. `scp -r bridge you@thinkpad:`.
+2. On it: `cd bridge && sudo sh install.sh`. This installs the tools and a `rebench-bridge` system user, the
+   root helper plus a sudoers rule that allows only that helper, udev rules for USB programmers, and a systemd
+   service. It prints an address and a token.
+3. In RE Bench, open **Hardware**, paste the address and token, and press Save.
+4. Plug in an adapter, reload, then tick it in a project's Hardware card.
 
-4. **Audit log.** Every bridge call (who asked, device, command, duration, sha256 of the output) goes in an
-   append-only log the model can't edit, shown in the UI.
+A Pi Zero 2 W is too small (512 MB of RAM, one USB port, too slow for imaging drives).
 
-5. **Model tools**: a new `hardware` category with three or four small tools (`hw_devices`, `hw_read`,
-   `hw_capture`, `hw_request_write`), loaded only when a project has devices ticked. Results are files plus a
-   short summary, same as today.
+## Tested so far
 
-## Where the hardware plugs in (decision 1)
+Tested with emulated devices (TEST MODE bridge on the homeserver; the Hardware page says so):
+- serial console: autobaud, capture, send with approval
+- flashrom emulated W25Q128 chip: read, wrong-size write refused, write with backup and verify, readback
+- sigrok demo analyzer
+- imaging from a disk-image file
+- denied approvals, a device not ticked for the project, path tricks on downloads, no token
 
-- **A. The homeserver.** Simplest. But USB passthrough into containers, and a process with raw disk access, on
-  the box that also runs Ambient, Omada, Vaultwarden and Plex. A mistake there has a bigger blast radius.
-- **B. A separate small machine** (an old laptop or a Pi 5 running Kali or Ubuntu, which you already have) running
-  only the bridge agent, reachable from RE Bench over Tailscale. Best isolation: a failing drive or a
-  misbehaving board can't affect the server. **My recommendation.**
-- **C. Your Windows PC.** Possible (most tools run on Windows), but mixing it with your daily machine is the
-  least isolated option.
+Qwen 4 passed the `hwrouter` benchmark: it identified the board from the console, read the serial number with
+one approved `printenv`, and found the Wi-Fi password in the flash dump.
 
-## Safety notes
+**Not yet tested on real hardware:** SWD/JTAG (OpenOCD), I2C, real USB adapters, and real drives (the
+read-only permission, SMART). The install script is untested on Kali itself. Check these the first time
+you plug something in.
 
-- Imaging a failing drive: ddrescue reads only. Don't run SMART self-tests or filesystem repair on a dying drive
-  before it's imaged. The bridge would enforce that order.
-- BitLocker (Dislocker) needs your recovery key: you'd type it into the UI, never the model; it's used once and
-  not stored.
-- SWD/JTAG: halting a running device is safe for analysis but can trip watchdogs on live equipment. Flashing a
-  microcontroller or BIOS can brick it; this is exactly what the approval card is for.
-- Nothing from the bridge goes to the internet. The sandbox stays network-less; captured files reach it as
-  normal project files.
+## Adapters worth having (cheap, all supported)
 
-## What you need to decide
-
-1. Where hardware plugs in: A, **B (recommended)**, or C.
-2. Which first: I'd start with **drive imaging + SMART** (most common recovery job, read-only) and **UART
-   console capture**, then SPI flash read, then SWD.
-3. Whether a per-project "allow writes without asking" switch should exist at all (default off).
-4. Which adapters you own (USB-UART, CH341A, logic analyzer, ST-Link/J-Link, USB-SATA dock), so the first
-   version is tested on real hardware rather than guesses.
+- **USB-UART adapter, 3.3 V** (CP2102 or FT232RL; one with a 1.8 V option helps with newer boards): serial
+  consoles.
+- **CH341A programmer + SOIC-8 test clip** (get the 1.8 V adapter too): reading SPI flash on routers, BIOS
+  chips, and IoT boards.
+- **USB logic analyzer** (24 MHz 8-channel "Saleae-compatible" fx2lafw): decoding UART, SPI and I2C.
+- **ST-Link V2** (or a Raspberry Pi Pico flashed as debugprobe): SWD on STM32 and other Cortex-M chips.
+- **USB 3 to SATA/NVMe dock or adapter**: imaging and checking drives.
