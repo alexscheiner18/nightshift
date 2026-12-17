@@ -5,6 +5,7 @@ Every other tool is sent to the rebench-sandbox container (no network) via sandb
 import json
 
 import db
+import registry
 import sandbox
 
 MODEL_CAP = 6000  # chars of a tool result the model sees per call
@@ -70,9 +71,10 @@ SCHEMAS = [
         "'obj.table') or by address (e.g. '0x2040'). Uses the symbol table for the exact size, shows hex + "
         "ASCII. Use this whenever code references a global and you need its contents.",
         {"path": P, "name": S, "max_bytes": I, "arch": S, "bits": I, "base_address": S}, ["path", "name"]),
-    _fn("diff", "Compare two files. mode summary (sizes, similarity), bytes (byte-level differences) or "
-        "functions (which functions changed, for comparing firmware/binary versions).",
-        {"path_a": P, "path_b": P, "mode": {"type": "string", "enum": ["summary", "bytes", "functions"]}},
+    _fn("diff", "Compare two files. mode summary (sizes, similarity), bytes (byte-level differences), "
+        "functions (which functions changed, for comparing firmware/binary versions) or text (unified diff of "
+        "text files, e.g. two .dts or device-tree .summary.txt files, configs, decompiled sources).",
+        {"path_a": P, "path_b": P, "mode": {"type": "string", "enum": ["summary", "bytes", "functions", "text"]}},
         ["path_a", "path_b"]),
     _fn("yara", "Scan files with YARA rules you write (e.g. to find a byte pattern family or confirm "
         "signatures). Shows matching strings with offsets.",
@@ -83,7 +85,8 @@ SCHEMAS = [
         {"path": P}, ["path"]),
     _fn("extract", "Unpack something into extracted/<name>/. method auto picks by file type: archives "
         "(zip/7z/tar/gz/xz/zstd/cpio/iso/cab) via 7z, SquashFS, UBI, JFFS2, UPX-packed binaries, Android APK "
-        "(apktool: manifest, resources, smali), device-tree blobs (to .dts), U-Boot uImages; anything else "
+        "(apktool: manifest, resources, smali), device trees (.dtb to .dts, plus a hardware summary: every device with "
+        "compatible, status, register ranges, interrupts, clocks/GPIO links), U-Boot uImages; anything else "
         "goes to recursive binwalk extraction. Then call list_files.",
         {"path": P, "method": {"type": "string", "enum": ["auto", "binwalk", "7z", "unsquashfs", "ubi", "jffs2",
                                                           "upx", "apktool", "dtc", "uimage", "lz4"]}},
@@ -123,14 +126,50 @@ SCHEMAS = [
         "e.g. try a recovered password.",
         {"path": P, "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "sysroot": S,
          "trace": {"type": "boolean"}, "timeout": I}, ["path"]),
-    _fn("gdb", "Debug an x86-64 binary with gdb in batch mode (sandboxed). Give a list of gdb commands, e.g. "
+    _fn("gdb", "Debug an ELF binary with gdb in batch mode (sandboxed): x86-64 natively; ARM, AArch64, MIPS, "
+        "RISC-V, PowerPC and others under qemu's gdb stub (the program is already stopped at its first "
+        "instruction, 'run' continues it; a dynamically linked firmware binary needs sysroot=<its extracted root "
+        "filesystem>). Give a list of gdb commands, e.g. "
         "['break *0x401136', 'run', 'info registers', 'x/16bx $rsp']. Program stdin comes from 'stdin' "
         "(use 'run < input.txt'). Address randomization is on, so for PIE binaries write addresses relative "
         "to $base, the load address: Ghidra address 0x1012ee (base 0x100000) or r2 address 0x12ee is "
         "'break *($base+0x12ee)'. E.g. ['break *($base+0x12ee)', 'run', 'x/78bx $rsp+0x60', 'x/s $rdi']. "
         "Useful to dump a buffer after the program decrypted it.",
         {"path": P, "commands": {"type": "array", "items": {"type": "string"}},
-         "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "timeout": I}, ["path", "commands"]),
+         "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "timeout": I, "sysroot": S},
+        ["path", "commands"]),
+    _fn("xrefs", "Ghidra cross-references and call trees (uses the decompile analysis). mode refs (default): for a "
+        "function, who calls it (with call sites), what it calls, and the globals/strings it reads or writes; for "
+        "a global, string or address: every function that reads, writes or takes its address. mode callees / "
+        "callers: call tree below / above a function, depth 1-5 (default 2). target: function name, address "
+        "(0x...), global name, or str:<text> to find who uses a string. E.g. target='str:password' finds the "
+        "check routine.",
+        {"path": P, "target": S, "mode": {"type": "string", "enum": ["refs", "callees", "callers"]},
+         "depth": I, "grep": S, "offset": I, "processor": S, "base_address": S}, ["path", "target"]),
+    _fn("capa", "Mandiant capa: identifies what a program DOES from its code (e.g. 'encrypt data using AES', "
+        "'create TCP socket', 'check for debugger', 'persist via registry', 'parse PE header'), with ATT&CK/MBC "
+        "tags. Works on PE, ELF, .NET and shellcode. Run it early on an unknown binary to know where to look; "
+        "verbose=true lists the function addresses behind each capability (then decompile those). First run on a "
+        "file can take minutes; later calls are instant. grep filters lines.",
+        {"path": P, "verbose": {"type": "boolean"},
+         "format": {"type": "string", "enum": ["auto", "pe", "elf", "dotnet", "sc32", "sc64"]},
+         "grep": S, "offset": I}, ["path"]),
+    _fn("floss", "Mandiant FLOSS: recovers strings that plain strings misses: strings DECODED at runtime by the "
+        "program's own decoding routines (emulated), STACK strings built byte by byte, and TIGHT strings. Also "
+        "extracts Go and Rust strings properly (they are not NUL-terminated). Best on Windows PE and shellcode; "
+        "on other formats it gives static/language strings. only: which kinds (static, decoded, stack, tight; "
+        "default decoded+stack+tight). grep filters lines.",
+        {"path": P, "only": {"type": "array", "items": {"type": "string", "enum": ["static", "decoded", "stack", "tight"]}},
+         "format": {"type": "string", "enum": ["auto", "pe", "sc32", "sc64"]}, "min_len": I, "grep": S, "offset": I},
+        ["path"]),
+    _fn("goresym", "Mandiant GoReSym for Go binaries, even stripped ones: Go version, module and dependencies, "
+        "build settings, every USER function with its real name, address and source file (e.g. main.decryptConfig "
+        "at 0x4a1b20), and reconstructed struct types. Use it first on any Go binary, then decompile the "
+        "interesting functions by address. grep filters lines.", {"path": P, "grep": S, "offset": I}, ["path"]),
+    _fn("demangle", "Turn mangled symbol names into readable ones: C++ (_Z...), Rust (_R... or _ZN...17h<hash>E), "
+        "D, Java, Ada. style: auto (default), gnu-v3, rust, dlang, java, gnat.",
+        {"names": {"type": "array", "items": {"type": "string"}},
+         "style": {"type": "string", "enum": ["auto", "gnu-v3", "rust", "dlang", "java", "gnat"]}}, ["names"]),
     # ---- build deliverables
     _fn("write_file", "Write a text file the user can download (an HTML tool, script, decoder, report). It is "
         "saved under out/ in the project, e.g. path 'uart_decoder.html' becomes out/uart_decoder.html. Writing "
@@ -148,6 +187,13 @@ SCHEMAS = [
         "script: JavaScript run in the page afterwards; use return to get a value back, e.g. "
         "\"return document.querySelector('#out').textContent\". Use it to prove an HTML tool works.",
         {"path": P, "upload": S, "selector": S, "wait": I, "script": S}, ["path"]),
+    # ---- tool registry
+    _fn("tool_catalog", "List the tool categories, which tools each has and which are loaded. Give objective "
+        "(e.g. 'Go binary', 'router firmware', 'build an HTML decoder') to get a suggestion. Only call it when "
+        "you need a kind of tool you do not have.", {"objective": S}),
+    _fn("load_tools", "Load a tool category so its tools become available: native, go, managed, firmware, "
+        "captures, build, compare.", {"category": {"type": "string", "enum": list(registry.CATEGORIES)}},
+        ["category"]),
     # ---- bookkeeping
     _fn("get_output", "Read more of an earlier tool result that was truncated.",
         {"step_id": I, "offset": I}, ["step_id", "offset"]),
@@ -165,9 +211,10 @@ SCHEMAS = [
 
 SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
              "read_symbol", "diff",
-             "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb", "browser_test"}
+             "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb", "browser_test",
+             "capa", "floss", "goresym", "demangle", "xrefs"}
 TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
-            "run": 140, "gdb": 200, "browser_test": 140, "binwalk_scan": 320, "yara": 320}
+            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "binwalk_scan": 320, "yara": 320}
 
 # ---------------------------------------------------------------- local tools
 
@@ -259,7 +306,21 @@ def t_edit_file(pid, run_id, path, old, new, **_):
     return f"edited {p.relative_to(db.project_dir(pid).resolve()).as_posix()} ({p.stat().st_size} bytes)"
 
 
+def t_tool_catalog(pid, run_id, objective="", **_):
+    return registry.catalog(run_id, SCHEMAS, objective or "")
+
+
+def t_load_tools(pid, run_id, category, **_):
+    try:
+        new = registry.load(run_id, category, SCHEMAS)
+    except KeyError:
+        raise ToolError(f"no category '{category}'; categories: {', '.join(registry.CATEGORIES)}")
+    return (f"loaded {category}: {new} are now available" if new
+            else f"{category} was already loaded: {', '.join(registry.CATEGORIES[category][1])}")
+
+
 LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding": t_record_finding,
+         "tool_catalog": t_tool_catalog, "load_tools": t_load_tools,
          "write_file": t_write_file, "edit_file": t_edit_file}
 
 

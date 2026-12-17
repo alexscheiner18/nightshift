@@ -1,0 +1,250 @@
+"""Tool registry: which tools the model sees, per run.
+
+A small local model picks tools worse when it is shown dozens of them, and every schema costs
+context on every turn. So a run starts with the CORE tools plus the categories that fit the
+uploaded files and the question; the model can see the catalog and load more with load_tools,
+and a call to a real tool that is not loaded yet loads its category instead of failing.
+
+Also: argument validation against each tool's schema (with safe coercion), and a per-run
+memory of calls to catch exact repeats and error loops."""
+import json
+import re
+from pathlib import Path
+
+import db
+
+CORE = ["list_files", "file_info", "strings", "hexdump", "search", "python", "get_output",
+        "record_finding", "tool_catalog", "load_tools"]
+
+CATEGORIES = {
+    "native": ("Native executables (ELF, PE, Mach-O): decompile, disassemble, capabilities, hidden "
+               "strings, run and debug",
+               ["decompile", "xrefs", "r2", "read_symbol", "capa", "floss", "find_crypto", "demangle", "run", "gdb"]),
+    "go": ("Go binaries, even stripped: real function names, types, build info", ["goresym", "decompile", "xrefs", "run"]),
+    "managed": ("Java/Android (APK, DEX, JAR) and .NET assemblies: decompile to source, run",
+                ["decompile_managed", "run", "find_crypto"]),
+    "firmware": ("Firmware images and blobs: scan, entropy, unpack filesystems, analyse raw code",
+                 ["binwalk_scan", "entropy", "extract", "find_crypto", "decompile", "xrefs", "r2", "read_symbol", "run", "gdb"]),
+    "captures": ("Network captures (pcap) and logic-analyzer dumps (UART, I2C, SPI...)", ["pcap", "sigrok"]),
+    "build": ("Build deliverables: write files for the user and test HTML tools in a browser",
+              ["write_file", "edit_file", "browser_test"]),
+    "compare": ("Compare files or versions, match byte patterns", ["diff", "yara"]),
+}
+
+# Exact repeats of these return the earlier result instead of running again (pure lookups).
+# Tools that change state or depend on files the model writes are never deduplicated.
+IDEMPOTENT = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "decompile",
+              "decompile_managed", "read_symbol", "capa", "floss", "goresym", "demangle", "pcap", "sigrok",
+              "binwalk_scan", "get_output", "diff", "yara", "xrefs"}
+
+RUN_TOOLS: dict[int, set] = {}      # run_id -> loaded tool names
+RUN_CALLS: dict[int, dict] = {}     # run_id -> {call key: step id}
+RUN_ERRS: dict[int, list] = {}      # run_id -> recent (tool, error) pairs
+
+
+def all_tool_names(schemas) -> set:
+    return {s["function"]["name"] for s in schemas}
+
+
+def category_of(name: str) -> list[str]:
+    return [c for c, (_, ts) in CATEGORIES.items() if name in ts]
+
+
+# ---------------------------------------------------------------- initial selection
+
+def _sniff(p: Path) -> str:
+    try:
+        with open(p, "rb") as f:
+            h = f.read(4096)
+    except OSError:
+        return ""
+    n = p.name.lower()
+    if h[:4] == b"\x7fELF":
+        return "go" if b"Go build" in h or b"\xff Go buildinf" in h else "elf"
+    if h[:2] == b"MZ":
+        return "pe"
+    if h[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+        return "java" if n.endswith(".class") else "macho"
+    if h[:4] == b"PK\x03\x04":
+        if n.endswith((".apk", ".jar", ".aar", ".xapk")):
+            return "managed"
+        return "archive"
+    if h[:4] == b"dex\n":
+        return "managed"
+    if h[:4] in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x0a\x0d\x0d\x0a", b"\x4d\x3c\xb2\xa1"):
+        return "pcap"
+    if n.endswith((".sr", ".vcd", ".csv")) or "logic" in n or "capture" in n or "uart" in n:
+        return "logic"
+    if n.endswith((".html", ".htm", ".js")):
+        return "web"
+    return "blob"
+
+
+def _go_tail(p: Path) -> bool:
+    """Go build info can be far into the file; check cheaply for the marker."""
+    try:
+        if p.stat().st_size > 200 << 20:
+            return False
+        return b"\xff Go buildinf:" in p.read_bytes()
+    except OSError:
+        return False
+
+
+PROMPT_HINTS = [
+    (r"\b(build|make|create|write)\b.*\b(tool|html|page|decoder|script|parser)\b|\bhtml\b", "build"),
+    (r"firmware|router|squashfs|flash dump|bootloader|u-?boot|\.bin\b", "firmware"),
+    (r"pcap|packet|network capture|wireshark|dns|traffic", "captures"),
+    (r"logic|uart|i2c|spi|serial|baud|debug header|sigrok", "captures"),
+    (r"\bapk\b|android|\.dex|\bjar\b|java|\.net|\bc#|dotnet|assembly", "managed"),
+    (r"\bgo\b|golang", "go"),
+    (r"compare|diff|version|patch(ed)?\b|changed", "compare"),
+]
+
+
+def initial_tools(pid: int, prompt: str, schemas) -> tuple[set, list[str]]:
+    cats = set()
+    base = db.project_dir(pid)
+    for f in db.q("SELECT name FROM files WHERE project_id=?", pid):
+        kind = _sniff(base / f["name"])
+        if kind == "elf" and _go_tail(base / f["name"]):
+            kind = "go"
+        cats |= {"elf": {"native"}, "pe": {"native"}, "macho": {"native"}, "go": {"go", "native"},
+                 "managed": {"managed"}, "java": {"managed"}, "pcap": {"captures"}, "logic": {"captures"},
+                 "archive": {"firmware"}, "web": {"build"}, "blob": {"firmware", "captures"}}.get(kind, set())
+    for rx, c in PROMPT_HINTS:
+        if re.search(rx, prompt or "", re.I):
+            cats.add(c)
+    if not cats:
+        cats = {"native", "firmware"}
+    names = set(CORE)
+    for c in cats:
+        names |= set(CATEGORIES[c][1])
+    return names & all_tool_names(schemas), sorted(cats)
+
+
+def start(run_id: int, pid: int, prompt: str, schemas) -> list[str]:
+    names, cats = initial_tools(pid, prompt, schemas)
+    RUN_TOOLS[run_id] = names
+    RUN_CALLS[run_id] = {}
+    RUN_ERRS[run_id] = []
+    return cats
+
+
+def finish(run_id: int):
+    for d in (RUN_TOOLS, RUN_CALLS, RUN_ERRS):
+        d.pop(run_id, None)
+
+
+def schemas_for(run_id: int, schemas) -> list:
+    names = RUN_TOOLS.get(run_id)
+    return [s for s in schemas if names is None or s["function"]["name"] in names]
+
+
+def load(run_id: int, category: str, schemas) -> str:
+    category = (category or "").strip().lower()
+    if category not in CATEGORIES:
+        raise KeyError(category)
+    have = RUN_TOOLS.setdefault(run_id, set(CORE))
+    new = [t for t in CATEGORIES[category][1] if t not in have and t in all_tool_names(schemas)]
+    have |= set(CATEGORIES[category][1])
+    return ", ".join(new) if new else ""
+
+
+def catalog(run_id: int, schemas, objective: str = "") -> str:
+    have = RUN_TOOLS.get(run_id, set())
+    L = ["Tool categories (load one with load_tools(category=...)):"]
+    for c, (desc, ts) in CATEGORIES.items():
+        loaded = all(t in have for t in ts)
+        L.append(f"- {c}{' [loaded]' if loaded else ''}: {desc}. Tools: {', '.join(ts)}")
+    if objective:
+        sug = sorted({c for rx, c in PROMPT_HINTS if re.search(rx, objective, re.I)})
+        if sug:
+            L.append("Suggested for that objective: " + ", ".join(sug))
+    L.append("Loaded now: " + ", ".join(sorted(have)))
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------- argument validation
+
+def _schema(name, schemas):
+    for s in schemas:
+        if s["function"]["name"] == name:
+            return s["function"]["parameters"]
+    return None
+
+
+def validate(name: str, args, schemas) -> dict:
+    """Checks and gently coerces arguments. Raises ValueError with a message for the model."""
+    sch = _schema(name, schemas)
+    if sch is None:
+        raise ValueError("unknown tool")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise ValueError(f"arguments must be a JSON object, got {type(args).__name__}")
+    props, req = sch.get("properties", {}), sch.get("required", [])
+    unknown = [k for k in args if k not in props]
+    out = {k: v for k, v in args.items() if k in props}
+    missing = [k for k in req if out.get(k) in (None, "")]
+    if missing:
+        raise ValueError(f"missing required argument(s) {missing}. {name} takes: " +
+                         ", ".join(f"{k}{'*' if k in req else ''} ({p.get('type', '?')})" for k, p in props.items()) +
+                         " (* = required)")
+    for k, v in list(out.items()):
+        t = props[k].get("type")
+        try:
+            if t == "integer" and not isinstance(v, int):
+                s = str(v).strip().lower()
+                out[k] = int(s, 16) if s.startswith("0x") else int(float(s))
+            elif t == "boolean" and not isinstance(v, bool):
+                out[k] = str(v).strip().lower() in ("1", "true", "yes", "on")
+            elif t == "string" and not isinstance(v, str):
+                out[k] = json.dumps(v) if isinstance(v, (dict, list)) else str(v)
+            elif t == "array" and not isinstance(v, list):
+                if isinstance(v, str):
+                    try:
+                        j = json.loads(v)
+                        out[k] = j if isinstance(j, list) else [v]
+                    except ValueError:
+                        out[k] = [v]
+                else:
+                    out[k] = [v]
+        except (ValueError, TypeError):
+            raise ValueError(f"argument '{k}' must be {t}, got {v!r}")
+        en = props[k].get("enum")
+        if en and out[k] not in en:
+            raise ValueError(f"argument '{k}' must be one of {en}, got {out[k]!r}")
+    if unknown:
+        out["__ignored__"] = unknown
+    return out
+
+
+# ---------------------------------------------------------------- repeats and loops
+
+def call_key(name: str, args: dict) -> str:
+    return name + json.dumps({k: v for k, v in args.items() if k != "__ignored__"}, sort_keys=True)
+
+
+def seen(run_id: int, name: str, args: dict):
+    if name not in IDEMPOTENT:
+        return None
+    return RUN_CALLS.get(run_id, {}).get(call_key(name, args))
+
+
+def remember(run_id: int, name: str, args: dict, step_id: int, ok: bool):
+    if ok and name in IDEMPOTENT:
+        RUN_CALLS.setdefault(run_id, {})[call_key(name, args)] = step_id
+    errs = RUN_ERRS.setdefault(run_id, [])
+    errs.append((name, None if ok else "err"))
+    del errs[:-8]
+
+
+def loop_hint(run_id: int) -> str | None:
+    errs = RUN_ERRS.get(run_id, [])
+    last = errs[-4:]
+    if len(last) == 4 and all(e for _, e in last):
+        RUN_ERRS[run_id] = []
+        return ("[system] Your last 4 tool calls all failed. Stop and rethink: read the error messages, "
+                "check argument names with the tool descriptions, call tool_catalog if you need a different "
+                "kind of tool, or take a different approach.")
+    return None

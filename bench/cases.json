@@ -114,5 +114,28 @@
         }
       ]
     }
+  },
+  {
+    "id": "goagent",
+    "skill": "stripped Go binary, AES-256-GCM config, key = SHA-256 of a string assembled at runtime from pieces",
+    "files": [
+      "out/goagent/syncd"
+    ],
+    "prompt": "Stripped Go binary found running on a compromised Linux server. It decrypts a configuration at startup. What relay address does it connect to and what token does it send? Extract them exactly; do not guess.",
+    "expect": [
+      "relay.nimbus-sync.invalid",
+      "NB-7F3K-QX92-LL0Z"
+    ]
+  },
+  {
+    "id": "armdebug",
+    "skill": "stripped static AArch64; unlock code derived at runtime by a 4096-round custom mixer; debug under qemu (gdb multiarch) or re-implement",
+    "files": [
+      "out/armdebug/meterd-svc"
+    ],
+    "prompt": "Stripped AArch64 service tool pulled from a smart-meter firmware. Usage: meterd-svc <serial> <unlock-code>. What unlock code does it accept for serial SM-40021-77? Give the exact code and prove it is accepted.",
+    "expect": [
+      "92PE-A634-XQ7E-4MHP"
+    ]
   }
 ]

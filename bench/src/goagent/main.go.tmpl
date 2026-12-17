@@ -1,0 +1,82 @@
+// Sync agent for the "goagent" benchmark case. Built stripped (-s -w -trimpath).
+// The config is AES-256-GCM encrypted; the key is SHA-256 of a string assembled at runtime.
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type agentConfig struct {
+	Relay    string `json:"relay"`
+	Token    string `json:"token"`
+	Interval int    `json:"interval"`
+	Jitter   int    `json:"jitter"`
+}
+
+var sealed = []byte{/*BLOB*/}
+
+var parts = []string{"nimbus", "relay", "core"}
+
+func keyMaterial() string {
+	// "nimbus:12288/relay-core"
+	return parts[0] + ":" + strconv.Itoa(4096*3) + "/" + parts[1] + "-" + parts[2]
+}
+
+func openConfig() (*agentConfig, error) {
+	k := sha256.Sum256([]byte(keyMaterial()))
+	blk, err := aes.NewCipher(k[:])
+	if err != nil {
+		return nil, err
+	}
+	g, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	ns := g.NonceSize()
+	plain, err := g.Open(nil, sealed[:ns], sealed[ns:], nil)
+	if err != nil {
+		return nil, err
+	}
+	var c agentConfig
+	if err := json.Unmarshal(plain, &c); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func beacon(c *agentConfig) error {
+	host := strings.TrimPrefix(c.Relay, "wss://")
+	host = strings.SplitN(host, "/", 2)[0]
+	conn, err := net.DialTimeout("tcp", host, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = fmt.Fprintf(conn, "HELLO %s\n", c.Token)
+	return err
+}
+
+func main() {
+	c, err := openConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sync: bad config")
+		os.Exit(1)
+	}
+	for i := 0; i < 3; i++ {
+		if err := beacon(c); err == nil {
+			return
+		}
+		time.Sleep(time.Duration(1+i) * time.Second)
+	}
+	fmt.Fprintln(os.Stderr, "sync: relay unreachable")
+	os.Exit(2)
+}

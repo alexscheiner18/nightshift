@@ -11,6 +11,7 @@ import time
 import httpx
 
 import db
+import registry
 import sandbox
 import tools
 
@@ -176,6 +177,9 @@ real key and data rather than reverse-engineering the optimised assembly. Each d
 with the actual bytes of the globals it uses, so read them there; for any other global use read_symbol. \
 Never guess file offsets to hexdump: follow symbols and references. Use r2 for disassembly and xrefs \
 ('axt @ sym' to see who uses something). For firmware: binwalk_scan, entropy, extract, then list_files. For captures: pcap or sigrok. \
+On an unknown executable, capa tells you what it does and where (verbose=true gives addresses). For a Go \
+binary (file_info or strings show 'Go build ID' or runtime.*), run goresym first: it gives the real function \
+names and addresses even when stripped. If strings look obfuscated or missing, try floss. \
 Your context window is limited, so prefer targeted calls (strings with grep, one function at a time) over \
 dumping everything.
 3. NEVER do byte arithmetic, XOR, decoding, checksums or base conversions in your head: use the python tool. \
@@ -193,8 +197,9 @@ for real: browser_test for HTML (load the real input file with upload, read the 
 python for scripts. Fix it with edit_file and test again until it works on the real input and its own \
 self-tests pass. It is not done until a test proves it. Self-tests must always finish: bound every loop.
 
-Never invent addresses, strings or values that did not appear in tool output. If a tool errors, adapt and try \
-another approach.
+You start with the tools that fit these files; if you need another kind (decompiler, firmware unpacking, \
+captures, building files...), call tool_catalog, then load_tools. Never invent addresses, strings or values that \
+did not appear in tool output. If a tool errors, read the error, adapt and try another approach.
 
 Files in this project:
 {flist}
@@ -208,7 +213,7 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
     payload = {"model": model, "messages": messages, "stream": True, "think": True,
                "keep_alive": KEEP_ALIVE, "options": options(run_id, num_ctx)}
     if use_tools:
-        payload["tools"] = tools.SCHEMAS
+        payload["tools"] = registry.schemas_for(run_id, tools.SCHEMAS)
     thinking, content, calls, final = "", "", [], {}
     t0, first, n = time.time(), None, 0
     live(run_id, phase="reading context", detail="", thinking="", text="", tps=None)
@@ -271,6 +276,9 @@ async def run_agent(run_id: int):
         await ensure_loaded(run_id, model, num_ctx)
         messages = [{"role": "system", "content": system_prompt(pid)},
                     {"role": "user", "content": run["prompt"]}]
+        cats = registry.start(run_id, pid, run["prompt"], tools.SCHEMAS)
+        db.add_step(run_id, "status", f"Tools: core + {', '.join(cats)} "
+                                      f"({len(registry.RUN_TOOLS[run_id])} of {len(tools.SCHEMAS)}; the model can load more)")
         wrap_up_sent, empty_nudges, gen_total, glitches = False, 0, 0, 0
         for turn in range(MAX_TURNS):
             check_cancel(run_id)
@@ -323,26 +331,58 @@ async def run_agent(run_id: int):
                     try:
                         args = json.loads(args)
                     except json.JSONDecodeError:
-                        args = {}
+                        args = {"__unparsed__": args[:300]}
                 db.add_step(run_id, "tool_call", "", tool=name, args=args)
                 live(run_id, phase="running tool", detail=f"{name} {json.dumps(args)[:200]}")
                 t0 = time.time()
+                note, ok, out, prior = "", False, "", None
                 try:
-                    out = await asyncio.to_thread(tools.execute, pid, run_id, name, args)
+                    if name not in registry.all_tool_names(tools.SCHEMAS):
+                        raise tools.ToolError(
+                            f"there is no tool named '{name}'. Loaded tools: "
+                            f"{', '.join(sorted(registry.RUN_TOOLS.get(run_id, [])))}. "
+                            f"Call tool_catalog to see other categories.")
+                    if "__unparsed__" in args:
+                        raise tools.ToolError("your arguments were not valid JSON; send a JSON object")
+                    if name not in registry.RUN_TOOLS.get(run_id, set()):
+                        cat = (registry.category_of(name) or ["?"])[0]
+                        registry.load(run_id, cat, tools.SCHEMAS)
+                        note += f"(loaded the '{cat}' category for {name})\n"
+                    try:
+                        args = registry.validate(name, args, tools.SCHEMAS)
+                    except ValueError as e:
+                        raise tools.ToolError(f"{name}: {e}")
+                    ignored = args.pop("__ignored__", None)
+                    if ignored:
+                        note += f"(ignored unknown argument(s) {ignored})\n"
+                    prior = registry.seen(run_id, name, args)
+                    if prior:
+                        out = (f"You already made exactly this call at [step {prior}] and its result has not "
+                               f"changed. Re-read it with get_output(step_id={prior}, offset=0) if you need it, "
+                               f"or try a different call.")
+                    else:
+                        out = await asyncio.to_thread(tools.execute, pid, run_id, name, args)
                     ok = True
                 except tools.ToolError as e:
                     out, ok = f"ERROR: {e}", False
                 except Exception as e:  # tool bug: report to the model, keep going
                     out, ok = f"ERROR: {type(e).__name__}: {e}", False
+                out = note + out
                 ms = int((time.time() - t0) * 1000)
                 sid = db.add_step(run_id, "tool_result" if ok else "tool_error", out[:3000],
                                   tool=name, args=args, full=out,
-                                  meta={"ok": ok, "ms": ms, "chars": len(out)})
+                                  meta={"ok": ok, "ms": ms, "chars": len(out), **({"repeat_of": prior} if prior else {})})
+                if not prior:
+                    registry.remember(run_id, name, args, sid, ok)
                 shown = out[:tools.MODEL_CAP]
                 if len(out) > tools.MODEL_CAP:
                     shown += (f"\n[truncated: {len(out)} chars total. Call get_output(step_id={sid}, "
                               f"offset={tools.MODEL_CAP}) for more, or use a narrower command.]")
                 messages.append({"role": "tool", "tool_name": name, "content": f"[step {sid}]\n{shown}"})
+            hint = registry.loop_hint(run_id)
+            if hint:
+                messages.append({"role": "user", "content": hint})
+                db.add_step(run_id, "status", "Several tool calls failed in a row; nudged the model to rethink.")
         else:
             raise RunError(f"reached the {MAX_TURNS}-turn limit without a final answer")
     except Cancelled:
@@ -361,6 +401,7 @@ async def run_agent(run_id: int):
         db.ex("UPDATE runs SET status=?, error=?, answer=?, finished=? WHERE id=?",
               status, error, answer, time.time(), run_id)
         CANCEL.discard(run_id)
+        registry.finish(run_id)
         LIVE.pop(run_id, None)
         NUM_GPU.pop(run_id, None)
 

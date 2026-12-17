@@ -57,6 +57,24 @@ _health: dict = {"results": None, "checked": None, "error": None}
 _health_lock = asyncio.Lock()
 
 
+# The program(s) behind each tool, shown on the Tools page.
+ENGINES = {
+    "list_files": "RE Bench", "get_output": "RE Bench", "record_finding": "RE Bench",
+    "write_file": "RE Bench", "edit_file": "RE Bench",
+    "file_info": "file, rabin2, Detect It Easy, UPX", "strings": "Python", "hexdump": "Python", "search": "Python",
+    "entropy": "Python", "find_crypto": "Python (signature tables)", "r2": "radare2",
+    "decompile": "Ghidra", "decompile_managed": "jadx (Java/Android), ILSpy (.NET)",
+    "read_symbol": "radare2", "diff": "radiff2, difflib", "yara": "YARA", "binwalk_scan": "binwalk",
+    "extract": "7-Zip, unsquashfs, ubi_reader, jefferson, apktool, UPX, dtc (+ device-tree summary), dumpimage, binwalk",
+    "pcap": "tshark (Wireshark), capinfos", "sigrok": "sigrok-cli",
+    "python": "Python + capstone, unicorn, pycryptodome, pyelftools, LIEF, z3",
+    "run": "native, QEMU user mode, dotnet, java, strace", "gdb": "gdb-multiarch (+ QEMU gdb stub for ARM/MIPS/RISC-V)",
+    "xrefs": "Ghidra", "tool_catalog": "RE Bench", "load_tools": "RE Bench",
+    "browser_test": "Chromium (Playwright)", "capa": "Mandiant capa", "floss": "Mandiant FLOSS",
+    "goresym": "Mandiant GoReSym", "demangle": "c++filt",
+}
+
+
 def _tool_list() -> list[dict]:
     out = []
     for s in tools.SCHEMAS:
@@ -68,6 +86,7 @@ def _tool_list() -> list[dict]:
             short = short[:157].rsplit(" ", 1)[0] + "…"
         out.append({"name": f["name"], "summary": short, "description": desc,
                     "where": "app" if f["name"] in tools.LOCAL else "sandbox",
+                    "engine": ENGINES.get(f["name"], ""),
                     "params": sorted(f["parameters"].get("properties", {}))})
     return out
 

@@ -41,6 +41,26 @@ RUN curl -fsSL -o /tmp/jadx.zip "$JADX_URL" \
  && echo "$JADX_SHA256  /tmp/jadx.zip" | sha256sum -c - \
  && unzip -q /tmp/jadx.zip -d /opt/jadx && rm /tmp/jadx.zip && chmod +x /opt/jadx/bin/jadx
 COPY --from=ilspy --chmod=755 /opt/ilspy /opt/ilspy
+
+# Mandiant FLARE tools, standalone Linux builds, checksum-verified:
+# capa (what a binary does), FLOSS (obfuscated/stack strings), GoReSym (Go symbol recovery).
+ARG CAPA_URL=https://github.com/mandiant/capa/releases/download/v10.0.0/capa-v10.0.0-linux.zip
+ARG CAPA_SHA256=96cb5115f495024a478b0e9f9f77f9027058155589235fbd4c50e7382055fcca
+ARG FLOSS_URL=https://github.com/mandiant/flare-floss/releases/download/v3.2.0/floss-v3.2.0-linux.zip
+ARG FLOSS_SHA256=c449366960b688769b6510662cd6db6a3bf9edada4e8a8878056becd324df52c
+ARG GORESYM_URL=https://github.com/mandiant/GoReSym/releases/download/v3.4.1/GoReSym-linux.zip
+ARG GORESYM_SHA256=a557124857f95a589f8ce3525119c2d18c7c7fc7c4225c92ff94e3effb38748d
+RUN set -e; mkdir -p /opt/flare; for t in "capa $CAPA_URL $CAPA_SHA256" "floss $FLOSS_URL $FLOSS_SHA256" "goresym $GORESYM_URL $GORESYM_SHA256"; do \
+      set -- $t; curl -fsSL -o /tmp/$1.zip "$2"; echo "$3  /tmp/$1.zip" | sha256sum -c -; \
+      mkdir -p /opt/flare/$1; unzip -q /tmp/$1.zip -d /opt/flare/$1; rm /tmp/$1.zip; done; \
+    chmod -R a+rX /opt/flare; find /opt/flare -type f \( -name capa -o -name floss -o -name GoReSym \) -exec chmod 755 {} + ; \
+    ls -R /opt/flare | head -20
+# Detect It Easy (compiler / packer / protector / format signatures), CLI used via diec.
+ARG DIE_URL=https://github.com/horsicq/DIE-engine/releases/download/4.0.0/die_4.0.0_noble_amd64.deb
+ARG DIE_SHA256=4cd107f2269c5ddcd3327272a279c5c9d7e726ff194a2d4c5fe46f9f90427480
+RUN set -e; curl -fsSL -o /tmp/die.deb "$DIE_URL"; echo "$DIE_SHA256  /tmp/die.deb" | sha256sum -c -; \
+    apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /tmp/die.deb; \
+    rm -rf /tmp/die.deb /var/lib/apt/lists/*; diec --version
 ENV DOTNET_ROLL_FORWARD=Major DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_ROOT=/usr/lib/dotnet
 
 COPY requirements.txt /tmp/requirements.txt

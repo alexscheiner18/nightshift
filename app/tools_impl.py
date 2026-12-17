@@ -102,19 +102,82 @@ def clamp(v, lo, hi, default):
 
 # ---------------------------------------------------------------- identify / view
 
+def _die(p: Path, work) -> list[str]:
+    """Detect It Easy verdicts as short lines: 'compiler: GCC (...)', 'packer: UPX (...)'."""
+    rc, o, _ = run(["diec", "-j", str(p)], timeout=90, cwd=str(work), allow_fail=True,
+                   env={"PATH": "/usr/bin:/bin", "HOME": str(work), "QT_QPA_PLATFORM": "offscreen"})
+    try:
+        d = json.loads(o[o.index("{"):])
+    except (ValueError, json.JSONDecodeError):
+        return []
+    out = []
+    for det in d.get("detects", []):
+        part = f" [{det.get('parentfilepart')} @ {det.get('offset')}]" if det.get("parentfilepart") not in (None, "Header") else ""
+        for v in det.get("values", []):
+            if v.get("type") == "Unknown":
+                continue
+            out.append(f"{det.get('filetype', '?')}: {v.get('string')}{part}")
+    return out
+
+
+def _hints(ft: str, die: list[str], info: str, p: Path) -> list[str]:
+    t = (ft + "\n" + "\n".join(die) + "\n" + info).lower()
+    try:
+        with open(p, "rb") as fh:
+            head = fh.read(1 << 20)
+    except OSError:
+        head = b""
+    h = []
+    if "upx" in t:
+        h.append("packed with UPX: extract unpacks it, then analyse the unpacked file")
+    if "packer" in t or "protector" in t or "cryptor" in t:
+        h.append("a packer/protector was detected: static analysis sees the stub only; try extract, run with trace, or gdb to dump it after unpacking")
+    if "pyinstaller" in t or b"MEIPASS" in head or b"PyInstaller" in head or b"pyi-runtime" in head:
+        h.append("PyInstaller bundle: extract unpacks the .pyc files, decompile_managed turns them back into Python")
+    if "compiler: go" in t or "lang     go" in t or b"Go build ID" in head or b"\xff Go buildinf:" in head:
+        h.append("Go binary: goresym first (real function names even if stripped), then decompile those addresses")
+    if "rust" in t or b"rustc" in head or b"/rustc/" in head:
+        h.append("Rust binary: function names are mangled (_ZN..17h.. or _R..); demangle them, capa for behaviour")
+    if ".net" in t or "mono/.net" in t:
+        h.append(".NET assembly: decompile_managed (C# source); run executes it")
+    if "android" in t or "apk" in t or "dalvik" in t or p.suffix.lower() in (".apk", ".dex", ".jar", ".class"):
+        h.append("Java/Android: decompile_managed (Java source)")
+    if "electron" in t or p.suffix.lower() == ".asar" or b"electron.asar" in head:
+        h.append("Electron app: the JavaScript lives in app.asar; extract it")
+    if "webassembly" in t or head[:4] == b"\0asm":
+        h.append("WebAssembly module: decompile_managed decompiles it")
+    if ("elf" in t or "pe32" in t or "mach-o" in t) and not h:
+        h.append("native executable: decompile (list functions, then main), capa for what it does, xrefs to trace who uses what")
+    if ("data" == ft.strip().lower() or "unknown" in t or "firmware" in t or "u-boot" in t or "squashfs" in t) and not h:
+        h.append("raw blob/firmware: binwalk_scan and entropy, then extract")
+    if "pcap" in t or "capture file" in t:
+        h.append("network capture: pcap")
+    return h
+
+
 def t_file_info(pid, a, out, work):
     p = resolve(pid, a["path"])
+    ft = filetype(p)
     lines = [f"path: {a['path']}", f"size: {p.stat().st_size} bytes", f"sha256: {sha256(p)}",
-             f"type: {filetype(p)}"]
+             f"type: {ft}"]
     rc, info, _ = run(["rabin2", "-I", str(p)], timeout=30, allow_fail=True)
     if rc == 0 and "arch" in info:
         lines.append("--- binary info (rabin2 -I) ---\n" + info.strip())
         libs = sh(["rabin2", "-l", str(p)], timeout=30, allow_fail=True).strip()
         if libs:
             lines.append("--- linked libraries ---\n" + libs)
+    else:
+        info = ""
+    die = _die(p, work)
+    if die:
+        lines.append("--- Detect It Easy (compiler, packer, protector, format) ---\n" + "\n".join(die))
     rc, upx, _ = run(["upx", "-t", str(p)], timeout=30, allow_fail=True)
     if rc == 0:
         lines.append("--- packer --- UPX packed (use extract to unpack)")
+        die.append("upx")
+    hints = _hints(ft, die, info, p)
+    if hints:
+        lines.append("--- suggested next steps ---\n" + "\n".join("- " + x for x in hints))
     return "\n".join(lines)
 
 
@@ -561,6 +624,49 @@ def t_decompile(pid, a, out, work):
     hits = [_fix_data_sizes(p, s, header, a) for s in hits[:5]]
     return note + "\n".join(hits) + (f"\n[{more} more matches not shown]" if more > 0 else "")
 
+def _gkey(p: Path, a: dict) -> tuple[str, Path]:
+    proc, base = a.get("processor"), a.get("base_address")
+    with open(p, "rb") as fh:
+        magic = fh.read(4)
+    if magic == b"\x7fELF" or magic[:2] == b"MZ" or magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+        proc = base = None
+    script = (Path(GHIDRA_SCRIPTS) / "DecompileDump.java").read_bytes()
+    key = hashlib.sha256(f"{sha256(p)}|{proc}|{base}|".encode() + script).hexdigest()[:24]
+    return key, Path("/jobs/ghidra/projects") / key
+
+
+def t_xrefs(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    target = str(a.get("target") or "").strip()
+    if not target:
+        raise ToolError("give target: a function name, address (0x...), global name, or str:<text of a string>")
+    mode = (a.get("mode") or "refs").strip()
+    if mode not in ("refs", "callees", "callers"):
+        raise ToolError("mode must be refs, callees or callers")
+    depth = clamp(a.get("depth"), 1, 5, 2)
+    key, gproj = _gkey(p, a)
+    note = ""
+    if not (gproj / "p.gpr").exists() or not (GHIDRA_CACHE / f"{key}.c").exists():
+        t_decompile(pid, {k: a[k] for k in ("path", "processor", "base_address") if a.get(k)}, out, work)
+        note = "(ran Ghidra analysis first; later calls are fast)\n"
+    ck = hashlib.sha256(f"{mode}|{target}|{depth}".encode() + (Path(GHIDRA_SCRIPTS) / "Xrefs.java").read_bytes()).hexdigest()[:16]
+    cached = GHIDRA_CACHE / f"{key}.xrefs.{ck}.txt"
+    if not cached.exists():
+        tmp = Path(str(cached) + ".tmp")
+        cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless"), str(gproj), "p", "-process", p.name,
+               "-noanalysis", "-readOnly", "-scriptPath", GHIDRA_SCRIPTS,
+               "-postScript", "Xrefs.java", str(tmp), mode, target, str(depth)]
+        rc, o, e = run(cmd, timeout=600, allow_fail=True, cwd=str(work))
+        if not tmp.exists() or tmp.stat().st_size == 0:
+            tail = "\n".join((o + e).splitlines()[-20:])
+            raise ToolError(f"Ghidra xrefs failed (exit {rc}):\n{tail}")
+        tmp.rename(cached)
+    text = cached.read_text(errors="replace")
+    if text.startswith("NOTFOUND "):
+        raise ToolError(text[9:].strip() + ". Call decompile without function to list function names.")
+    return note + _page(text, a, 16000)
+
+
 # ---------------------------------------------------------------- firmware / archives
 
 def t_binwalk_scan(pid, a, out, work):
@@ -584,7 +690,7 @@ def t_extract(pid, a, out, work):
             method = "upx"
         elif "squashfs" in low:
             method = "unsquashfs"
-        elif "device tree blob" in low:
+        elif "device tree blob" in low or p.suffix.lower() == ".dts":
             method = "dtc"
         elif "ubi image" in low:
             method = "ubi"
@@ -614,9 +720,20 @@ def t_extract(pid, a, out, work):
                        timeout=600, allow_fail=True)
         log.append((o + e)[-1500:])
     elif method == "dtc":
-        rc, o, e = run(["dtc", "-I", "dtb", "-O", "dts", "-o", str(dest / (p.stem + ".dts")), str(p)],
-                       timeout=60, allow_fail=True)
-        log.append((o + e)[-1500:])
+        src = p
+        if p.read_bytes()[:4] != b"\xd0\x0d\xfe\xed":  # a .dts source: compile it first
+            src = dest / (p.stem + ".dtb")
+            rc, o, e = run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(src), str(p)], timeout=60, allow_fail=True)
+            log.append((o + e)[-1500:])
+        else:
+            rc, o, e = run(["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", str(dest / (p.stem + ".dts")), str(p)],
+                           timeout=60, allow_fail=True)
+            log.append((o + e)[-1500:])
+        if src.exists():
+            summ = _fdt_summary(src.read_bytes())
+            (dest / (p.stem + ".summary.txt")).write_text(summ + "\n")
+            log.append("--- hardware summary (also saved as .summary.txt; compare two boards with diff mode text) ---\n"
+                       + summ[:12000] + ("\n[...see the .summary.txt file]" if len(summ) > 12000 else ""))
     elif method == "ubi":
         rc, o, e = run(["ubireader_extract_files", "-k", "-o", str(dest), str(p)], timeout=600, allow_fail=True)
         log.append((o + e)[-1500:])
@@ -645,6 +762,108 @@ def t_extract(pid, a, out, work):
     more = f"\n... and {len(files) - 150} more (use list_files)" if len(files) > 150 else ""
     return "\n".join(log) + f"\n\nExtracted {len(files)} files:\n{listing}{more}"
 
+def _fdt_summary(data: bytes) -> str:
+    """Hardware map from a flattened device tree: every device node with its compatible string, status,
+    register ranges (decoded with the parent's #address-cells/#size-cells), interrupts, clocks and other
+    phandle links resolved to node paths."""
+    import struct
+    if data[:4] != b"\xd0\x0d\xfe\xed":
+        raise ToolError("not a device tree blob")
+    _, _, off_struct, off_str, _, _, _, _, _, size_struct = struct.unpack(">10I", data[:40])
+    strs = data[off_str:]
+    i, end = off_struct, off_struct + size_struct
+    stack, nodes = [], []
+
+    def cstr(b, o):
+        return b[o:b.index(b"\0", o)].decode(errors="replace")
+    while i < end:
+        tok = struct.unpack(">I", data[i:i + 4])[0]
+        i += 4
+        if tok == 1:  # BEGIN_NODE
+            name = cstr(data, i)
+            i = (i + len(name.encode()) + 1 + 3) & ~3
+            parent = stack[-1] if stack else None
+            path = "/" if not stack else (parent["path"].rstrip("/") + "/" + name)
+            n = {"path": path, "name": name, "props": {}, "parent": parent}
+            nodes.append(n)
+            stack.append(n)
+        elif tok == 2:
+            stack.pop()
+        elif tok == 3:
+            ln, no = struct.unpack(">II", data[i:i + 8])
+            i += 8
+            stack[-1]["props"][cstr(strs, no)] = data[i:i + ln]
+            i = (i + ln + 3) & ~3
+        elif tok == 4:
+            continue
+        elif tok == 9:
+            break
+        else:
+            raise ToolError(f"bad device tree token {tok} at {i - 4}")
+    ph = {}
+    for n in nodes:
+        for k in ("phandle", "linux,phandle"):
+            if k in n["props"] and len(n["props"][k]) == 4:
+                ph[struct.unpack(">I", n["props"][k])[0]] = n["path"]
+
+    def cells(n, key, dflt):
+        v = n["props"].get(key) if n else None
+        return struct.unpack(">I", v)[0] if v and len(v) == 4 else dflt
+
+    def u32s(b):
+        return list(struct.unpack(f">{len(b) // 4}I", b[:len(b) // 4 * 4]))
+
+    def text(b):
+        parts = [x.decode(errors="replace") for x in b.rstrip(b"\0").split(b"\0")]
+        return ", ".join(parts)
+
+    def num(c):
+        v = 0
+        for x in c:
+            v = (v << 32) | x
+        return v
+    root = nodes[0] if nodes else {"props": {}}
+    L = []
+    for k in ("model", "compatible"):
+        if k in root["props"]:
+            L.append(f"{k}: {text(root['props'][k])}")
+    for n in nodes:
+        if n["path"] == "/chosen":
+            for k in ("bootargs", "stdout-path"):
+                if k in n["props"]:
+                    L.append(f"chosen {k}: {text(n['props'][k])}")
+    L.append("")
+    L.append("DEVICES (path | compatible | status | reg [address size] | interrupts | links):")
+    for n in nodes:
+        pr = n["props"]
+        if not ("compatible" in pr or "reg" in pr) or n["path"] == "/":
+            continue
+        par = n["parent"]
+        ac, sc = cells(par, "#address-cells", 2), cells(par, "#size-cells", 1)
+        regs = []
+        if "reg" in pr and ac:
+            c = u32s(pr["reg"])
+            step = ac + sc
+            for j in range(0, len(c) - step + 1, step):
+                a0, s0 = num(c[j:j + ac]), num(c[j + ac:j + step]) if sc else 0
+                regs.append(f"0x{a0:x}" + (f" +0x{s0:x}" if sc else ""))
+        irq = ""
+        if "interrupts" in pr:
+            irq = "irq " + " ".join(str(x) for x in u32s(pr["interrupts"])[:12])
+        links = []
+        for k, v in pr.items():
+            if k in ("clocks", "resets", "dmas", "phys", "power-domains", "interrupt-parent", "gpios") or k.endswith("-gpios") \
+                    or k.endswith("-supply") or k.startswith("pinctrl-") and k != "pinctrl-names":
+                tgt = [ph.get(x) for x in u32s(v)]
+                named = sorted({t.rsplit("/", 1)[-1] for t in tgt if t})
+                if named:
+                    links.append(f"{k}->{','.join(named[:4])}")
+        st = text(pr["status"]) if "status" in pr else "okay"
+        comp = text(pr["compatible"]) if "compatible" in pr else "-"
+        L.append(f"{n['path']} | {comp} | {st} | {' '.join(regs[:6]) or '-'} | {irq or '-'} | {' '.join(links) or '-'}")
+    return "\n".join(L)
+
+
 # ---------------------------------------------------------------- compare / signatures
 
 def t_diff(pid, a, out, work):
@@ -652,6 +871,12 @@ def t_diff(pid, a, out, work):
     mode = a.get("mode", "summary")
     if mode == "functions":
         return sh(["radiff2", "-AC", str(pa), str(pb)], timeout=600, allow_fail=True) or "(no output)"
+    if mode == "text":
+        import difflib
+        ta = pa.read_text(errors="replace").splitlines()
+        tb = pb.read_text(errors="replace").splitlines()
+        d = list(difflib.unified_diff(ta, tb, a["path_a"], a["path_b"], n=1, lineterm=""))
+        return (f"{len(d)} diff lines\n" + "\n".join(d[:1500])) if d else "the files are identical as text"
     if mode == "bytes":
         o = sh(["radiff2", str(pa), str(pb)], timeout=300, allow_fail=True)
         lines = o.splitlines()
@@ -898,8 +1123,10 @@ def t_run(pid, a, out, work):
 def t_gdb(pid, a, out, work):
     p = resolve(pid, a["path"])
     ft = filetype(p)
+    if "ELF" not in ft:
+        raise ToolError(f"gdb debugs ELF executables; this is: {ft}")
     if "x86-64" not in ft:
-        raise ToolError("gdb is available for x86-64 binaries only; use run with trace for other architectures")
+        return _gdb_qemu(pid, p, ft, a, work)
     exe = work / p.name
     shutil.copy(p, exe)
     exe.chmod(0o755)
@@ -910,7 +1137,7 @@ def t_gdb(pid, a, out, work):
     gcmd = ["gdb-multiarch", "-batch", "-nx", "-ex", "set pagination off", "-ex", "set confirm off",
             "-ex", "set disable-randomization on"]
     for c in cmds:
-        if c.strip().startswith(("shell", "!", "pipe", "|", "python", "source", "dump", "restore")):
+        if c.strip().startswith(GDB_BLOCKED):
             raise ToolError(f"gdb command not allowed: {c}")
     if any("$base" in c for c in cmds):
         # Stop at the first instruction, read where the binary got loaded, expose it as $base, then let
@@ -929,6 +1156,85 @@ def t_gdb(pid, a, out, work):
     rc, o, e = run(gcmd, timeout=t, cwd=str(work), env={"PATH": "/usr/bin:/bin", "HOME": str(work)},
                    allow_fail=True)
     return (o + ("\n--- stderr ---\n" + e if e.strip() else ""))[-40000:] or "(no output)"
+
+
+GDB_BLOCKED = ("shell", "!", "pipe", "|", "python", "source", "dump", "restore", "target", "attach", "file ",
+               "exec-file", "symbol-file", "add-symbol-file", "remote")
+
+
+def _gdb_qemu(pid, p: Path, ft: str, a: dict, work: Path) -> str:
+    """Non-x86 ELF: run it under qemu-user with its gdb stub on loopback and drive gdb-multiarch."""
+    import socket
+    import subprocess
+    q = runner_for(ft)
+    exe = work / p.name
+    shutil.copy(p, exe)
+    exe.chmod(0o755)
+    cmds = a.get("commands") or []
+    if isinstance(cmds, str):
+        cmds = [c for c in cmds.splitlines() if c.strip()]
+    for c in cmds:
+        if c.strip().startswith(GDB_BLOCKED):
+            raise ToolError(f"gdb command not allowed: {c}")
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    sysroot = str(resolve(pid, a["sysroot"])) if a.get("sysroot") else None
+    (work / "input.txt").write_text(a.get("stdin") or "")
+    qcmd = [q, "-g", str(port)] + (["-L", sysroot] if sysroot else []) + [str(exe)] + [str(x) for x in (a.get("args") or [])]
+    pout = open(work / "prog.out", "wb")
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+    proc = subprocess.Popen(qcmd, cwd=str(work), stdin=open(work / "input.txt", "rb"), stdout=pout,
+                            stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    try:
+        # the program is already started (stopped at its first instruction): run/start mean continue
+        body = [("continue" if c.strip().split()[0] in ("run", "r", "start", "starti") else c)
+                for c in cmds if c.strip()]
+        base_py = ("python\n"
+                   "import re\n"
+                   "b=0\n"
+                   "try:\n"
+                   "    av=gdb.execute('info auxv',to_string=True)\n"
+                   "    ent=int(re.search(r'AT_ENTRY\\s.*?(0x[0-9a-f]+)',av).group(1),16)\n"
+                   "    st=int(re.search(r'Entry point: (0x[0-9a-f]+)',gdb.execute('info files',to_string=True)).group(1),16)\n"
+                   "    b=ent-st\n"
+                   "except Exception:\n"
+                   "    pass\n"
+                   "gdb.execute('set $base=%d' % b)\n"
+                   "end\n")
+        script = work / "cmds.gdb"
+        script.write_text("set pagination off\nset confirm off\nset architecture auto\n"
+                          f"target remote 127.0.0.1:{port}\n" + base_py +
+                          'printf "[$base = 0x%lx: load address of the binary (0 if not position-independent)]\\n", $base\n' +
+                          "\n".join(body) + "\n")
+        import time as _t
+        # Wait for the stub to listen. Never probe it by connecting: qemu accepts exactly one debugger
+        # connection, so a probe would take gdb's place and let the program run free.
+        want = f":{port:04X} "
+        for _ in range(100):
+            try:
+                if any(want in ln and ln.split()[3] == "0A" for ln in open("/proc/net/tcp").read().splitlines()[1:]):
+                    break
+            except OSError:
+                _t.sleep(0.5)
+                break
+            if proc.poll() is not None:
+                break
+            _t.sleep(0.05)
+        t = clamp(a.get("timeout"), 1, 180, 60)
+        rc, o, e = run(["gdb-multiarch", "-batch", "-nx", "-x", str(script), str(exe)], timeout=t,
+                       cwd=str(work), env=env, allow_fail=True)
+    finally:
+        try:
+            os.killpg(proc.pid, 9)
+        except Exception:
+            pass
+        proc.wait(timeout=10)
+        pout.close()
+    prog = (work / "prog.out").read_text(errors="replace")
+    head = f"[{q} gdb stub; {ft.split(',')[1].strip() if ',' in ft else ft}]\n"
+    return (head + o + ("\n--- gdb stderr ---\n" + e if e.strip() else "") +
+            ("\n--- program output ---\n" + prog[-8000:] if prog.strip() else ""))[-40000:]
 
 
 # ---------------------------------------------------------------- managed code: Java/Android, .NET
@@ -1056,6 +1362,206 @@ def t_decompile_managed(pid, a, out, work):
         "\nCall again with class=<name or path> to read one, or grep=<regex> to search all sources."
 
 
+# ---------------------------------------------------------------- FLARE: capa, FLOSS, GoReSym, demangle
+
+FLARE = Path("/opt/flare")
+FLARE_CACHE = Path("/jobs/flare")
+
+
+def _flare_env(work):
+    return {"PATH": "/usr/bin:/bin", "HOME": str(work), "TMPDIR": "/tmp", "LANG": "C.UTF-8",
+            "COLUMNS": "160", "NO_COLOR": "1", "TERM": "dumb"}
+
+
+def _cached(kind: str, p: Path, key: str, produce) -> str:
+    """Caches slow whole-file analyses by file hash + options."""
+    d = FLARE_CACHE / kind
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{sha256(p)}-{hashlib.sha256(key.encode()).hexdigest()[:12]}.txt"
+    if f.exists():
+        return f.read_text(errors="replace")
+    out = produce()
+    f.write_text(out)
+    return out
+
+
+def _page(text: str, a: dict, size=20000) -> str:
+    grep = (a.get("grep") or "").strip()
+    if grep:
+        try:
+            rx = re.compile(grep, re.I)
+        except re.error as ex:
+            raise ToolError(f"bad regex: {ex}")
+        lines = [l for l in text.splitlines() if rx.search(l)]
+        return f"{len(lines)} matching lines" + (" (first 400)" if len(lines) > 400 else "") + ":\n" + "\n".join(lines[:400])
+    start = clamp(a.get("offset"), 0, 10**9, 0)
+    body = text[start:start + size]
+    more = len(text) - start - len(body)
+    return body + (f"\n[{more} more chars: call again with offset={start + len(body)}, or use grep]" if more > 0 else "")
+
+
+def _capa_addr(a):
+    v = a.get("value") if isinstance(a, dict) else a
+    if isinstance(v, list):
+        v = v[0] if v else None
+    return hex(v) if isinstance(v, int) else str(v)
+
+
+def t_capa(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    fmt = (a.get("format") or "auto").strip()
+    if fmt not in ("auto", "pe", "elf", "dotnet", "sc32", "sc64"):
+        raise ToolError("format must be auto, pe, elf, dotnet, sc32 or sc64")
+    verbose = bool(a.get("verbose"))
+
+    def produce():
+        cmd = [str(FLARE / "capa/capa"), "-j", "-f", fmt, str(p)]
+        rc, o, e = run(cmd, timeout=900, cwd=str(work), env=_flare_env(work), allow_fail=True)
+        try:
+            return o if json.loads(o) else o
+        except ValueError:
+            raise ToolError("capa failed: " + (e.strip()[-2500:] or o[-1500:] or f"exit {rc}"))
+    doc = json.loads(_cached("capa", p, f"json|{fmt}", produce))
+    meta = doc.get("meta", {}).get("analysis", {})
+    L = [f"format {meta.get('format')}  os {meta.get('os')}  arch {meta.get('arch')}"]
+    att, mbc, caps = set(), set(), []
+    for name, r in (doc.get("rules") or {}).items():
+        m = r.get("meta", {})
+        if m.get("lib") or m.get("is_subscope_rule"):
+            continue
+        for t in m.get("attack") or []:
+            att.add(f"{t.get('tactic')}: {t.get('technique')}" + (f"::{t['subtechnique']}" if t.get("subtechnique") else "") + f" [{t.get('id')}]")
+        for t in m.get("mbc") or []:
+            mbc.add(f"{t.get('objective')}: {t.get('behavior')}" + (f"::{t['method']}" if t.get("method") else "") + f" [{t.get('id')}]")
+        addrs = [_capa_addr(x[0]) for x in (r.get("matches") or []) if x]
+        caps.append((m.get("namespace") or "", name, addrs))
+    if att:
+        L.append("\nATT&CK:\n" + "\n".join("  " + x for x in sorted(att)))
+    if mbc:
+        L.append("\nMBC (malware behavior catalog):\n" + "\n".join("  " + x for x in sorted(mbc)))
+    L.append(f"\nCAPABILITIES ({len(caps)}), namespace / rule" + (" / where (function or file addresses)" if verbose else
+             " (verbose=true adds the addresses)") + ":")
+    for ns, name, addrs in sorted(caps):
+        where = ""
+        if verbose and addrs:
+            where = "  @ " + ", ".join(addrs[:12]) + (f" (+{len(addrs) - 12} more)" if len(addrs) > 12 else "")
+        L.append(f"  {ns:<40} {name}" + (f"  ({len(addrs)} match{'es' if len(addrs) != 1 else ''})" if not verbose and len(addrs) > 1 else "") + where)
+    return _page("\n".join(L), a)
+
+
+def t_floss(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    is_pe = p.read_bytes()[:2] == b"MZ"
+    fmt0 = (a.get("format") or "auto").strip()
+    kinds = a.get("only") or (["decoded", "stack", "tight"] if is_pe or fmt0.startswith("sc") else ["static"])
+    if isinstance(kinds, str):
+        kinds = [k.strip() for k in kinds.split(",") if k.strip()]
+    bad = [k for k in kinds if k not in ("static", "decoded", "stack", "tight")]
+    if bad:
+        raise ToolError("only may contain static, decoded, stack, tight")
+    fmt = (a.get("format") or "auto").strip()
+    if fmt not in ("auto", "pe", "sc32", "sc64"):
+        raise ToolError("format must be auto, pe, sc32 or sc64")
+    min_len = clamp(a.get("min_len"), 3, 100, 5)
+
+    if not (is_pe or fmt.startswith("sc")):
+        kinds = ["static"]
+
+    def produce():
+        cmd = [str(FLARE / "floss/floss"), "-q", "-n", str(min_len), "-f", fmt,
+               "--only"] + kinds + ["--", str(p)]
+        rc, o, e = run(cmd, timeout=1200, cwd=str(work), env=_flare_env(work), allow_fail=True)
+        if rc != 0 and not o.strip():
+            raise ToolError("FLOSS failed: " + (e.strip()[-2500:] or f"exit {rc}"))
+        note = "" if (is_pe or fmt.startswith("sc")) else ("[not a PE: FLOSS's decoding/stack-string emulation only works on "
+                                                           "Windows PE and shellcode, so this is its language-aware static pass "
+                                                           "(Go/Rust strings split properly)]\n")
+        if "only supports" in e or "not supported" in e.lower():
+            note = "[FLOSS note: " + e.strip()[-600:] + "]\n"
+        return note + (o or "(no strings found)")
+    return _page(_cached("floss", p, f"{kinds}|{fmt}|{min_len}", produce), a)
+
+
+def t_goresym(pid, a, out, work):
+    p = resolve(pid, a["path"])
+
+    def produce():
+        rc, o, e = run([str(FLARE / "goresym/GoReSym"), "-t", "-p", str(p)], timeout=600, cwd=str(work),
+                       env=_flare_env(work), allow_fail=True)
+        try:
+            d = json.loads(o)
+        except ValueError:
+            raise ToolError("GoReSym could not parse this file (is it a Go binary?): " + (e or o)[-1500:])
+        if d.get("Error"):
+            raise ToolError("GoReSym: " + str(d["Error"])[:1500])
+        L = []
+        ti, bi = d.get("TabMeta") or {}, d.get("BuildInfo") or {}
+        L.append(f"Go version: {d.get('Version') or bi.get('GoVersion')}   "
+                 f"pclntab at {hex(ti['VA']) if ti.get('VA') else '?'}")
+        if bi.get("Path") or bi.get("Main"):
+            L.append(f"module: {bi.get('Path')}  main: {(bi.get('Main') or {}).get('Path')}")
+        for dep in (bi.get("Deps") or [])[:40]:
+            L.append(f"  dep {dep.get('Path')} {dep.get('Version')}")
+        for st in (bi.get("Settings") or [])[:30]:
+            L.append(f"  build {st.get('Key')}={st.get('Value')}")
+        mod = (bi.get("Path") or (bi.get("Main") or {}).get("Path") or "").strip()
+
+        def is_user(fn):
+            n = fn.get("FullName") or ""
+            pkg = n.split(".", 1)[0] if "/" not in n.split(".", 1)[0] else n.rsplit("/", 1)[0] + "/" + n.rsplit("/", 1)[1].split(".", 1)[0]
+            first = pkg.split("/", 1)[0]
+            if n.startswith("main.") or (mod and (pkg == mod or pkg.startswith(mod + "/"))):
+                return True
+            return "." in first and not first.startswith(("golang.org", "vendor"))  # third-party module
+        allf = d.get("UserFunctions") or []
+        uf = [f for f in allf if is_user(f)]
+        L.append(f"\nUSER functions ({len(uf)}: main, the module and third-party packages; {len(allf) - len(uf)} "
+                 "Go runtime/internal ones hidden), address  name  [source file]:")
+        for f in sorted(uf, key=lambda f: f.get("Start", 0)):
+            L.append(f"  {hex(f.get('Start', 0))}  {f.get('FullName')}  [{f.get('FileName', '')}]")
+        upk = {(f.get("FullName") or "").rsplit(".", 1)[0].split("(")[0].rstrip(".") for f in uf} | {"main"}
+
+        def user_type(n):
+            n = n.lstrip("*[]0123456789")
+            for k in ("map[", "chan ", "func("):
+                if n.startswith(k):
+                    return False
+            pkg = n.rsplit(".", 1)[0] if "." in n else ""
+            return bool(pkg) and (pkg in upk or pkg.split("/")[0] in {u.split("/")[0] for u in upk if "." in u.split("/")[0]})
+        alltypes = [t for t in (d.get("Types") or []) if t.get("Str")]
+        types, seen_t = [], set()
+        for t in alltypes:
+            if user_type(t["Str"]) and t["Str"] not in seen_t:
+                seen_t.add(t["Str"])
+                types.append(t)
+        L.append(f"\nUSER TYPES ({len(types)} of {len(alltypes)}; runtime and standard library hidden):")
+        for t in types[:300]:
+            rec = (t.get("Reconstructed") or "").strip()
+            L.append(f"  {hex(t.get('VA', 0))}  {t.get('Str')}" + (f"\n      {rec[:800]}" if rec and "struct" in rec else ""))
+        files = sorted({f.get("FileName", "") for f in uf if f.get("FileName")})
+        L.append(f"\nSOURCE FILES ({len(files)}):\n" + "\n".join("  " + x for x in files[:200]))
+        L.append(f"\n(standard library functions: {len(d.get('StdFunctions') or [])}; use decompile with an "
+                 "address above to read a user function)")
+        return "\n".join(L)
+    return _page(_cached("goresym", p, "v3", produce), a)
+
+
+def t_demangle(pid, a, out, work):
+    names = a.get("names") or []
+    if isinstance(names, str):
+        names = names.split()
+    names = [str(n) for n in names][:500]
+    if not names:
+        raise ToolError("give names: a list of mangled symbols (C++ _Z..., Rust _R.../_ZN...h<hash>E, D _D...)")
+    style = (a.get("style") or "auto").strip()
+    if style not in ("auto", "gnu-v3", "rust", "dlang", "java", "gnat"):
+        raise ToolError("style must be auto, gnu-v3, rust, dlang, java or gnat")
+    rc, o, e = run(["c++filt", "-s", style], timeout=30, stdin=("\n".join(names) + "\n").encode(),
+                   env={"PATH": "/usr/bin:/bin"}, allow_fail=True)
+    outl = o.splitlines()
+    return "\n".join(f"{n}\n  -> {d}" for n, d in zip(names, outl))
+
+
 # ---------------------------------------------------------------- browser_test
 
 _BROWSER_PY = r"""
@@ -1152,7 +1658,9 @@ def t_browser_test(pid, a, out, work):
 _PY = "/venv/bin/python"
 # tool -> commands that must all succeed. Kept quick: version flags and tiny real runs.
 SELFTEST = {
-    "file_info": [["file", "-b", "/bin/true"], ["rabin2", "-I", "/bin/true"], ["upx", "-V"]],
+    "file_info": [["file", "-b", "/bin/true"], ["rabin2", "-I", "/bin/true"], ["upx", "-V"],
+                  ["sh", "-c", "HOME=$(mktemp -d) QT_QPA_PLATFORM=offscreen diec -j $(readlink -f /bin/true) | grep -q ELF64 && echo diec ok"]],
+    "xrefs": [["test", "-f", GHIDRA_SCRIPTS + "/Xrefs.java"], ["test", "-x", "/opt/ghidra/support/analyzeHeadless"]],
     "strings": [[_PY, "-c", "import re"]],
     "hexdump": [[_PY, "-c", "import struct"]],
     "search": [[_PY, "-c", "import re"]],
@@ -1172,7 +1680,11 @@ SELFTEST = {
     "sigrok": [["sigrok-cli", "-V"]],
     "python": [[_PY, "-I", "-c", "import capstone, unicorn, Crypto, elftools, lief, z3"]],
     "run": [["/bin/true"], ["strace", "-V"], ["qemu-arm", "--version"], ["qemu-mipsel", "--version"]],
-    "gdb": [["gdb-multiarch", "-q", "-batch", "-ex", "show version"]],
+    "gdb": [["gdb-multiarch", "-q", "-batch", "-ex", "show version"], ["qemu-aarch64", "--version"]],
+    "capa": [[str(Path("/opt/flare/capa/capa")), "--version"]],
+    "floss": [[str(Path("/opt/flare/floss/floss")), "--version"]],
+    "goresym": [["/opt/flare/goresym/GoReSym", "-about"]],
+    "demangle": [["sh", "-c", "echo _ZN3foo3barEv | c++filt | grep -q 'foo::bar()' && echo c++filt ok"]],
     "browser_test": [["sh", "-c", "d=$(mktemp -d); printf '<title>t</title><script>document.title=String(6*7)</script>' > $d/t.html; PLAYWRIGHT_BROWSERS_PATH=/opt/pw /venv/bin/python -c \"from playwright.sync_api import sync_playwright as s\nwith s() as p:\n b=p.chromium.launch(args=['--no-sandbox','--disable-gpu','--disable-dev-shm-usage']); g=b.new_page(); g.goto('file://$d/t.html'); print('chromium ok, page says', g.title()); assert g.title()=='42'\"; r=$?; rm -rf $d; exit $r"]],
 }
 
@@ -1214,4 +1726,5 @@ IMPL = {
     "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
     "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
     "browser_test": t_browser_test,
+    "xrefs": t_xrefs, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
 }

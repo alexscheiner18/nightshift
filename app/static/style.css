@@ -173,3 +173,4 @@ header#top { flex-wrap: wrap; }
   .toolrow .name { min-width: 0; }
   .toolrow summary { flex-wrap: wrap; }
 }
+.engine { display: inline-block; color: var(--text); background: var(--panel2); border-radius: 6px; padding: 0 6px; margin-right: 8px; font-size: 11.5px; }

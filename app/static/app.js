@@ -340,7 +340,7 @@ async function renderProject(pid, runId) {
   const selected = runId || (p.runs[0] && p.runs[0].id) || null;
   drawFindings(p.findings);
   drawHistory(p.runs, selected);
-  view.replaceChildren(settings, runCard, outCard, findCard, askCard, filesCard, histCard);
+  view.replaceChildren(settings, askCard, runCard, outCard, findCard, filesCard, histCard);
   if (selected) showRun(runCard, selected, refresh);
   else runCard.replaceChildren(el("h2", { text: "Run" }), el("p", { class: "dim", text: "Ask a question to start." }));
 }
@@ -516,7 +516,7 @@ async function renderTools() {
         el("summary", {},
           el("span", { class: "ticon", text: icon }),
           el("span", { class: "name mono", text: x.name }),
-          el("span", { class: "grow dim small", text: x.summary }),
+          el("span", { class: "grow dim small" }, x.engine ? el("span", { class: "engine", text: x.engine }) : "", x.summary),
           el("span", { class: "dim small", text: x.where })),
         r && el("div", { class: "small mono", text: (r.ok ? "" : "Problem: ") + (r.detail || "") + ` (${r.seconds}s)` }),
         el("div", { class: "small", text: x.description }),
