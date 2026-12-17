@@ -47,3 +47,6 @@ docker run --rm -v "$PWD":/bench -w /bench -u 0 ubuntu:26.04 sh -euc '
   chown -R '"$(id -u):$(id -g)"' out build
 '
 ls -la out/*
+
+# 7-8. managed-code cases (Android apk, .NET) need their own toolchain
+./build_managed.sh

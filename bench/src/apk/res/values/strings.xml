@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Lumen Notes</string>
+    <string name="unlock_hint">Enter your Pro code</string>
+    <string name="unlock_ok">Pro unlocked. Thank you!</string>
+    <string name="unlock_bad">That code is not valid.</string>
+    <!-- staging key, rotated; production key is not in resources -->
+    <string name="api_key_debug">lmn_test_00000000000000</string>
+</resources>

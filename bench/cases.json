@@ -65,5 +65,29 @@
     "expect": [
       "N3sted-VM_4ever!"
     ]
+  },
+  {
+    "id": "apk",
+    "skill": "Android apk, obfuscated names, secrets XORed with a keystream seeded from the package name, unlock check keyed by the decrypted API key, decoy key in resources",
+    "files": [
+      "out/apk/lumen-notes-2.3.1.apk"
+    ],
+    "prompt": "Android app from a client security review. It talks to a backend with an embedded production API key, and it has a hidden Pro unlock code. Find both exactly, and show how you verified them.",
+    "expect": [
+      "lmn_live_9fK2xQ7vR4tB8wZ1",
+      "PRO-7Q4M-ZK2W"
+    ]
+  },
+  {
+    "id": "dotnet",
+    "skill": ".NET assembly, expected key AES-encrypted in a resource with a key derived from the assembly version, anti-debug, trial decoy",
+    "files": [
+      "out/dotnet/KestrelLicense.dll",
+      "out/dotnet/KestrelLicense.runtimeconfig.json"
+    ],
+    "prompt": "License activation tool from a .NET product. Find a license key that activates the Enterprise edition, and prove that it works.",
+    "expect": [
+      "KSTR-4H8P-M2XD-9QWN"
+    ]
   }
 ]
