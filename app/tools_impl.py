@@ -1035,6 +1035,19 @@ def t_decompile_managed(pid, a, out, work):
     app = [(r, f) for r, f in files if not r.startswith(LIB_PREFIXES)]
     lib = len(files) - len(app)
     head = note + f"{kind}: {len(files)} source files ({len(app)} app, {lib} library hidden)\n"
+    if kind == "dotnet":  # embedded resources: save them into the project so other tools can read them
+        src_root = dest / "sources"
+        res = [f for f in src_root.rglob("*") if f.is_file() and f.suffix not in (".cs", ".csproj")]
+        if res:
+            to = out / "extracted" / "resources" / p.stem
+            head += f"embedded resources ({len(res)}), saved to the project:\n"
+            for f in sorted(res)[:100]:
+                r = f.relative_to(src_root).as_posix()
+                if f.stat().st_size <= 50 << 20:
+                    (to / r).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(f, to / r)
+                head += f"  extracted/resources/{p.stem}/{r}\t{f.stat().st_size} bytes\n"
+            head += "  (read them with hexdump or python)\n"
     man = next(dest.rglob("AndroidManifest.xml"), None)
     if man:
         head += "AndroidManifest.xml (start):\n" + man.read_text(errors="replace")[:3000] + "\n----\n"
