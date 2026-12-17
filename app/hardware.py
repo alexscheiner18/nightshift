@@ -101,6 +101,15 @@ def set_allowed(pid: int, devices: list[dict]):
               pid, str(d["id"])[:200], str(d.get("label", ""))[:200], str(d.get("kind", ""))[:20])
 
 
+def auto_approve(pid: int) -> bool:
+    r = db.one("SELECT hw_auto_approve FROM projects WHERE id=?", pid)
+    return bool(r and r["hw_auto_approve"])
+
+
+def set_auto_approve(pid: int, on: bool):
+    db.ex("UPDATE projects SET hw_auto_approve=? WHERE id=?", 1 if on else 0, pid)
+
+
 def _check(pid: int, device: str, op: str, want_risk: set) -> tuple[str, str]:
     if op not in OPS:
         raise HwError(f"unknown op '{op}'. Ops: " + ", ".join(f"{k} ({v[0]})" for k, v in OPS.items()))
@@ -148,6 +157,13 @@ def ask_approval(run_id: int, pid: int, op: str, device: str, label: str, params
     if op in ("spi_flash_write", "swd_program"):
         lines.append("The bridge reads and saves the current contents first, and verifies after writing.")
     summary = "\n".join(lines)
+    if auto_approve(pid):  # the project's on/off switch: run it now, but still show and log it
+        aid = db.ex("INSERT INTO approvals(run_id,project_id,op,device,params,risk,summary,status,scope,created,decided) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)", run_id, pid, op, device, json.dumps(params), risk, summary,
+                    "approved", "auto", time.time(), time.time())
+        db.add_step(run_id, "approval", summary, tool=op, args=params,
+                    meta={"approval_id": aid, "risk": risk, "device": device, "auto": True})
+        return
     aid = db.ex("INSERT INTO approvals(run_id,project_id,op,device,params,risk,summary,status,scope,created) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)", run_id, pid, op, device, json.dumps(params), risk, summary,
                 "pending", "once", time.time())

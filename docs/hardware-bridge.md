@@ -10,8 +10,12 @@ a **separate machine** (your Kali ThinkPad, or a Pi 5), never the homeserver.
 - **You choose the devices.** Each project has a Hardware card; the model can only use devices you tick there.
 - **Reads are automatic; anything else asks you.** Operations that change a device (serial_send, flash write,
   microcontroller programming) or may disturb it (I2C scan, halting a CPU over SWD) show an approval card in the
-  run. The run waits up to 30 minutes; no answer counts as "no". A denied action is not retried. There is no
-  "write without asking" switch. Typing into a serial console can be approved for the rest of one run.
+  run. The run waits up to 30 minutes; no answer counts as "no". A denied action is not retried. Typing into a
+  serial console can be approved for the rest of one run.
+- **"Change hardware without asking" switch, per project, off by default.** When on, those operations run as
+  soon as the model asks (you confirm once when turning it on; the card turns red). Each one is still shown in
+  the run as "ran without asking" and logged. Turning it off applies from the model's next request, even
+  mid-run. Backups, read-only drive imaging and the protected-disk rule apply either way.
 - **Drives can't be written.** To image a drive, the root helper gives the bridge user a temporary *read-only*
   permission on that one disk. Disks with anything mounted (or used by swap, LVM or RAID), and the bridge
   machine's own system disk, can't be imaged; SMART health checks still work on them.

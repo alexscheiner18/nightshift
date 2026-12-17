@@ -420,20 +420,24 @@ def hw_audit_log():
 
 
 class AllowedDevices(BaseModel):
-    devices: list[dict]
+    devices: list[dict] | None = None
+    auto_approve: bool | None = None
 
 
 @app.get("/api/projects/{pid}/hardware")
 def hw_project(pid: int):
     project_or_404(pid)
-    return {"allowed": hardware.allowed(pid)}
+    return {"allowed": hardware.allowed(pid), "auto_approve": hardware.auto_approve(pid)}
 
 
 @app.put("/api/projects/{pid}/hardware")
 def hw_project_set(pid: int, body: AllowedDevices):
     project_or_404(pid)
-    hardware.set_allowed(pid, body.devices)
-    return {"allowed": hardware.allowed(pid)}
+    if body.devices is not None:
+        hardware.set_allowed(pid, body.devices)
+    if body.auto_approve is not None:
+        hardware.set_auto_approve(pid, body.auto_approve)
+    return hw_project(pid)
 
 
 class Decision(BaseModel):

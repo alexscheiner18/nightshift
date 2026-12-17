@@ -500,8 +500,10 @@ async function showRun(card, rid, onEnd) {
 function approvalEl(s) {
   const m = s.meta || {};
   const box = el("div", { class: "approval" + (m.risk === "write" ? " write" : "") });
-  const head = el("div", {}, "✋ ", el("b", { text: "The model asks to use hardware" }),
-    el("span", { class: "dim small", text: "  · it waits for your answer (30 min)" }));
+  const head = m.auto
+    ? el("div", {}, "⚡ ", el("b", { text: "Hardware change made without asking" }))
+    : el("div", {}, "✋ ", el("b", { text: "The model asks to use hardware" }),
+      el("span", { class: "dim small", text: "  · it waits for your answer (30 min)" }));
   const btns = el("div", { class: "row" });
   const pre = el("pre", { text: s.content || "" });
   box.append(head, pre, btns);
@@ -520,7 +522,8 @@ function approvalEl(s) {
         el("button", { class: "danger", text: "Deny", onclick: () => decide("deny") }));
       return true;
     }
-    const txt = { approved: a.scope === "run" ? "✅ Approved for this run" : "✅ Approved", denied: "⛔ Denied",
+    const txt = { approved: a.scope === "auto" ? "⚡ Ran without asking (the project's switch is on)"
+      : a.scope === "run" ? "✅ Approved for this run" : "✅ Approved", denied: "⛔ Denied",
       expired: "⌛ Not answered in time (treated as denied)" }[a.status] || a.status;
     btns.replaceChildren(el("span", { class: "decided", text: txt }),
       a.decided ? el("span", { class: "dim small", text: " · " + ago(a.decided) }) : "");
@@ -546,6 +549,22 @@ async function drawHardwareCard(card, pid) {
   const devs = new Map((hw.devices || []).map((d) => [d.id, d]));
   for (const [id, d] of allowed) if (!devs.has(id)) devs.set(id, { ...d, missing: true });
   const note = el("span", { class: "dim small" });
+  const sw = el("input", { type: "checkbox", checked: !!al.auto_approve, onchange: async () => {
+    if (sw.checked && !confirm("Let this project's runs change hardware WITHOUT asking you?\n\n" +
+        "Writing flash, programming chips, typing into consoles, halting CPUs and I2C scans will run as soon " +
+        "as the model asks. Backups before writes and read-only drive imaging still apply. Every action is " +
+        "still shown in the run and logged.")) { sw.checked = false; return; }
+    try { const r = await api("PUT", `/api/projects/${pid}/hardware`, { auto_approve: sw.checked });
+      drawSwitch(r.auto_approve); }
+    catch (e) { sw.checked = !sw.checked; note.textContent = e.message; } } });
+  const swLabel = el("span", { class: "small" });
+  const swRow = el("label", { class: "row", style: "margin:8px 0" }, sw, swLabel);
+  function drawSwitch(on) {
+    swRow.style.color = on ? "var(--bad)" : "";
+    swLabel.replaceChildren(on ? el("b", { text: "ON: hardware changes run without asking you" })
+      : "Change hardware without asking (off: every change waits for your Approve)");
+  }
+  drawSwitch(!!al.auto_approve);
   async function save() {
     try {
       await api("PUT", `/api/projects/${pid}/hardware`, { devices: [...allowed.values()] });
@@ -569,7 +588,9 @@ async function drawHardwareCard(card, pid) {
       "anything that changes or disturbs a device asks you first. " +
       (hw.error ? "Bridge: " + hw.error : `Bridge: ${hw.health.host}${hw.health.test_mode ? " (TEST MODE)" : ""}`) }),
     ...(rows.length ? rows : [el("p", { class: "dim small", text: "No devices on the bridge." })]),
+    swRow,
     el("div", { class: "row" }, note)));
+  if (al.auto_approve) card.querySelector("details").open = true;
 }
 
 async function renderHardware() {
@@ -610,7 +631,7 @@ async function renderHardware() {
     const t = (x) => (x ? new Date(x * 1000).toLocaleString() : "");
     const items = [
       ...a.approvals.map((x) => el("div", {}, el("span", { class: "dim", text: t(x.created) + "  " }),
-        `approval #${x.id}: ${x.op} on ${x.device} (${x.risk}) → `, el("b", { text: x.status + (x.scope === "run" ? " for run" : "") }),
+        `approval #${x.id}: ${x.op} on ${x.device} (${x.risk}) → `, el("b", { text: x.status + (x.scope === "run" ? " for run" : x.scope === "auto" ? " automatically (switch on)" : "") }),
         el("a", { href: `#/p/${x.project_id}/r/${x.run_id}`, text: "  run " + x.run_id }))),
       ...a.local.map((x) => el("div", {}, el("span", { class: "dim", text: t(x.created) + "  " }),
         `${x.op} on ${x.device} · job ${x.job} → `, el("b", { text: x.status }), x.detail ? " · " + x.detail.slice(0, 160) : "",
