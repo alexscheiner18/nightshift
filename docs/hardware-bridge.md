@@ -1,7 +1,12 @@
 # Hardware bridge
 
 Lets RE Bench's model work with real hardware (drives, serial consoles, flash chips, debug probes) plugged into
-a **separate machine** (your Kali ThinkPad, or a Pi 5), never the homeserver.
+**the machines at your desk**, never the homeserver. Several bridges can be connected at once: the Kali ThinkPad,
+the main Windows PC and the Alienware each run one, and you plug an adapter into whichever is closest.
+
+Each bridge has a short name in RE Bench (Hardware page). Devices are named `<bridge>/<device>`, e.g.
+`thinkpad/serial:ttyUSB0` or `alienware/spi:ch341a_spi`, so a project ticks exactly which machine's adapter the
+model may use. A bridge that's switched off just shows as offline; the others keep working.
 
 ## How it stays safe
 
@@ -49,10 +54,48 @@ decompile...).
 2. On it: `cd bridge && sudo sh install.sh`. This installs the tools and a `rebench-bridge` system user, the
    root helper plus a sudoers rule that allows only that helper, udev rules for USB programmers, and a systemd
    service. It prints an address and a token.
-3. In RE Bench, open **Hardware**, paste the address and token, and press Save.
+3. In RE Bench, open **Hardware**, and under **Add a bridge** enter a name (`thinkpad`), the address and the
+   token, then press Add.
 4. Plug in an adapter, reload, then tick it in a project's Hardware card.
 
 A Pi Zero 2 W is too small (512 MB of RAM, one USB port, too slow for imaging drives).
+
+## Setting up a Windows PC (main PC, Alienware)
+
+The bridge is Linux software, so on Windows 10/11 it runs inside WSL2, in its own small Debian called
+`rebench-bridge`. Your other WSL distros aren't touched.
+
+1. Copy the `bridge` folder to the PC.
+2. Open PowerShell **as administrator** and run:
+   `powershell -ExecutionPolicy Bypass -File <path>\bridge\windows\setup.ps1`
+   It:
+   - installs WSL if needed (then asks for one restart and a re-run) and the `rebench-bridge` Debian, with
+     systemd on;
+   - switches WSL to **mirrored networking** in `%USERPROFILE%\.wslconfig`, after asking you. This applies to
+     all your WSL distros and Docker Desktop's WSL backend, and the old file is kept as
+     `.wslconfig.before-rebench`;
+   - runs the normal `install.sh` inside it;
+   - adds a Hyper-V firewall rule letting port 8765 in only from Tailscale (100.64.0.0/10) and the server
+     (`-ServerAddress`, default 10.0.0.62);
+   - adds a logon task that keeps the bridge running without a window;
+   - installs usbipd-win;
+   - prints the address (the PC's Tailscale address, else its LAN address) and the token.
+3. Add it on RE Bench's Hardware page with a name such as `alienware` or `mainpc`.
+4. **USB adapters have to be handed to WSL.** After plugging one in, run `bridge\windows\rebench-usb.ps1` as
+   administrator. It lists the USB devices; pick the adapter's BUSID. While an adapter is attached, Windows
+   itself can't use it.
+   - `-BusId 2-3 -Keep` re-attaches that adapter every time it's plugged in.
+   - `-Detach` gives it back to Windows.
+
+Limits on Windows:
+- **Drive imaging is awkward.** A whole drive can only reach WSL with `wsl --mount \\.\PHYSICALDRIVEn --bare`
+  (as administrator, with the drive offline in Windows). For drives, use the ThinkPad.
+- **Image space.** Images and dumps are stored inside WSL's virtual disk, which grows on C:.
+- **Mirrored networking needs Windows 11 22H2 or newer.**
+- **Not yet run on a real Windows PC.** The scripts were syntax-checked only.
+
+To update a bridge later, copy the new `bridge` folder over and run the installer again (`install.sh` or
+`setup.ps1`). It keeps the token.
 
 ## Tested so far
 
@@ -62,6 +105,8 @@ Tested with emulated devices (TEST MODE bridge on the homeserver; the Hardware p
 - sigrok demo analyzer
 - imaging from a disk-image file
 - denied approvals, a device not ticked for the project, path tricks on downloads, no token
+- several bridges: the old single-bridge setting moves over automatically, renaming a bridge keeps the
+  projects' ticks, and a bridge that's switched off shows as offline while the others keep working
 
 Qwen 4 passed the `hwrouter` benchmark: it identified the board from the console, read the serial number with
 one approved `printenv`, and found the Wi-Fi password in the flash dump.

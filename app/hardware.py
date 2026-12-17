@@ -56,36 +56,123 @@ def set_setting(key: str, value: str):
           key, value)
 
 
-def configured() -> bool:
-    return bool(get_setting("bridge_url") and get_setting("bridge_token"))
+# Several bridges can be connected at once (a laptop on the bench, a desktop at the desk...). Each has a short
+# name; the model and the project settings see devices as "<bridge>/<device>", e.g. "thinkpad/serial:ttyUSB0",
+# and bridge job ids as "<bridge>/<job>".
+NAME_RE = r"[a-z0-9][a-z0-9-]{0,23}"
 
 
-def _client(timeout=30) -> httpx.Client:
-    url = get_setting("bridge_url").rstrip("/")
+def bridges() -> list[dict]:
+    raw = get_setting("bridges")
+    if raw:
+        return json.loads(raw)
+    url, tok = get_setting("bridge_url"), get_setting("bridge_token")
     if not url:
-        raise HwError("no hardware bridge is set up (the user adds one on RE Bench's Hardware page)")
-    return httpx.Client(base_url=url, timeout=httpx.Timeout(timeout, connect=5),
-                        headers={"Authorization": "Bearer " + get_setting("bridge_token")})
+        return []
+    # one-time move from the single-bridge settings: name it, and prefix the devices projects already allow
+    bl = [{"name": "bridge1", "url": url, "token": tok}]
+    _save_bridges(bl)
+    for r in db.q("SELECT project_id, device FROM hw_allowed WHERE device NOT LIKE '%/%'"):
+        db.ex("UPDATE OR IGNORE hw_allowed SET device=? WHERE project_id=? AND device=?",
+              "bridge1/" + r["device"], r["project_id"], r["device"])
+    return bl
 
 
-def bridge(method: str, path: str, body: dict | None = None, timeout=30) -> dict:
+def _save_bridges(bl: list[dict]):
+    set_setting("bridges", json.dumps(bl))
+
+
+def get_bridge(name: str) -> dict:
+    for b in bridges():
+        if b["name"] == name:
+            return b
+    names = ", ".join(b["name"] for b in bridges()) or "none set up"
+    raise HwError(f"no hardware bridge called '{name}' (bridges: {names})")
+
+
+def save_bridge(name: str, url: str, token: str | None, new_name: str | None = None) -> None:
+    bl = bridges()
+    new_name = new_name or name
+    cur = next((b for b in bl if b["name"] == name), None)
+    if new_name != name and any(b["name"] == new_name for b in bl):
+        raise HwError(f"there is already a bridge called '{new_name}'")
+    if cur is None:
+        if not token:
+            raise HwError("a new bridge needs its token (install.sh prints it)")
+        bl.append({"name": new_name, "url": url, "token": token})
+    else:
+        cur.update(name=new_name, url=url, **({"token": token} if token else {}))
+        if new_name != name:  # keep the projects' device ticks pointing at the renamed bridge
+            for r in db.q("SELECT project_id, device FROM hw_allowed WHERE device LIKE ?", name + "/%"):
+                db.ex("UPDATE OR IGNORE hw_allowed SET device=? WHERE project_id=? AND device=?",
+                      new_name + r["device"][len(name):], r["project_id"], r["device"])
+    _save_bridges(bl)
+
+
+def delete_bridge(name: str) -> None:
+    _save_bridges([b for b in bridges() if b["name"] != name])
+
+
+def configured() -> bool:
+    return bool(bridges())
+
+
+def split_id(full: str) -> tuple[str, str]:
+    """'thinkpad/serial:ttyUSB0' -> ('thinkpad', 'serial:ttyUSB0'). An id without a bridge name is accepted
+    when only one bridge is set up."""
+    if "/" in full:
+        b, d = full.split("/", 1)
+        if any(x["name"] == b for x in bridges()):
+            return b, d
+    bl = bridges()
+    if len(bl) == 1:
+        return bl[0]["name"], full
+    raise HwError(f"'{full}' does not say which bridge it is on; use the full id from hw_devices "
+                  "(<bridge>/<device>)")
+
+
+def _client(name: str, timeout=30) -> httpx.Client:
+    b = get_bridge(name)
+    return httpx.Client(base_url=b["url"].rstrip("/"), timeout=httpx.Timeout(timeout, connect=5),
+                        headers={"Authorization": "Bearer " + b["token"]})
+
+
+def bridge(name: str, method: str, path: str, body: dict | None = None, timeout=30) -> dict:
     try:
-        with _client(timeout) as c:
+        with _client(name, timeout) as c:
             r = c.request(method, path, json=body)
     except httpx.HTTPError as e:
-        raise HwError(f"the hardware bridge at {get_setting('bridge_url')} is not reachable ({type(e).__name__}); "
-                      "is the bridge machine on and rebench-bridge running?")
+        raise HwError(f"hardware bridge '{name}' ({get_bridge(name)['url']}) is not reachable "
+                      f"({type(e).__name__}); is that machine on and rebench-bridge running?")
     try:
         d = r.json()
     except ValueError:
-        raise HwError(f"bridge answered HTTP {r.status_code} without JSON")
+        raise HwError(f"bridge '{name}' answered HTTP {r.status_code} without JSON")
     if r.status_code != 200:
-        raise HwError(d.get("error") or f"bridge error HTTP {r.status_code}")
+        raise HwError(f"bridge '{name}': " + (d.get("error") or f"HTTP {r.status_code}"))
     return d
 
 
-def bridge_devices() -> list[dict]:
-    return bridge("GET", "/devices")["devices"]
+def status_all(timeout=8) -> list[dict]:
+    """Health and devices of every bridge, asked in parallel so one machine being off does not slow the rest.
+    Device ids come back with their bridge prefix."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one_bridge(b):
+        out = {"name": b["name"], "url": b["url"], "token_set": bool(b.get("token"))}
+        try:
+            out["health"] = bridge(b["name"], "GET", "/health", timeout=timeout)
+            devs = bridge(b["name"], "GET", "/devices", timeout=timeout)["devices"]
+            out["devices"] = [{**d, "id": f"{b['name']}/{d['id']}", "bridge": b["name"]} for d in devs]
+        except HwError as e:
+            out["error"] = str(e)
+        return out
+
+    bl = bridges()
+    if not bl:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(bl))) as ex:
+        return list(ex.map(one_bridge, bl))
 
 
 # ---------------------------------------------------------------- per-project device permissions
@@ -97,8 +184,13 @@ def allowed(pid: int) -> list[dict]:
 def set_allowed(pid: int, devices: list[dict]):
     db.ex("DELETE FROM hw_allowed WHERE project_id=?", pid)
     for d in devices[:64]:
+        did = str(d["id"])[:200]
+        try:
+            did = "/".join(split_id(did))
+        except HwError:
+            pass  # kept as given; it shows as not connected until a bridge of that name exists
         db.ex("INSERT OR IGNORE INTO hw_allowed(project_id,device,label,kind) VALUES(?,?,?,?)",
-              pid, str(d["id"])[:200], str(d.get("label", ""))[:200], str(d.get("kind", ""))[:20])
+              pid, did, str(d.get("label", ""))[:200], str(d.get("kind", ""))[:20])
 
 
 def auto_approve(pid: int) -> bool:
@@ -110,18 +202,27 @@ def set_auto_approve(pid: int, on: bool):
     db.ex("UPDATE projects SET hw_auto_approve=? WHERE id=?", 1 if on else 0, pid)
 
 
-def _check(pid: int, device: str, op: str, want_risk: set) -> tuple[str, str]:
+def _check(pid: int, device: str, op: str, want_risk: set) -> tuple[str, str, str, str]:
+    """-> (risk, full device id, bridge name, device id on that bridge)."""
     if op not in OPS:
         raise HwError(f"unknown op '{op}'. Ops: " + ", ".join(f"{k} ({v[0]})" for k, v in OPS.items()))
     risk, kind, _ = OPS[op]
     if risk not in want_risk:
         other = "hw_write" if risk != "read" else "hw_read"
         raise HwError(f"{op} is a {risk} operation: use {other}")
-    ok = {d["id"] for d in allowed(pid)}
-    if device not in ok:
+    ok = {x["id"] for x in allowed(pid)}
+    b = d = None
+    try:
+        b, d = split_id(device)
+        full = f"{b}/{d}"
+    except HwError:
+        full = device
+    if full not in ok:
         raise HwError(f"device '{device}' is not allowed for this project. Allowed: {', '.join(sorted(ok)) or 'none'}"
                       " (the user ticks devices in the project's Hardware card; call hw_devices)")
-    return risk, kind
+    if b is None:
+        b, d = split_id(device)  # raises the "which bridge?" error
+    return risk, full, b, d
 
 
 # ---------------------------------------------------------------- approvals
@@ -256,17 +357,18 @@ def _smart_summary(b: bytes) -> str:
     return "\n".join(L)
 
 
-def collect(pid: int, st: dict) -> str:
+def collect(pid: int, bname: str, st: dict) -> str:
     """Download a finished job's files into hardware/<op>-<job>/ and describe them."""
     dest = db.project_dir(pid) / "hardware" / f"{st['op']}-{st['id']}"
     dest.mkdir(parents=True, exist_ok=True)
     total = sum(f["size"] for f in st["files"])
     free = shutil.disk_usage(db.DATA).free
     if total > free - (5 << 30):
-        return (f"job {st['id']} finished but its files ({total / 1e9:.1f} GB) do not fit on the RE Bench server "
-                f"({free / 1e9:.1f} GB free); they stay on the bridge machine in /var/lib/rebench-bridge/jobs/{st['id']}")
+        return (f"job {bname}/{st['id']} finished but its files ({total / 1e9:.1f} GB) do not fit on the RE Bench "
+                f"server ({free / 1e9:.1f} GB free); they stay on bridge '{bname}' in "
+                f"/var/lib/rebench-bridge/jobs/{st['id']}")
     out, prev = [], []
-    with _client(timeout=600) as c:
+    with _client(bname, timeout=600) as c:
         for f in st["files"]:
             p = dest / Path(f["name"]).name
             if not (p.exists() and p.stat().st_size == f["size"]):
@@ -279,7 +381,8 @@ def collect(pid: int, st: dict) -> str:
                         h.update(chunk)
                 if h.hexdigest() != f["sha256"]:
                     p.unlink(missing_ok=True)
-                    raise HwError(f"{f['name']} arrived corrupted (sha256 mismatch); call hw_job again")
+                    raise HwError(f"{f['name']} arrived corrupted (sha256 mismatch); call hw_job "
+                                  f"(job='{bname}/{st['id']}') again")
             rel = p.relative_to(db.project_dir(pid)).as_posix()
             out.append(f"{rel}  ({f['size']} bytes, sha256 {f['sha256'][:16]}...)")
             pv = _preview(p)
@@ -294,27 +397,28 @@ def collect(pid: int, st: dict) -> str:
             + ("\n\n" + "\n\n".join(prev) if prev else ""))
 
 
-def _wait(pid, run_id, st, wait_s) -> str:
+def _wait(pid, run_id, bname, st, wait_s) -> str:
     end = time.time() + wait_s
+    dev = f"{bname}/{st['device']}"
     while st["status"] == "running" and time.time() < end:
         if _cancelled(run_id):
             try:
-                bridge("POST", f"/jobs/{st['id']}/cancel")
+                bridge(bname, "POST", f"/jobs/{st['id']}/cancel")
             except HwError:
                 pass
             raise HwError("run cancelled; the bridge job was stopped")
         _live(run_id, phase="running tool",
-              detail=f"{st['op']} on {st['device']}: {st.get('message') or 'working'}"
+              detail=f"{st['op']} on {dev}: {st.get('message') or 'working'}"
                      + (f" ({st['progress']}%)" if st.get("progress") is not None else ""))
         time.sleep(2)
-        st = bridge("GET", f"/jobs/{st['id']}")
+        st = bridge(bname, "GET", f"/jobs/{st['id']}")
     if st["status"] == "running":
-        return (f"job {st['id']} is still running ({st.get('progress') or '?'}%: {st.get('message')}). Call "
-                f"hw_job(job='{st['id']}') later to collect the result, or cancel=true to stop it.")
-    _audit(pid, run_id, st["op"], st["device"], st.get("params") or {}, st["id"], st["status"], st.get("message"))
+        return (f"job {bname}/{st['id']} is still running ({st.get('progress') or '?'}%: {st.get('message')}). "
+                f"Call hw_job(job='{bname}/{st['id']}') later to collect the result, or cancel=true to stop it.")
+    _audit(pid, run_id, st["op"], dev, st.get("params") or {}, f"{bname}/{st['id']}", st["status"], st.get("message"))
     if st["status"] != "done":
         raise HwError(f"{st['op']} {st['status']}: {st.get('message')}")
-    return f"{st['op']} on {st['device']}: {st.get('message')}\n" + collect(pid, st)
+    return f"{st['op']} on {dev}: {st.get('message')}\n" + collect(pid, bname, st)
 
 
 def _params(args: dict) -> dict:
@@ -327,13 +431,18 @@ def t_hw_devices(pid, run_id, **_):
     al = allowed(pid)
     if not al:
         return "No hardware is enabled for this project (the user ticks devices in the project's Hardware card)."
-    try:
-        live = {d["id"]: d for d in bridge_devices()}
-        h = bridge("GET", "/health")
-    except HwError as e:
-        return f"{e}\nDevices the user enabled: " + ", ".join(d["id"] for d in al)
-    L = [f"Bridge: {h['host']}{' (TEST MODE: emulated devices)' if h.get('test_mode') else ''}"
-         f"{'' if h.get('allow_writes') else ' (read-only)'}", "Devices you may use:"]
+    st = status_all()
+    live = {d["id"]: d for b in st for d in b.get("devices", [])}
+    L = []
+    for b in st:
+        if b.get("error"):
+            L.append(f"Bridge {b['name']}: {b['error']}")
+        else:
+            h = b["health"]
+            L.append(f"Bridge {b['name']}: machine {h['host']}"
+                     f"{' (TEST MODE: emulated devices)' if h.get('test_mode') else ''}"
+                     f"{'' if h.get('allow_writes') else ' (read-only)'}")
+    L.append("Devices you may use (pass the full id, <bridge>/<device>):")
     for d in al:
         x = live.get(d["id"])
         if not x:
@@ -349,18 +458,18 @@ def t_hw_devices(pid, run_id, **_):
 
 def t_hw_read(pid, run_id, device, op, **args):
     try:
-        _check(pid, device, op, {"read"})
+        _, full, b, d = _check(pid, device, op, {"read"})
         params = _params(args)
-        st = bridge("POST", "/jobs", {"op": op, "device": device, "params": params})
-        _audit(pid, run_id, op, device, params, st["id"], "started", "")
-        return _wait(pid, run_id, st, WAIT_READ)
+        st = bridge(b, "POST", "/jobs", {"op": op, "device": d, "params": params})
+        _audit(pid, run_id, op, full, params, f"{b}/{st['id']}", "started", "")
+        return _wait(pid, run_id, b, st, WAIT_READ)
     except HwError as e:
         raise _tool_error(e)
 
 
 def t_hw_write(pid, run_id, device, op, reason="", file="", **args):
     try:
-        risk, _ = _check(pid, device, op, {"caution", "write"})
+        risk, full, b, d = _check(pid, device, op, {"caution", "write"})
         params = _params(args)
         data, finfo = None, ""
         if op in ("spi_flash_write", "swd_program"):
@@ -374,27 +483,28 @@ def t_hw_write(pid, run_id, device, op, reason="", file="", **args):
                 raise HwError("image larger than 64 MB")
             data = p.read_bytes()
             finfo = f"File to write: {file} ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:16]}...)"
-        label = next((d["label"] for d in allowed(pid) if d["id"] == device), device)
-        ask_approval(run_id, pid, op, device, label, params, risk, reason, finfo)
-        body = {"op": op, "device": device, "params": params, "approved": True}
+        label = next((x["label"] for x in allowed(pid) if x["id"] == full), full)
+        ask_approval(run_id, pid, op, full, label, params, risk, reason, finfo)
+        body = {"op": op, "device": d, "params": params, "approved": True}
         if data is not None:
             body["data_b64"] = base64.b64encode(data).decode()
-        st = bridge("POST", "/jobs", body, timeout=120)
-        _audit(pid, run_id, op, device, params, st["id"], "started (approved)", reason[:300])
-        return _wait(pid, run_id, st, WAIT_READ)
+        st = bridge(b, "POST", "/jobs", body, timeout=120)
+        _audit(pid, run_id, op, full, params, f"{b}/{st['id']}", "started (approved)", reason[:300])
+        return _wait(pid, run_id, b, st, WAIT_READ)
     except HwError as e:
         raise _tool_error(e)
 
 
 def t_hw_job(pid, run_id, job, cancel=False, **_):
     try:
-        if cancel:
-            bridge("POST", f"/jobs/{job}/cancel")
-            return f"asked the bridge to stop job {job}"
-        st = bridge("GET", f"/jobs/{job}")
-        if st["device"] not in {d["id"] for d in allowed(pid)}:
+        b, j = split_id(job)
+        st = bridge(b, "GET", f"/jobs/{j}")
+        if f"{b}/{st['device']}" not in {x["id"] for x in allowed(pid)}:
             raise HwError("that job belongs to a device this project may not use")
-        return _wait(pid, run_id, st, WAIT_READ)
+        if cancel:
+            bridge(b, "POST", f"/jobs/{j}/cancel")
+            return f"asked bridge '{b}' to stop job {j}"
+        return _wait(pid, run_id, b, st, WAIT_READ)
     except HwError as e:
         raise _tool_error(e)
 
@@ -415,3 +525,5 @@ SCHEMA_PARAMS = {
     "target": {"type": "string", "description": "OpenOCD target, e.g. stm32f1x, nrf52, rp2040"},
     "retries": {"type": "integer", "description": "image: retry passes over bad areas (default 1)"},
 }
+DEVICE_PARAM = {"type": "string", "description": "full device id from hw_devices: <bridge>/<device>, "
+                "e.g. thinkpad/serial:ttyUSB0"}

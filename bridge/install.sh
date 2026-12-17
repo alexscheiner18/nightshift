@@ -58,6 +58,9 @@ if [ ! -f /etc/rebench-bridge/config.json ]; then
   "allow_writes": true
 }
 EOF
+elif [ -n "${LISTEN:-}" ]; then
+  # an explicit LISTEN on a re-run moves the existing config to that address (token kept)
+  LISTEN_TO="$LISTEN:$PORT" python3 -c "import json,os;p='/etc/rebench-bridge/config.json';c=json.load(open(p));c['listen']=os.environ['LISTEN_TO'];open(p,'w').write(json.dumps(c,indent=2)+'\n')"
 fi
 chown root:$U /etc/rebench-bridge/config.json
 chmod 0640 /etc/rebench-bridge/config.json
@@ -96,6 +99,6 @@ L=$(python3 -c "import json;print(json.load(open('/etc/rebench-bridge/config.jso
 T=$(python3 -c "import json;print(json.load(open('/etc/rebench-bridge/config.json'))['token'])")
 echo
 echo "Bridge is running. In RE Bench open Hardware and enter:"
-echo "  Address: http://$L"
+echo "  Address: http://${ADVERTISE:-$L}"
 echo "  Token:   $T"
 echo "(the token is also in /etc/rebench-bridge/config.json, readable by root and the bridge only)"

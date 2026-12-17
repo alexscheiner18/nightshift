@@ -112,14 +112,18 @@ async def tool_check():
                 res[name] = {"tool": name, "ok": True, "detail": "built into the app", "seconds": 0}
             hw = {"ok": True, "detail": "no hardware bridge set up (Hardware page)"}
             if hardware.configured():
-                try:
-                    h = await asyncio.to_thread(hardware.bridge, "GET", "/health", None, 8)
+                parts, ok = [], False
+                for b in await asyncio.to_thread(hardware.status_all):
+                    if b.get("error"):
+                        parts.append(f"{b['name']}: offline")
+                        continue
+                    h, ok = b["health"], True
                     missing = [k for k, v in h["tools"].items() if not v]
-                    hw = {"ok": True, "detail": f"bridge {h['host']} {h['version']}"
-                          + (" TEST MODE" if h.get("test_mode") else "")
-                          + (f"; not installed there: {', '.join(missing)}" if missing else "")}
-                except hardware.HwError as e:
-                    hw = {"ok": False, "detail": str(e)}
+                    parts.append(f"{b['name']} ({h['host']} {h['version']}"
+                                 + (", TEST MODE" if h.get("test_mode") else "")
+                                 + (f"; missing {', '.join(missing)}" if missing else "") + ")")
+                # ok while at least one bridge answers: a workstation being switched off is normal
+                hw = {"ok": ok, "detail": "bridges: " + "; ".join(parts)}
             for name in ("hw_devices", "hw_read", "hw_write", "hw_job"):
                 res[name] = {"tool": name, "seconds": 0, **hw}
             _health.update(results=res, checked=time.time(), error=None)
@@ -378,29 +382,34 @@ async def events(rid: int, after: int = 0):
 class BridgeSettings(BaseModel):
     url: str
     token: str | None = None   # None/empty keeps the saved token
+    name: str | None = None    # set to rename
 
 
 @app.get("/api/hardware")
 def hw_status():
-    out = {"configured": hardware.configured(), "url": hardware.get_setting("bridge_url"),
-           "token_set": bool(hardware.get_setting("bridge_token")), "ops": hardware.OPS}
-    if out["configured"]:
-        try:
-            out["health"] = hardware.bridge("GET", "/health", timeout=8)
-            out["devices"] = hardware.bridge_devices()
-        except hardware.HwError as e:
-            out["error"] = str(e)
-    return out
+    st = hardware.status_all()
+    return {"configured": bool(st), "bridges": st, "ops": hardware.OPS,
+            "devices": [d for b in st for d in b.get("devices", [])]}
 
 
-@app.put("/api/hardware")
-def hw_save(body: BridgeSettings):
+@app.put("/api/hardware/bridges/{name}")
+def hw_save(name: str, body: BridgeSettings):
     url = body.url.strip().rstrip("/")
-    if url and not re.fullmatch(r"https?://[\w.\-\[\]:]+(:\d+)?", url):
+    new = (body.name or name).strip().lower()
+    if not re.fullmatch(hardware.NAME_RE, new):
+        raise HTTPException(400, "name: lowercase letters, digits and -, like thinkpad or alienware")
+    if not re.fullmatch(r"https?://[\w.\-\[\]:]+(:\d+)?", url):
         raise HTTPException(400, "address like http://100.64.1.2:8765")
-    hardware.set_setting("bridge_url", url)
-    if body.token:
-        hardware.set_setting("bridge_token", body.token.strip())
+    try:
+        hardware.save_bridge(name, url, (body.token or "").strip() or None, new)
+    except hardware.HwError as e:
+        raise HTTPException(400, str(e))
+    return hw_status()
+
+
+@app.delete("/api/hardware/bridges/{name}")
+def hw_delete(name: str):
+    hardware.delete_bridge(name)
     return hw_status()
 
 
@@ -410,13 +419,15 @@ def hw_audit_log():
                  "ORDER BY a.id DESC LIMIT 200")
     appr = db.q("SELECT id,run_id,project_id,op,device,risk,status,scope,created,decided FROM approvals "
                 "ORDER BY id DESC LIMIT 100")
-    remote = None
-    if hardware.configured():
+    remote = []
+    for b in hardware.bridges():
         try:
-            remote = hardware.bridge("GET", "/audit?n=200", timeout=8)["entries"][::-1]
+            remote += [{**x, "bridge": b["name"]}
+                       for x in hardware.bridge(b["name"], "GET", "/audit?n=200", timeout=8)["entries"]]
         except hardware.HwError as e:
-            remote = [{"error": str(e)}]
-    return {"local": local, "approvals": appr, "bridge": remote}
+            remote.append({"error": str(e), "bridge": b["name"]})
+    remote.sort(key=lambda x: x.get("time", ""), reverse=True)
+    return {"local": local, "approvals": appr, "bridge": remote if hardware.bridges() else None}
 
 
 class AllowedDevices(BaseModel):

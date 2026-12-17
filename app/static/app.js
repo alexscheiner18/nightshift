@@ -586,7 +586,8 @@ async function drawHardwareCard(card, pid) {
     el("summary", {}, el("h2", { style: "display:inline", text: `Hardware (${allowed.size} enabled)` })),
     el("p", { class: "dim small", text: "Tick the devices this project's runs may use. Reading is automatic; " +
       "anything that changes or disturbs a device asks you first. " +
-      (hw.error ? "Bridge: " + hw.error : `Bridge: ${hw.health.host}${hw.health.test_mode ? " (TEST MODE)" : ""}`) }),
+      "Bridges: " + hw.bridges.map((b) => b.error ? `${b.name} (offline)`
+        : `${b.name}${b.health.test_mode ? " (TEST MODE)" : ""}`).join(", ") }),
     ...(rows.length ? rows : [el("p", { class: "dim small", text: "No devices on the bridge." })]),
     swRow,
     el("div", { class: "row" }, note)));
@@ -598,33 +599,68 @@ async function renderHardware() {
   let hw;
   try { hw = await api("GET", "/api/hardware"); }
   catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
-  const url = el("input", { type: "url", placeholder: "http://100.x.y.z:8765", value: hw.url || "", style: "min-width:18em" });
-  const tok = el("input", { type: "password", placeholder: hw.token_set ? "(saved; type to replace)" : "token from install.sh",
-    style: "min-width:18em", autocomplete: "off" });
-  const msg = el("span", { class: "small" });
-  const statusBox = el("div");
+  const bridgeBox = el("div");
   const devBox = el("div");
   const logBox = el("div", { class: "hwlog" });
+  const addMsg = el("span", { class: "small" });
+  const addName = el("input", { placeholder: "name, e.g. thinkpad", style: "width:11em" });
+  const addUrl = el("input", { type: "url", placeholder: "http://100.x.y.z:8765", style: "min-width:16em" });
+  const addTok = el("input", { type: "password", placeholder: "token from the installer", style: "min-width:16em", autocomplete: "off" });
+
+  function bridgeRow(b) {
+    const name = el("input", { value: b.name, style: "width:11em" });
+    const url = el("input", { type: "url", value: b.url, style: "min-width:16em" });
+    const tok = el("input", { type: "password", placeholder: "(saved; type to replace)", style: "min-width:16em", autocomplete: "off" });
+    const msg = el("span", { class: "small" });
+    const save = async () => {
+      msg.textContent = "Saving…";
+      try { hw = await api("PUT", `/api/hardware/bridges/${encodeURIComponent(b.name)}`,
+        { url: url.value, token: tok.value || null, name: name.value }); draw(); }
+      catch (e) { msg.textContent = e.message; }
+    };
+    const remove = async () => {
+      if (!confirm(`Remove bridge "${b.name}" from RE Bench? Projects keep their ticks but its devices show as not connected.`)) return;
+      try { hw = await api("DELETE", `/api/hardware/bridges/${encodeURIComponent(b.name)}`); draw(); }
+      catch (e) { msg.textContent = e.message; }
+    };
+    const h = b.health;
+    return el("div", { class: "hwbridge" },
+      el("div", { class: "row" }, name, url, tok, el("button", { text: "Save", onclick: save }),
+        el("button", { class: "ghost", text: "Remove", onclick: remove }), msg),
+      b.error ? el("p", { class: "err small", text: b.error })
+        : el("p", { class: "small" }, "✅ ", el("b", { text: h.host }), ` · bridge ${h.version}`,
+            h.test_mode ? el("b", { class: "bad", text: " · TEST MODE (emulated devices)" }) : "",
+            h.allow_writes ? "" : " · read-only", ` · ${gb(h.free_bytes)} free for images`,
+            el("div", { class: "dim small", text: "Tools: " + Object.entries(h.tools)
+              .map(([k, v]) => (v ? "✓ " : "✗ ") + k).join("  ") })));
+  }
+
   function draw() {
-    statusBox.replaceChildren(!hw.configured ? el("p", { class: "dim", text: "Not set up yet." })
-      : hw.error ? el("p", { class: "err", text: hw.error })
-      : el("p", {}, "✅ Connected to ", el("b", { text: hw.health.host }),
-          ` · bridge ${hw.health.version}`, hw.health.test_mode ? el("b", { class: "bad", text: " · TEST MODE (emulated devices)" }) : "",
-          hw.health.allow_writes ? "" : " · read-only",
-          ` · ${gb(hw.health.free_bytes)} free for images`,
-          el("div", { class: "dim small", text: "Tools on the bridge: " + Object.entries(hw.health.tools)
-            .map(([k, v]) => (v ? "✓ " : "✗ ") + k).join("  ") })));
-    devBox.replaceChildren(...(hw.devices || []).map((d) => el("div", { class: "hwdev" },
-      el("span", { class: "mono small", text: d.id }), el("span", { class: "grow small", text: d.label }),
-      el("span", { class: "dim small", text: d.ops.join(", ") }),
-      d.protected ? el("span", { class: "dim small", title: d.why_protected, text: "🔒 " + (d.why_protected || "protected") }) : "")));
+    bridgeBox.replaceChildren(...(hw.bridges.length ? hw.bridges.map(bridgeRow)
+      : [el("p", { class: "dim", text: "No bridges yet. Add one below." })]));
+    const byBridge = hw.bridges.filter((b) => !b.error);
+    devBox.replaceChildren(...(byBridge.length ? byBridge.flatMap((b) => [
+      el("h3", { class: "small", text: `${b.name} (${b.health.host})` }),
+      ...(b.devices.length ? b.devices : [{ id: "", label: "nothing plugged in", ops: [] }]).map((d) => el("div", { class: "hwdev" },
+        el("span", { class: "mono small", text: d.id }), el("span", { class: "grow small", text: d.label }),
+        el("span", { class: "dim small", text: d.ops.join(", ") }),
+        d.protected ? el("span", { class: "dim small", title: d.why_protected, text: "🔒 " + (d.why_protected || "protected") }) : ""))])
+      : [el("p", { class: "dim", text: "No bridge is reachable right now." })]));
   }
-  async function save() {
-    msg.textContent = "Saving…";
-    try { hw = await api("PUT", "/api/hardware", { url: url.value, token: tok.value || null }); tok.value = "";
-      msg.textContent = hw.error ? "Saved, but: " + hw.error : "Saved."; draw(); }
-    catch (e) { msg.textContent = e.message; }
+
+  async function add() {
+    addMsg.textContent = "Adding…";
+    const n = addName.value.trim().toLowerCase();
+    if (!n) { addMsg.textContent = "Give it a name."; return; }
+    try {
+      hw = await api("PUT", `/api/hardware/bridges/${encodeURIComponent(n)}`, { url: addUrl.value, token: addTok.value || null });
+      addName.value = addUrl.value = addTok.value = "";
+      const b = hw.bridges.find((x) => x.name === n);
+      addMsg.textContent = b && b.error ? "Added, but: " + b.error : "Added.";
+      draw();
+    } catch (e) { addMsg.textContent = e.message; }
   }
+
   async function loadLog() {
     let a;
     try { a = await api("GET", "/api/hardware/audit"); } catch (e) { logBox.textContent = e.message; return; }
@@ -637,31 +673,40 @@ async function renderHardware() {
         `${x.op} on ${x.device} · job ${x.job} → `, el("b", { text: x.status }), x.detail ? " · " + x.detail.slice(0, 160) : "",
         x.project ? el("span", { class: "dim", text: "  (" + x.project + ")" }) : ""))];
     logBox.replaceChildren(el("h3", { class: "small", text: "In RE Bench" }), ...(items.length ? items : [el("div", { class: "dim", text: "Nothing yet." })]),
-      el("h3", { class: "small", text: "On the bridge (append-only, the model cannot change it)" }),
+      el("h3", { class: "small", text: "On the bridges (append-only, the model cannot change them)" }),
       ...((a.bridge || []).length ? a.bridge.map((x) => el("div", { class: "mono" },
-        x.error ? el("span", { class: "err", text: x.error })
-          : `${x.time} ${x.event} ${x.op || ""} ${x.device || ""} ${x.status || ""} ${x.job || ""} ${(x.message || "").slice(0, 120)}`))
+        x.error ? el("span", { class: "err", text: `${x.bridge}: ${x.error}` })
+          : `${x.bridge} ${x.time} ${x.event} ${x.op || ""} ${x.device || ""} ${x.status || ""} ${x.job || ""} ${(x.message || "").slice(0, 120)}`))
         : [el("div", { class: "dim", text: hw.configured ? "Empty." : "No bridge." })]));
   }
+
   view.replaceChildren(
     el("div", { class: "card" },
       el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" })),
-      el("h1", { style: "font-size:20px;margin:10px 0", text: "Hardware bridge" }),
-      el("p", { class: "dim small", text: "A small service on the machine your hardware plugs into (spare laptop or Pi). " +
-        "The model can only use devices you tick in a project, reads freely, and must ask you before anything that " +
-        "changes or disturbs a device. Disks are imaged through read-only access; flash and microcontrollers are " +
-        "backed up before any write." }),
-      el("div", { class: "row" }, url, tok, el("button", { text: "Save", onclick: save }), msg),
-      statusBox),
-    el("div", { class: "card" }, el("h2", { text: "Devices on the bridge" }), devBox,
-      el("p", { class: "dim small", text: "Disks with anything mounted are locked to health checks: unmount them to image." })),
+      el("h1", { style: "font-size:20px;margin:10px 0", text: "Hardware bridges" }),
+      el("p", { class: "dim small", text: "A small service on each machine your hardware plugs into (laptop, desktop, Pi), " +
+        "so nothing has to be plugged into the server. The model can only use devices you tick in a project, reads " +
+        "freely, and must ask you before anything that changes or disturbs a device. Disks are imaged through " +
+        "read-only access; flash and microcontrollers are backed up before any write." }),
+      bridgeBox,
+      el("h3", { class: "small", text: "Add a bridge" }),
+      el("div", { class: "row" }, addName, addUrl, addTok, el("button", { text: "Add", onclick: add }), addMsg)),
+    el("div", { class: "card" }, el("h2", { text: "Devices" }), devBox,
+      el("p", { class: "dim small", text: "Disks with anything mounted are locked to health checks: unmount them to image. " +
+        "On a Windows bridge, USB devices appear after you attach them (rebench-usb.ps1)." })),
     el("div", { class: "card" }, el("details", { open: !hw.configured },
       el("summary", {}, el("h2", { style: "display:inline", text: "Set up a bridge" })),
+      el("h3", { class: "small", text: "Linux (Kali, Debian, Ubuntu, Raspberry Pi OS)" }),
       el("ol", { class: "small" },
-        el("li", { text: "Copy the bridge folder from the RE Bench repo to the laptop or Pi (scp -r bridge user@laptop:)." }),
-        el("li", { text: "On it: cd bridge && sudo sh install.sh (Kali, Raspberry Pi OS, Debian, Ubuntu)." }),
-        el("li", { text: "Paste the address and token it prints here and Save. Use its Tailscale address if you have Tailscale." }),
-        el("li", { text: "Plug in adapters (USB-serial, CH341A, logic analyzer, ST-Link...) and reload this page." })))),
+        el("li", { text: "Copy the bridge folder from the RE Bench repo to the machine (scp -r bridge user@laptop:)." }),
+        el("li", { text: "On it: cd bridge && sudo sh install.sh" }),
+        el("li", { text: "Add it above with a name, plus the address and token it prints. Use its Tailscale address if you have Tailscale." })),
+      el("h3", { class: "small", text: "Windows 10/11 (runs the same bridge inside WSL2)" }),
+      el("ol", { class: "small" },
+        el("li", { text: "Copy the bridge folder to the PC." }),
+        el("li", { text: "In PowerShell as administrator: powershell -ExecutionPolicy Bypass -File bridge\\windows\\setup.ps1" }),
+        el("li", { text: "Add it above with the address and token it prints." }),
+        el("li", { text: "When you plug in an adapter: bridge\\windows\\rebench-usb.ps1 (lists USB devices and attaches the one you pick)." })))),
     el("div", { class: "card" }, el("h2", { text: "Activity log" }), logBox));
   draw(); loadLog();
 }

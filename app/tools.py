@@ -193,13 +193,13 @@ SCHEMAS = [
         "(whole drive, ddrescue), host_info, serial_autobaud, serial_capture, logic_capture, i2c_dump, "
         "spi_flash_read. Results are saved under hardware/ in the project. Long jobs (imaging) return a job id: "
         "collect later with hw_job.",
-        {"device": S, "op": {"type": "string", "enum": [k for k, v in hardware.OPS.items() if v[0] == "read"]},
+        {"device": hardware.DEVICE_PARAM, "op": {"type": "string", "enum": [k for k, v in hardware.OPS.items() if v[0] == "read"]},
          **hardware.SCHEMA_PARAMS}, ["device", "op"]),
     _fn("hw_write", "Hardware operation that changes or may disturb a device: serial_send (type into a console), "
         "i2c_scan, swd_regs / swd_dump (halt the CPU), spi_flash_write, swd_program (file=<project path>). The "
         "USER must approve it in the UI; the call waits for them. Give a clear reason. If they deny it, do not "
         "retry.",
-        {"device": S, "op": {"type": "string", "enum": [k for k, v in hardware.OPS.items() if v[0] != "read"]},
+        {"device": hardware.DEVICE_PARAM, "op": {"type": "string", "enum": [k for k, v in hardware.OPS.items() if v[0] != "read"]},
          "reason": {"type": "string", "description": "why this is needed, shown to the user"},
          "file": P, "data": {"type": "string", "description": "serial_send: text to send, escapes like \\r allowed"},
          **hardware.SCHEMA_PARAMS}, ["device", "op", "reason"]),

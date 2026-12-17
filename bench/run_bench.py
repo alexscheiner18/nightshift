@@ -80,7 +80,10 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
     for f in case["files"]:
         call(base, "POST", f"/api/projects/{pid}/files", form_file=HERE / f)
     if case.get("hardware"):  # devices on the (test) hardware bridge this project may use
-        have = {d["id"]: d for d in call(base, "GET", "/api/hardware").get("devices", [])}
+        # device ids are "<bridge>/<device>"; cases name the device only and take it from whichever bridge has it
+        have = {}
+        for d in call(base, "GET", "/api/hardware").get("devices", []):
+            have.setdefault(d["id"].split("/", 1)[-1], d)
         missing = [d for d in case["hardware"] if d not in have]
         if missing:
             return {"case": case["id"], "pass": False, "status": "skipped", "error": f"bridge lacks {missing}",
