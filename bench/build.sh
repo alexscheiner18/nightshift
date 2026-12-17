@@ -39,6 +39,10 @@ docker run --rm -v "$PWD":/bench -w /bench -u 0 ubuntu:26.04 sh -euc '
   python3 src/gen_vm.py "N3sted-VM_4ever!" build/vm_prog.h
   gcc -O2 -s -Ibuild -o out/vm/vault src/vmcrack.c
 
+  # 9. uarttool: the model must BUILD an HTML decoder; graded on hidden captures it never sees
+  mkdir -p out/uarttool
+  python3 src/gen_uart_tool.py out/uarttool/capture.bin out/uarttool_hidden
+
   # sanity checks of the x86 cases
   ./out/license/activate R3VB-K7Q2-ZX9M-4TLA
   ./out/implant/svc-update

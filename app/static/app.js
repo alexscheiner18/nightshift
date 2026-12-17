@@ -166,7 +166,17 @@ async function renderProject(pid, runId) {
       fileList.replaceChildren(el("p", { class: "dim", text: "No files yet. Upload a binary, firmware image, capture or APK." }));
       return;
     }
-    const uploads = t.filter((f) => f.upload_id), made = t.filter((f) => !f.upload_id);
+    const uploads = t.filter((f) => f.upload_id);
+    const outs = t.filter((f) => !f.upload_id && f.path.startsWith("out/"));
+    const made = t.filter((f) => !f.upload_id && !f.path.startsWith("out/"));
+    const isHtml = (f) => /\.html?$/i.test(f.path);
+    const outRow = (f) => el("div", { class: "file" },
+      el("a", { class: "grow mono", href: `/api/projects/${pid}/raw?path=${encodeURIComponent(f.path)}`,
+        text: f.path.slice(4), title: "Download" }),
+      isHtml(f) && el("a", { class: "btn small", target: "_blank", rel: "noopener noreferrer",
+        href: `/api/projects/${pid}/view?path=${encodeURIComponent(f.path)}`, text: "Open",
+        title: "Open in a new tab (sandboxed and offline)" }),
+      el("span", { class: "dim small", text: size(f.size) }));
     const row = (f) => el("div", { class: "file" },
       el("a", { class: "grow mono", href: `/api/projects/${pid}/raw?path=${encodeURIComponent(f.path)}`,
         text: f.path, title: "Download" }),
@@ -175,6 +185,8 @@ async function renderProject(pid, runId) {
         if (!confirm(`Remove ${f.path}?`)) return;
         await api("DELETE", `/api/projects/${pid}/files/${f.upload_id}`); refresh(); } }));
     fileList.replaceChildren(...uploads.map(row),
+      outs.length ? el("div", { class: "outputs" },
+        el("h3", { text: `Built by the model (${outs.length})` }), outs.slice(0, 200).map(outRow)) : "",
       made.length ? el("details", { style: "margin-top:8px" },
         el("summary", { class: "dim small", text: `${made.length} extracted / generated file(s)` }),
         made.slice(0, 500).map(row)) : "");

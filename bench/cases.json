@@ -89,5 +89,30 @@
     "expect": [
       "KSTR-4H8P-M2XD-9QWN"
     ]
+  },
+  {
+    "id": "uarttool",
+    "skill": "build a deliverable: standalone HTML UART decoder with baud auto-detect and self-tests, graded on hidden captures in a real browser",
+    "files": [
+      "out/uarttool/capture.bin"
+    ],
+    "prompt": "Build me a standalone HTML tool that decodes UART from logic-analyzer captures like capture.bin. Format: raw dump, 1 byte per sample at 1 MS/s, the UART signal is bit 0 of each byte, 8N1, and the baud rate is unknown, so the tool must detect it. When I pick a capture file it should immediately show the detected baud rate and the decoded text (no extra button). It needs built-in self-tests that run on load and show pass/fail. It must work offline in one file. Test it on capture.bin and give me the file.",
+    "expect": [],
+    "grade_html": {
+      "tests": [
+        {
+          "file": "out/uarttool_hidden/h1_9600.bin",
+          "expect": [
+            "ORCHID-5521"
+          ]
+        },
+        {
+          "file": "out/uarttool_hidden/h2_57600.bin",
+          "expect": [
+            "BASALT-0937"
+          ]
+        }
+      ]
+    }
   }
 ]

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<!-- Reference solution for the uarttool case: proves the case and the grader work. Never uploaded. -->
+<html><head><meta charset="utf-8"><title>UART decoder (reference)</title></head>
+<body><h1>UART decoder</h1><input type="file" id="f"><p id="baud"></p><pre id="out"></pre><pre id="tests"></pre>
+<script>
+const STD = [300,1200,2400,4800,9600,19200,38400,57600,115200,230400,460800,921600];
+function decode(bytes, rate = 1e6) {
+  const n = bytes.length, bit = (i) => bytes[i] & 1;
+  let minRun = Infinity, run = 1;
+  for (let i = 1; i < n; i++) { if (bit(i) === bit(i - 1)) run++; else { if (run < minRun) minRun = run; run = 1; } }
+  if (!isFinite(minRun)) return { baud: 0, text: "" };
+  const est = rate / minRun;
+  const baud = STD.reduce((a, b) => Math.abs(b - est) < Math.abs(a - est) ? b : a);
+  const spb = rate / baud; let out = "", i = 1;
+  while (i < n) {
+    if (bit(i - 1) === 1 && bit(i) === 0) {
+      let c = 0;
+      for (let k = 0; k < 8; k++) { const j = Math.floor(i + spb * (1.5 + k)); if (j < n && bit(j)) c |= 1 << k; }
+      out += String.fromCharCode(c); i = Math.floor(i + spb * 9.5);
+    } else i++;
+  }
+  return { baud, text: out };
+}
+function synth(text, baud) {
+  const s = []; let t = 0; const lv = (v, b) => { const e = t + b * 1e6 / baud; for (let k = Math.floor(t); k < Math.floor(e); k++) s.push(v); t = e; };
+  lv(1, 20); for (const ch of text) { const c = ch.charCodeAt(0); lv(0, 1); for (let k = 0; k < 8; k++) lv((c >> k) & 1, 1); lv(1, 2); } lv(1, 20);
+  return new Uint8Array(s);
+}
+const res = [9600, 57600, 115200].map((b) => { const r = decode(synth("Hello UART", b)); return `${r.baud === b && r.text === "Hello UART" ? "PASS" : "FAIL"} ${b}`; });
+document.getElementById("tests").textContent = "Self-tests:\n" + res.join("\n");
+document.getElementById("f").onchange = async (e) => {
+  const r = decode(new Uint8Array(await e.target.files[0].arrayBuffer()));
+  document.getElementById("baud").textContent = "Baud: " + r.baud;
+  document.getElementById("out").textContent = r.text;
+};
+</script></body></html>

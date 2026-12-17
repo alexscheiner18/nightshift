@@ -233,6 +233,23 @@ def raw(pid: int, path: str):
                         headers={"X-Content-Type-Options": "nosniff"})
 
 
+@app.get("/api/projects/{pid}/view")
+def view(pid: int, path: str):
+    """Opens a model-built HTML tool from out/ in the browser. The CSP sandbox gives the page an opaque
+    origin (it cannot reach this app or its data) and blocks all network access, so it runs offline."""
+    project_or_404(pid)
+    base = (db.project_dir(pid) / "out").resolve()
+    p = (base / path.lstrip("/").removeprefix("out/")).resolve()
+    if base not in p.parents or not p.is_file() or p.suffix.lower() not in (".html", ".htm"):
+        raise HTTPException(404, "not an HTML file in out/")
+    csp = ("sandbox allow-scripts allow-modals allow-downloads; default-src 'none'; "
+           "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; "
+           "media-src data: blob:; worker-src blob:; connect-src 'none'; form-action 'none'")
+    return FileResponse(p, media_type="text/html", headers={
+        "Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
+
+
 @app.delete("/api/projects/{pid}/files/{fid}")
 def delete_file(pid: int, fid: int):
     f = db.one("SELECT * FROM files WHERE id=? AND project_id=?", fid, pid)

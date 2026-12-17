@@ -1,6 +1,6 @@
 """Tool definitions the model sees, and dispatch.
 
-Only list_files, get_output and record_finding run in this (networked) app container.
+Only list_files, get_output, record_finding, write_file and edit_file run in this (networked) app container.
 Every other tool is sent to the rebench-sandbox container (no network) via sandbox.py."""
 import json
 
@@ -116,7 +116,8 @@ SCHEMAS = [
         "Project files are readable under os.environ['PROJECT']. Libraries: capstone, unicorn, pycryptodome "
         "(Crypto), pyelftools, lief, z3 (z3-solver: constraint solving, e.g. inverting a key check). Files written to ./out/ are saved to the project. Print your results.",
         {"code": S, "timeout": I}, ["code"]),
-    _fn("run", "Execute an ELF binary in an isolated sandbox (no network) and capture stdout/stderr/exit code. "
+    _fn("run", "Execute a program in an isolated sandbox (no network) and capture stdout/stderr/exit code: ELF binaries, "
+        ".NET assemblies (.dll/.exe, run with dotnet) and .jar files. "
         "Non-x86-64 binaries (ARM, MIPS, PPC, RISC-V...) run under QEMU; give sysroot (an extracted firmware "
         "root folder) for dynamically linked ones. trace=true logs syscalls. Use it to verify conclusions, "
         "e.g. try a recovered password.",
@@ -130,6 +131,23 @@ SCHEMAS = [
         "Useful to dump a buffer after the program decrypted it.",
         {"path": P, "commands": {"type": "array", "items": {"type": "string"}},
          "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "timeout": I}, ["path", "commands"]),
+    # ---- build deliverables
+    _fn("write_file", "Write a text file the user can download (an HTML tool, script, decoder, report). It is "
+        "saved under out/ in the project, e.g. path 'uart_decoder.html' becomes out/uart_decoder.html. Writing "
+        "the same path again replaces it; append=true adds to the end (for files too big for one call). For "
+        "small fixes to a big file use edit_file instead of rewriting it.",
+        {"path": {"type": "string", "description": "File name or path inside out/"},
+         "content": S, "append": {"type": "boolean"}}, ["path", "content"]),
+    _fn("edit_file", "Replace one exact piece of text in a file under out/ (it must occur exactly once). Use for "
+        "fixes to a file you wrote, instead of rewriting the whole file.",
+        {"path": S, "old": S, "new": S}, ["path", "old", "new"]),
+    _fn("browser_test", "Open an HTML file from the project in a real headless browser (Chromium, offline) and "
+        "report uncaught JS errors, console output, the visible page text, and whether the page hangs. "
+        "upload: a project file to put into the page's file input (selector, default the first "
+        "input[type=file]), as if the user picked it. wait: seconds to let it run after loading (default 2). "
+        "script: JavaScript run in the page afterwards; use return to get a value back, e.g. "
+        "\"return document.querySelector('#out').textContent\". Use it to prove an HTML tool works.",
+        {"path": P, "upload": S, "selector": S, "wait": I, "script": S}, ["path"]),
     # ---- bookkeeping
     _fn("get_output", "Read more of an earlier tool result that was truncated.",
         {"step_id": I, "offset": I}, ["step_id", "offset"]),
@@ -147,9 +165,9 @@ SCHEMAS = [
 
 SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
              "read_symbol", "diff",
-             "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb"}
+             "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb", "browser_test"}
 TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
-            "run": 140, "gdb": 200, "binwalk_scan": 320, "yara": 320}
+            "run": 140, "gdb": 200, "browser_test": 140, "binwalk_scan": 320, "yara": 320}
 
 # ---------------------------------------------------------------- local tools
 
@@ -201,7 +219,48 @@ def t_record_finding(pid, run_id, title, detail, evidence, confidence="medium", 
     return f"finding #{fid} recorded{note}"
 
 
-LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding": t_record_finding}
+OUT_MAX = 4 << 20  # largest file write_file will produce
+
+
+def _out_path(pid, path):
+    base = (db.project_dir(pid) / "out").resolve()
+    rel = str(path or "").strip().lstrip("/")
+    if rel.startswith("out/"):
+        rel = rel[4:]
+    if not rel:
+        raise ToolError("path is required, e.g. 'decoder.html'")
+    p = (base / rel).resolve()
+    if base not in p.parents:
+        raise ToolError(f"path '{path}' must stay inside out/")
+    return p
+
+
+def t_write_file(pid, run_id, path, content, append=False, **_):
+    p = _out_path(pid, path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = str(content)
+    if (p.stat().st_size if append and p.exists() else 0) + len(data.encode()) > OUT_MAX:
+        raise ToolError("file would be larger than 4 MB")
+    with open(p, "a" if append else "w", encoding="utf-8", newline="") as f:
+        f.write(data)
+    rel = p.relative_to(db.project_dir(pid).resolve()).as_posix()
+    return f"{'appended to' if append else 'wrote'} {rel} ({p.stat().st_size} bytes). Test it before you call it done."
+
+
+def t_edit_file(pid, run_id, path, old, new, **_):
+    p = _out_path(pid, path)
+    if not p.is_file():
+        raise ToolError(f"no such file under out/: {path}")
+    t = p.read_text(encoding="utf-8")
+    n = t.count(old)
+    if n != 1:
+        raise ToolError(f"'old' text occurs {n} times; it must occur exactly once (include more surrounding text)")
+    p.write_text(t.replace(old, new), encoding="utf-8", newline="")
+    return f"edited {p.relative_to(db.project_dir(pid).resolve()).as_posix()} ({p.stat().st_size} bytes)"
+
+
+LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding": t_record_finding,
+         "write_file": t_write_file, "edit_file": t_edit_file}
 
 
 def execute(pid: int, run_id: int, name: str, args: dict) -> str:

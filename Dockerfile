@@ -47,6 +47,11 @@ COPY requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
 ENV PATH="/venv/bin:$PATH" PYTHONUNBUFFERED=1
 
+# Headless Chromium for browser_test (the model tests the HTML tools it builds; sandbox has no network).
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw
+RUN /venv/bin/playwright install --with-deps --only-shell chromium && chmod -R a+rX /opt/pw \
+ && rm -rf /var/lib/apt/lists/*
+
 RUN useradd -u 10001 -m app && mkdir -p /data /jobs && chown app:app /data /jobs
 COPY ghidra_scripts /opt/rebench/ghidra_scripts
 COPY app /app

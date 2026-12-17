@@ -9,7 +9,12 @@ expected string appears in the final answer or the recorded findings. Results go
 bench/results/<timestamp>-<model>.json and a table is printed. Stdlib only."""
 import argparse
 import json
+import os
+import shutil
+import subprocess
+import tempfile
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -33,7 +38,41 @@ def call(base, method, path, body=None, form_file=None):
         return json.loads(r.read() or b"null")
 
 
-def run_case(base, case, model, ctx, gpu, timeout):
+def grade_html(base, pid, spec, image):
+    """For 'build a tool' cases: run the model's HTML tool on hidden inputs in a headless browser."""
+    tree = call(base, "GET", f"/api/projects/{pid}/tree")
+    html = [f for f in tree if f["path"].startswith("out/") and f["path"].lower().endswith((".html", ".htm"))]
+    if not html:
+        return {"pass": False, "why": "no HTML file in out/"}
+    f = max(html, key=lambda x: x["size"])
+    d = tempfile.mkdtemp(prefix="grade-")
+    try:
+        os.chmod(d, 0o755)
+        with urllib.request.urlopen(f"{base}/api/projects/{pid}/raw?path={urllib.parse.quote(f['path'])}") as r:
+            Path(d, "tool.html").write_bytes(r.read())
+        tests = []
+        for i, t in enumerate(spec["tests"]):
+            shutil.copy(HERE / t["file"], Path(d, f"in{i}.bin"))
+            tests.append({"file": f"/t/in{i}.bin", "expect": t["expect"]})
+        Path(d, "tests.json").write_text(json.dumps(tests))
+        shutil.copy(HERE / "grade_html.py", Path(d, "grade_html.py"))
+        for x in Path(d).iterdir():
+            os.chmod(x, 0o644)
+        r = subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{d}:/t:ro",
+                            "-e", "PLAYWRIGHT_BROWSERS_PATH=/opt/pw", "--entrypoint", "/venv/bin/python",
+                            image, "/t/grade_html.py", "/t/tool.html", "/t/tests.json"],
+                           capture_output=True, text=True, timeout=300)
+        try:
+            rep = json.loads(r.stdout.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            return {"pass": False, "why": "grader crashed: " + (r.stderr or r.stdout)[-500:]}
+        rep["file"] = f["path"]
+        return rep
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
     p = call(base, "POST", "/api/projects", {"name": f"bench {case['id']} · {model}", "model": model, "num_ctx": ctx})
     pid = p["id"]
     if gpu is not None:
@@ -56,7 +95,10 @@ def run_case(base, case, model, ctx, gpu, timeout):
     proj = call(base, "GET", f"/api/projects/{pid}")
     findings = [f for f in proj["findings"] if f["run_id"] == rid]
     text = (r.get("answer") or "") + "\n" + "\n".join(f["title"] + "\n" + f["detail"] for f in findings)
-    missing = [e for e in case["expect"] if e not in text]
+    missing = [e for e in case.get("expect", []) if e not in text]
+    graded = grade_html(base, pid, case["grade_html"], image) if case.get("grade_html") else None
+    if graded is not None and not graded.get("pass"):
+        missing.append("html tool failed hidden tests")
     steps = r["steps"]
     tools = [s["tool"] for s in steps if s["kind"] == "tool_call"]
     tps = [s["meta"]["gen_tps"] for s in steps if s.get("meta") and s["meta"].get("gen_tps")]
@@ -68,6 +110,7 @@ def run_case(base, case, model, ctx, gpu, timeout):
         "tools_used": sorted(set(tools)), "verified_by_running": "run" in tools or "gdb" in tools,
         "findings": len(findings), "gen_tokens": r.get("gen_tokens"), "ctx_used": r.get("ctx_used"),
         "avg_tps": round(sum(tps) / len(tps), 1) if tps else None,
+        **({"html_grade": graded} if graded is not None else {}),
     }
 
 

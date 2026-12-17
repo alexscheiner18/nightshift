@@ -4,6 +4,7 @@
 Each tool gets: pid, args, out (a job-private dir that mirrors the project dir; files
 written there are copied into the project by the app afterwards), work (scratch)."""
 import hashlib
+import json
 import math
 import os
 import re
@@ -845,12 +846,25 @@ def t_python(pid, a, out, work):
 def t_run(pid, a, out, work):
     p = resolve(pid, a["path"])
     ft = filetype(p)
-    if "ELF" not in ft:
-        raise ToolError(f"only ELF executables can be run (this is: {ft})")
-    q = runner_for(ft)
+    managed = None
+    if "Mono/.Net assembly" in ft:
+        managed = "dotnet"
+    elif p.suffix.lower() == ".jar" or "Java archive" in ft:
+        managed = "java"
+    elif "ELF" not in ft:
+        raise ToolError(f"can run ELF executables, .NET assemblies and .jar files; this is: {ft}")
+    q = None if managed else runner_for(ft)
     exe = work / p.name
     shutil.copy(p, exe)
     exe.chmod(0o755)
+    if managed == "dotnet":  # bring along sibling assemblies/config, and make a runtimeconfig if there is none
+        for sib in p.parent.iterdir():
+            if sib.is_file() and sib != p and sib.suffix.lower() in (".dll", ".json"):
+                shutil.copy(sib, work / sib.name)
+        rc_json = work / (p.stem + ".runtimeconfig.json")
+        if not rc_json.exists():
+            rc_json.write_text('{"runtimeOptions":{"tfm":"net10.0","rollForward":"Major","framework":'
+                               '{"name":"Microsoft.NETCore.App","version":"6.0.0"}}}')
     args = [str(x) for x in (a.get("args") or [])]
     t = clamp(a.get("timeout"), 1, 120, 20)
     trace = bool(a.get("trace"))
@@ -858,14 +872,20 @@ def t_run(pid, a, out, work):
     if q:
         cmd = [q] + (["-L", sysroot] if sysroot else []) + (["-strace"] if trace else []) + [str(exe)] + args
     else:
-        cmd = (["strace", "-f", "-s", "200", "-o", str(work / "trace.txt")] if trace else []) + [str(exe)] + args
+        launch = {"dotnet": ["dotnet", str(exe)], "java": ["java", "-jar", str(exe)]}.get(managed, [str(exe)])
+        cmd = (["strace", "-f", "-s", "200", "-o", str(work / "trace.txt")] if trace else []) + launch + args
     stdin = (a.get("stdin") or "").encode()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+    if managed == "dotnet":
+        env.update({"DOTNET_ROOT": "/usr/lib/dotnet", "DOTNET_ROLL_FORWARD": "Major", "DOTNET_NOLOGO": "1",
+                    "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_CLI_HOME": str(work)})
+    if managed == "java":
+        env["JAVA_TOOL_OPTIONS"] = "-Djava.io.tmpdir=/tmp"
     try:
         rc, o, e = run(cmd, timeout=t, cwd=str(work), stdin=stdin, env=env, allow_fail=True)
     except ToolError as err:
         return f"{err}"
-    res = [f"runner: {'native' if not q else q}{' + syscall trace' if trace else ''}", f"exit code: {rc}",
+    res = [f"runner: {managed or q or 'native'}{' + syscall trace' if trace else ''}", f"exit code: {rc}",
            "--- stdout ---", o[-20000:] or "(empty)"]
     if e.strip():
         res += ["--- stderr ---", e[-20000:]]
@@ -995,10 +1015,11 @@ def t_decompile_managed(pid, a, out, work):
         return note + (f"{total} matching lines" + (" (first 200)" if total > 200 else "") + ":\n"
                        + "\n".join(hits) if hits else f"no lines match /{grep}/")
     if cls:
-        want = cls.replace(".", "/").lower()
-        exact = [(r, f) for r, f in files if r.lower().rsplit(".", 1)[0] == want
-                 or r.lower().rsplit(".", 1)[0].endswith("/" + want)]
-        hits = exact or [(r, f) for r, f in files if want in r.lower()]
+        # accept "com.a.b.C", "com/a/b/C.java", "Kestrel.Licensing/Q.cs", "sources/..." alike
+        norm = lambda x: re.sub(r"\.(java|cs)$", "", x.strip().lower().removeprefix("sources/")).replace(".", "/")
+        want = norm(cls)
+        exact = [(r, f) for r, f in files if norm(r) == want or norm(r).endswith("/" + want)]
+        hits = exact or [(r, f) for r, f in files if want in norm(r)]
         if not hits:
             raise ToolError(f"no class matching '{cls}'. Call without class to list them, or use grep.")
         start = clamp(a.get("offset"), 0, 10**8, 0)
@@ -1020,6 +1041,97 @@ def t_decompile_managed(pid, a, out, work):
     lines = [f"{r}\t{f.stat().st_size} bytes" for r, f in sorted(app, key=lambda x: x[0])][:600]
     return head + "\n".join(lines) + ("\n[list truncated at 600]" if len(app) > 600 else "") + \
         "\nCall again with class=<name or path> to read one, or grep=<regex> to search all sources."
+
+
+# ---------------------------------------------------------------- browser_test
+
+_BROWSER_PY = r"""
+import json, sys, time
+from playwright.sync_api import sync_playwright
+a = json.loads(sys.argv[1])
+res = {"console": [], "errors": [], "blocked": []}
+with sync_playwright() as p:
+    b = p.chromium.launch(args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"])
+    pg = b.new_page()
+    def route(r):
+        u = r.request.url
+        if u.startswith(("file:", "data:", "blob:", "about:")):
+            r.continue_()
+        else:
+            res["blocked"].append(u[:200]); r.abort()
+    pg.route("**/*", route)
+    pg.on("console", lambda m: res["console"].append(f"[{m.type}] {m.text}"[:500]))
+    pg.on("pageerror", lambda e: res["errors"].append(str(e)[:800]))
+    pg.set_default_timeout(a["wait"] * 1000 + 5000)
+    t0 = time.time()
+    pg.goto("file://" + a["page"], wait_until="load")
+    if a.get("upload"):
+        sel = a.get("selector") or "input[type=file]"
+        pg.set_input_files(sel, a["upload"])
+    pg.wait_for_timeout(a["wait"] * 1000)
+    if a.get("script"):
+        try:
+            v = pg.evaluate("async () => { return await (async () => { " + a["script"] + " })(); }")
+            res["script_result"] = json.dumps(v)[:6000] if v is not None else "undefined"
+        except Exception as e:
+            res["script_error"] = str(e)[:1500]
+    res["title"] = pg.title()
+    res["text"] = pg.evaluate("() => document.body ? document.body.innerText : ''")
+    res["seconds"] = round(time.time() - t0, 1)
+    b.close()
+print(json.dumps(res))
+"""
+
+
+def t_browser_test(pid, a, out, work):
+    page = resolve(pid, a.get("path") or "")
+    if page.suffix.lower() not in (".html", ".htm"):
+        raise ToolError("path must be an .html file in the project (write it with write_file first)")
+    wait = clamp(a.get("wait"), 0, 30, 2)
+    args = {"page": str(page), "wait": wait, "script": a.get("script") or "",
+            "selector": a.get("selector") or ""}
+    if a.get("upload"):
+        args["upload"] = str(resolve(pid, a["upload"]))
+    (work / "b.py").write_text(_BROWSER_PY)
+    env = {"PATH": "/venv/bin:/usr/bin:/bin", "HOME": str(work), "PLAYWRIGHT_BROWSERS_PATH": "/opt/pw",
+           "TMPDIR": "/tmp"}
+    hard = wait + 60
+    # own process group so a hung page's chromium processes are all killed (no RLIMIT_AS: chromium
+    # reserves huge address space; the container's memory limit applies)
+    pr = subprocess.Popen(["/venv/bin/python", "-I", str(work / "b.py"), json.dumps(args)], cwd=str(work),
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        ob, eb = pr.communicate(timeout=hard)
+    except subprocess.TimeoutExpired:
+        os.killpg(pr.pid, 9)
+        pr.communicate()
+        return (f"PAGE HUNG: still busy after {hard}s, so it was killed. A script or self-test on the page "
+                "never returns (e.g. an infinite loop). Fix that before anything else.")
+    o, e = ob.decode("utf-8", "replace"), eb.decode("utf-8", "replace")
+    try:
+        os.killpg(pr.pid, 9)  # leftovers, if any
+    except ProcessLookupError:
+        pass
+    if pr.returncode != 0 or not o.strip().startswith("{"):
+        tail = (e or o)[-2500:]
+        if "Timeout" in tail:
+            return ("PAGE HUNG: the page did not finish loading in time (a script or self-test on the page "
+                    "blocks it, e.g. an infinite loop). Details:\n" + tail)
+        raise ToolError("browser run failed:\n" + tail)
+    r = json.loads(o)
+    parts = [f"title: {r.get('title')!r}   ({r.get('seconds')}s)"]
+    parts.append("uncaught errors: " + ("none" if not r["errors"] else "\n  " + "\n  ".join(r["errors"][:15])))
+    if r["blocked"]:
+        parts.append("blocked network requests (the page must work offline): " + ", ".join(r["blocked"][:10]))
+    parts.append("console (" + str(len(r["console"])) + " lines):" +
+                 ("\n  " + "\n  ".join(r["console"][-60:]) if r["console"] else " none"))
+    if "script_result" in r:
+        parts.append("script result: " + r["script_result"])
+    if "script_error" in r:
+        parts.append("script error: " + r["script_error"])
+    txt = r.get("text") or ""
+    parts.append(f"visible page text ({len(txt)} chars):\n" + txt[:4000] + ("\n[...]" if len(txt) > 4000 else ""))
+    return "\n".join(parts)
 
 
 # ---------------------------------------------------------------- self-test (for the UI, not the model)
@@ -1048,6 +1160,7 @@ SELFTEST = {
     "python": [[_PY, "-I", "-c", "import capstone, unicorn, Crypto, elftools, lief, z3"]],
     "run": [["/bin/true"], ["strace", "-V"], ["qemu-arm", "--version"], ["qemu-mipsel", "--version"]],
     "gdb": [["gdb-multiarch", "-q", "-batch", "-ex", "show version"]],
+    "browser_test": [["sh", "-c", "d=$(mktemp -d); printf '<title>t</title><script>document.title=String(6*7)</script>' > $d/t.html; PLAYWRIGHT_BROWSERS_PATH=/opt/pw /venv/bin/python -c \"from playwright.sync_api import sync_playwright as s\nwith s() as p:\n b=p.chromium.launch(args=['--no-sandbox','--disable-gpu','--disable-dev-shm-usage']); g=b.new_page(); g.goto('file://$d/t.html'); print('chromium ok, page says', g.title()); assert g.title()=='42'\"; r=$?; rm -rf $d; exit $r"]],
 }
 
 
@@ -1087,4 +1200,5 @@ IMPL = {
     "read_symbol": t_read_symbol,
     "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
     "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
+    "browser_test": t_browser_test,
 }
