@@ -34,6 +34,72 @@ async function api(method, path, body, isForm) {
   return ct.includes("json") ? r.json() : r.text();
 }
 
+// Minimal markdown for model answers: headings, lists, tables, code, bold. Builds DOM nodes with
+// textContent only, so nothing in the text can become HTML.
+function inline(text) {
+  const out = [];
+  for (const part of String(text).split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/)) {
+    if (!part) continue;
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) out.push(el("code", { text: part.slice(1, -1) }));
+    else if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      const t = part.slice(2, -2), c = t.match(/^`([^`]+)`$/);
+      out.push(c ? el("strong", {}, el("code", { text: c[1] })) : el("strong", {}, inline(t)));
+    }
+    else out.push(part);
+  }
+  return out;
+}
+function md(text) {
+  const root = el("div", { class: "md" });
+  const lines = String(text || "").replace(/\r/g, "").split("\n");
+  let para = [];
+  const flush = () => { if (para.length) { root.append(el("p", {}, inline(para.join(" ")))); para = []; } };
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/^\s*```/.test(ln)) {
+      flush(); const code = [];
+      for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) code.push(lines[i]);
+      root.append(el("pre", { text: code.join("\n") })); continue;
+    }
+    const h = ln.match(/^(#{1,4})\s+(.*)/);
+    if (h) { flush(); root.append(el(h[1].length <= 2 ? "h3" : "h4", {}, inline(h[2]))); continue; }
+    if (/^\s*\|.*\|\s*$/.test(ln)) {
+      flush(); const rows = [];
+      for (; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) rows.push(lines[i]);
+      i--;
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const body = rows.filter((r) => !/^\s*\|?[\s:|-]+\|?\s*$/.test(r));
+      const [hd, ...rest] = body;
+      root.append(el("div", { class: "tablewrap" }, el("table", {},
+        hd ? el("thead", {}, el("tr", {}, cells(hd).map((c) => el("th", {}, inline(c))))) : "",
+        el("tbody", {}, rest.map((r) => el("tr", {}, cells(r).map((c) => el("td", {}, inline(c)))))))));
+      continue;
+    }
+    const li = ln.match(/^\s*([-*•]|\d+[.)])\s+(.*)/);
+    if (li) {
+      flush(); const ordered = /\d/.test(li[1]); const list = el(ordered ? "ol" : "ul");
+      if (ordered && parseInt(li[1]) > 1) list.setAttribute("start", parseInt(li[1]));
+      for (; i < lines.length; i++) {
+        const m = lines[i].match(/^\s*([-*•]|\d+[.)])\s+(.*)/);
+        // a blank line between items of the same list does not end it ("1. a", "", "2. b")
+        if (!m && !lines[i].trim()) {
+          let j = i + 1; while (j < lines.length && !lines[j].trim()) j++;
+          const nx = j < lines.length && lines[j].match(/^\s*([-*•]|\d+[.)])\s+/);
+          if (nx && /\d/.test(nx[1]) === ordered) { i = j - 1; continue; }
+        }
+        if (m) list.append(el("li", {}, inline(m[2])));
+        else if (/^\s{2,}\S/.test(lines[i]) && list.lastChild) list.lastChild.append(" ", ...inline(lines[i].trim()));
+        else break;
+      }
+      i--; root.append(list); continue;
+    }
+    if (!ln.trim()) { flush(); continue; }
+    para.push(ln.trim());
+  }
+  flush();
+  return root;
+}
+
 const gb = (n) => (n == null ? "?" : (n / 1e9).toFixed(1) + " GB");
 const kctx = (n) => Math.round(n / 1024) + "K";
 const ago = (t) => {
@@ -69,7 +135,10 @@ async function pollHost() {
             ? ["loaded: ", el("b", { text: h.loaded.map((m) => m.name).join(", ") })]
             : "no model loaded")
         : el("div", { class: "bad", text: "Ollama unreachable" }),
-      h.sandbox ? null : el("div", { class: "bad", text: "sandbox down" })].filter(Boolean));
+      h.sandbox ? null : el("div", { class: "bad", text: "sandbox down" }),
+      ...(h.busy || []).map((b) => el("a", { class: "busy", href: `#/p/${b.project_id}/r/${b.run_id}`,
+        title: "Open the run in progress" }, el("span", { class: "dot" }),
+        `${b.project || "run " + b.run_id} · ${b.phase || "working"}`))].filter(Boolean));
   } catch { bar.replaceChildren(el("span", { class: "bad", text: "server unreachable" })); }
 }
 pollHost();
@@ -110,7 +179,14 @@ async function renderHome() {
   } });
   name.addEventListener("keydown", (e) => e.key === "Enter" && create.click());
 
+  let host = null;
+  try { host = await api("GET", "/api/host"); } catch {}
+  const busy = (host && host.busy) || [];
   view.replaceChildren(
+    ...busy.map((b) => el("a", { class: "card running-banner", href: `#/p/${b.project_id}/r/${b.run_id}` },
+      el("span", { class: "busy" }, el("span", { class: "dot" }), "Running now"),
+      el("strong", { class: "grow", text: b.project || `run ${b.run_id}` }),
+      el("span", { class: "dim small", text: b.phase || "" }))),
     el("div", { class: "card" }, el("h2", { text: "New project" }), el("div", { class: "row" }, name, create)),
     el("div", { class: "card" }, el("h2", { text: "Projects" }),
       projects.length
@@ -144,8 +220,10 @@ async function renderProject(pid, runId) {
   const settings = el("div", { class: "card" },
     el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" }), el("span", { class: "grow" }),
       el("a", { href: `/api/projects/${pid}/report.md`, text: "Export report" })),
-    el("h1", { style: "font-size:20px;margin:10px 0", text: p.name }),
-    el("div", { class: "row" }, modelSel, ctxSel,
+    el("h1", { class: "ptitle", text: p.name }),
+    el("details", { class: "settings" },
+      el("summary", { class: "dim small", text: `${p.model || "no model"} · ${kctx(p.num_ctx)} context · settings` }),
+    el("div", { class: "row", style: "margin-top:8px" }, modelSel, ctxSel,
       el("label", { class: "dim small", title: "How many model layers to put on the GPUs. Blank = let Ollama decide. Higher is faster until the cards run out of memory." },
         "GPU layers ",
         el("input", { type: "number", min: 0, max: 999, placeholder: "auto", value: p.num_gpu ?? "",
@@ -153,10 +231,11 @@ async function renderProject(pid, runId) {
             const v = e.target.value.trim();
             try { await api("PATCH", `/api/projects/${pid}`, { num_gpu: v === "" ? -1 : +v }); }
             catch (err) { alert(err.message); } } }))),
-    el("p", { class: "dim small", text: "Context is a ceiling: it costs nothing until a run fills it. 128K is the tested default; 256K only helps very long sessions." }));
+    el("p", { class: "dim small", text: "Context is a ceiling: it costs nothing until a run fills it. 128K is the tested default; 256K only helps very long sessions." })));
 
   // --- files
   const fileList = el("div");
+  const outCard = el("div", { class: "card outputs", hidden: true });
   const size = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB");
   async function drawFiles() {
     let t;
@@ -164,6 +243,7 @@ async function renderProject(pid, runId) {
     catch (e) { fileList.replaceChildren(el("p", { class: "err", text: e.message })); return; }
     if (!t.length) {
       fileList.replaceChildren(el("p", { class: "dim", text: "No files yet. Upload a binary, firmware image, capture or APK." }));
+      outCard.hidden = true;
       return;
     }
     const uploads = t.filter((f) => f.upload_id);
@@ -184,9 +264,10 @@ async function renderProject(pid, runId) {
       f.upload_id && el("button", { class: "danger", text: "×", title: "Remove", onclick: async () => {
         if (!confirm(`Remove ${f.path}?`)) return;
         await api("DELETE", `/api/projects/${pid}/files/${f.upload_id}`); refresh(); } }));
-    fileList.replaceChildren(...uploads.map(row),
-      outs.length ? el("div", { class: "outputs" },
-        el("h3", { text: `Built by the model (${outs.length})` }), outs.slice(0, 200).map(outRow)) : "",
+    outCard.hidden = !outs.length;
+    outCard.replaceChildren(el("h2", { text: `Built by the model (${outs.length})` }), ...outs.slice(0, 200).map(outRow));
+    fileList.replaceChildren(...(uploads.length ? uploads.map(row)
+        : [el("p", { class: "dim", text: "No uploads yet." })]),
       made.length ? el("details", { style: "margin-top:8px" },
         el("summary", { class: "dim small", text: `${made.length} extracted / generated file(s)` }),
         made.slice(0, 500).map(row)) : "");
@@ -216,8 +297,10 @@ async function renderProject(pid, runId) {
     } catch (e) { alert(e.message); }
     askBtn.disabled = false;
   } });
+  q.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) askBtn.click(); });
   const askCard = el("div", { class: "card" }, el("h2", { text: "Ask" }), q,
-    el("div", { class: "row", style: "margin-top:8px" }, el("span", { class: "grow" }), askBtn));
+    el("div", { class: "row", style: "margin-top:8px" },
+      el("span", { class: "grow dim small", text: "Runs can take a while; you can leave this page and come back." }), askBtn));
 
   // --- run view, findings, history
   const runCard = el("div", { class: "card" });
@@ -226,27 +309,27 @@ async function renderProject(pid, runId) {
 
   function drawFindings(fs) {
     findCard.replaceChildren(el("h2", { text: `Findings (${fs.length})` }),
-      fs.length ? fs.map((f) => el("div", { class: "finding" },
+      ...(fs.length ? fs.map((f) => el("div", { class: "finding" },
         el("div", { class: "row" }, el("strong", { class: "grow", text: `#${f.id} ${f.title}` }),
           el("span", { class: "pill " + f.confidence, text: f.confidence }),
           el("button", { class: "danger", text: "×", title: "Delete finding", onclick: async () => {
             if (!confirm("Delete this finding?")) return;
             await api("DELETE", `/api/findings/${f.id}`); refresh(); } })),
-        el("div", { class: "detail", text: f.detail }),
+        el("div", { class: "detail" }, md(f.detail)),
         el("div", { class: "evid" }, el("span", { class: "dim small", text: "evidence: " }),
           f.evidence.map((sid) => el("a", { href: "javascript:void 0", text: `step ${sid}`,
             onclick: () => showStep(sid) })))))
-      : el("p", { class: "dim", text: "No findings yet. Findings are only recorded with tool evidence." }));
+      : [el("p", { class: "dim", text: "No findings yet. Findings are only recorded with tool evidence." })]));
   }
 
   function drawHistory(runs, sel) {
-    histCard.replaceChildren(el("h2", { text: "Questions" }),
+    histCard.replaceChildren(el("h2", { text: "Questions" }), ...[
       runs.length ? el("div", { class: "runs" }, runs.map((r) =>
         el("a", { href: `#/p/${pid}/r/${r.id}`, class: r.id === sel ? "sel" : null },
           el("span", { class: "pill " + r.status, text: r.status }),
           el("span", { class: "q", text: r.prompt }),
           el("span", { class: "dim small", text: ago(r.created) }))))
-      : el("p", { class: "dim", text: "Nothing asked yet." }));
+      : el("p", { class: "dim", text: "Nothing asked yet." })]);
   }
 
   async function refresh() {
@@ -257,7 +340,7 @@ async function renderProject(pid, runId) {
   const selected = runId || (p.runs[0] && p.runs[0].id) || null;
   drawFindings(p.findings);
   drawHistory(p.runs, selected);
-  view.replaceChildren(settings, askCard, runCard, findCard, filesCard, histCard);
+  view.replaceChildren(settings, runCard, outCard, findCard, askCard, filesCard, histCard);
   if (selected) showRun(runCard, selected, refresh);
   else runCard.replaceChildren(el("h2", { text: "Run" }), el("p", { class: "dim", text: "Ask a question to start." }));
 }
@@ -274,8 +357,8 @@ function stepEl(s) {
   const k = s.kind;
   if (k === "status") return el("div", { class: "step status", text: "• " + s.content });
   if (k === "error") return el("div", { class: "step error", text: "✖ " + s.content });
-  if (k === "answer") return el("div", { class: "step answer", text: s.content });
-  if (k === "assistant") return el("div", { class: "step assistant", text: s.content });
+  if (k === "answer") return el("div", { class: "step answer" }, md(s.content));
+  if (k === "assistant") return el("div", { class: "step assistant" }, md(s.content));
   if (k === "thinking") {
     const m = s.meta || {};
     return el("div", { class: "step thinking" }, el("details", {},
@@ -316,7 +399,25 @@ async function showRun(card, rid, onEnd) {
           text: `${t} ×${u.n}${u.err ? " (" + u.err + " ✖)" : ""}` })));
   }
   const liveBox = el("div");
-  const timeline = el("div");
+  const timeline = el("div", { class: "timeline" });
+  const answerBox = el("div");
+  const stepsBox = el("details", { class: "steps", open: true });
+  const stepsSum = el("summary", { class: "dim small" });
+  stepsBox.append(stepsSum, timeline);
+  let nSteps = 0;
+  const thinkToggle = el("label", { class: "dim small toggle" },
+    el("input", { type: "checkbox", onchange: (e) => timeline.classList.toggle("nothink", !e.target.checked) }),
+    " show thinking");
+  timeline.classList.add("nothink");
+  function drawAnswer() {
+    const r = runState, active = r.status === "queued" || r.status === "running";
+    stepsSum.textContent = `${nSteps} step(s) the model took`;
+    if (active) { answerBox.replaceChildren(); stepsBox.open = true; return; }
+    if (r.answer) {
+      answerBox.replaceChildren(el("div", { class: "answer-top" }, el("div", { class: "label", text: "Answer" }), md(r.answer)));
+      stepsBox.open = false;
+    }
+  }
   let pending = null, lastId = 0, liveState = null, runState = run;
 
   function drawHead() {
@@ -359,16 +460,17 @@ async function showRun(card, rid, onEnd) {
       if (s.kind === "tool_call") u.n++; else u.err++;
       used.set(s.tool, u); drawUsage();
     }
+    if (s.kind !== "tool_call" && s.kind !== "answer") nSteps++;
     if (s.kind === "tool_call") { pending = stepEl(s); timeline.append(pending); return; }
     if ((s.kind === "tool_result" || s.kind === "tool_error") && pending) { pending.remove(); pending = null; }
     timeline.append(stepEl(s));
   }
 
   card.replaceChildren(el("h2", { text: "Run" }),
-    el("div", { class: "step", style: "white-space:pre-wrap;font-weight:600", text: "Q: " + run.prompt }),
-    head, usage, liveBox, timeline);
+    el("div", { class: "question", text: run.prompt }),
+    head, usage, liveBox, answerBox, el("div", { class: "row" }, el("span", { class: "grow" }), thinkToggle), stepsBox);
   run.steps.forEach(add);
-  drawHead();
+  drawHead(); drawAnswer();
   if (run.error && !(run.steps || []).some((s) => s.kind === "error"))
     timeline.append(el("div", { class: "step error", text: "✖ " + run.error }));
 
@@ -380,9 +482,13 @@ async function showRun(card, rid, onEnd) {
     es.addEventListener("state", (e) => {
       const d = JSON.parse(e.data);
       runState = d.run; liveState = d.live;
-      drawHead(); drawLive();
+      drawHead(); drawLive(); drawAnswer();
     });
-    es.addEventListener("end", () => { es.close(); clearInterval(tick); drawLive(); onEnd(); });
+    es.addEventListener("end", async () => {
+      es.close(); clearInterval(tick);
+      try { runState = await api("GET", `/api/runs/${rid}`); } catch {}
+      drawHead(); drawLive(); drawAnswer(); onEnd();
+    });
   }
 }
 

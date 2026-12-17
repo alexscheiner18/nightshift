@@ -98,8 +98,14 @@ async def host_status() -> dict:
         "loaded": [{"name": m["name"], "size": m.get("size"), "size_vram": m.get("size_vram"),
                     "context": m.get("context_length"), "until": m.get("expires_at")}
                    for m in await ollama_ps()],
-        "busy": [{"run_id": k, **v} for k, v in LIVE.items()],
+        "busy": [{"run_id": k, **_run_where(k), **v} for k, v in list(LIVE.items())],
     }
+
+
+def _run_where(run_id: int) -> dict:
+    r = db.one("SELECT r.project_id, p.name AS project FROM runs r JOIN projects p ON p.id=r.project_id "
+               "WHERE r.id=?", run_id)
+    return dict(r) if r else {}
 
 # ---------------------------------------------------------------- helpers
 
