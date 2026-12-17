@@ -1,0 +1,63 @@
+{
+  "model": "qwen4:35b-a3b-q4_K_M",
+  "ctx": 131072,
+  "gpu": null,
+  "results": [
+    {
+      "case": "apk",
+      "project": 40,
+      "run": 40,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 1601,
+      "tool_calls": 62,
+      "tool_errors": 6,
+      "tools_used": [
+        "decompile_managed",
+        "extract",
+        "file_info",
+        "hexdump",
+        "list_files",
+        "python",
+        "r2",
+        "record_finding",
+        "run"
+      ],
+      "verified_by_running": true,
+      "findings": 2,
+      "gen_tokens": 27854,
+      "ctx_used": 38238,
+      "avg_tps": 18.9
+    },
+    {
+      "case": "dotnet",
+      "project": 41,
+      "run": 41,
+      "status": "cancelled",
+      "error": "cancelled by user",
+      "pass": false,
+      "missing": [
+        "KSTR-4H8P-M2XD-9QWN"
+      ],
+      "seconds": 2005,
+      "tool_calls": 80,
+      "tool_errors": 5,
+      "tools_used": [
+        "decompile_managed",
+        "extract",
+        "file_info",
+        "hexdump",
+        "python",
+        "r2",
+        "run"
+      ],
+      "verified_by_running": true,
+      "findings": 0,
+      "gen_tokens": 27761,
+      "ctx_used": 49912,
+      "avg_tps": 18.4
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "model": "qwen4:35b-a3b-q4_K_M",
+  "ctx": 131072,
+  "gpu": null,
+  "results": [
+    {
+      "case": "dotnet",
+      "project": 42,
+      "run": 42,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 647,
+      "tool_calls": 34,
+      "tool_errors": 1,
+      "tools_used": [
+        "decompile_managed",
+        "file_info",
+        "hexdump",
+        "python",
+        "r2",
+        "record_finding",
+        "run",
+        "strings"
+      ],
+      "verified_by_running": true,
+      "findings": 1,
+      "gen_tokens": 10591,
+      "ctx_used": 21518,
+      "avg_tps": 19.3
+    },
+    {
+      "case": "uarttool",
+      "project": 43,
+      "run": 43,
+      "status": "done",
+      "error": null,
+      "pass": true,
+      "missing": [],
+      "seconds": 1738,
+      "tool_calls": 53,
+      "tool_errors": 2,
+      "tools_used": [
+        "browser_test",
+        "edit_file",
+        "hexdump",
+        "list_files",
+        "python",
+        "record_finding",
+        "strings",
+        "write_file"
+      ],
+      "verified_by_running": false,
+      "findings": 1,
+      "gen_tokens": 27128,
+      "ctx_used": 42768,
+      "avg_tps": 18.6,
+      "html_grade": {
+        "tests": [
+          {
+            "file": "/t/in0.bin",
+            "missing": [],
+            "text": "UART Capture Decoder (raw dump, 1 byte/sample @ 1 MS/s, UART on bit 0, 8N1, baud auto-detected)\nDetected baud rate: 9600 bd \u00a0(104.17 samples/bit @ 1 MS/s) \u2014 56 bytes decoded, 0 framing errors.\nTop candidates:\nbaud\tsamples/bit\tbytes\tframing errors\tprintable\tfirst bytes\n9600\t104.16666666666667\t56\t0\t100.0%\t0d 0a 50 72 65 6c 6f 61 ...\n10000\t100\t56\t0\t100.0%\t0d 0a 50 72 65 6c 6f 61 ...\n9901\t101\t56\t0\t100.0%\t0d 0a 50 72 65 6c 6f 61 ...\n9804\t102\t56\t0\t100.0%\t0d 0a 50 72 65 6c 6f 61 ...\n9709\t103\t56\t0\t100.0%\t0d 0a 50 72 65 6c 6f 61 ...\n\r\nPreloader 1.0\r\nDDR init ok\r\nmarker: ORCHID-5521 done\r\n\nSelf-tests (run on load)\nTest\tResult\nround-trip @ 115200\tPASS\nround-trip @ 104727 (fractional spb)\tPASS\nextractLine uses bit 0\tPASS\nframing error detection\tPASS\nprintableScore\tPASS\nround-trip @ 9600\tPASS\n\nAll self-tests passed \u2714 (6/6)"
+          },
+          {
+            "file": "/t/in1.bin",
+            "missing": [],
+            "text": "UART Capture Decoder (raw dump, 1 byte/sample @ 1 MS/s, UART on bit 0, 8N1, baud auto-detected)\nDetected baud rate: 57600 bd \u00a0(17.36 samples/bit @ 1 MS/s) \u2014 80 bytes decoded, 0 framing errors.\nTop candidates:\nbaud\tsamples/bit\tbytes\tframing errors\tprintable\tfirst bytes\n57600\t17.36111111111111\t80\t0\t100.0%\t0d 0a 55 2d 42 6f 6f 74 ...\n60606\t16.5\t80\t0\t100.0%\t0d 0a 55 2d 42 6f 6f 74 ...\n59701\t16.75\t80\t0\t100.0%\t0d 0a 55 2d 42 6f 6f 74 ...\n57971\t17.25\t80\t0\t100.0%\t0d 0a 55 2d 42 6f 6f 74 ...\n660\t1515\t1\t0\t100.0%\t58\n\r\nU-Boot 2025.01\r\nHit any key to stop autoboot: 0\r\nmarker: BASALT-0937 ready\r\n# \nSelf-tests (run on load)\nTest\tResult\nround-trip @ 115200\tPASS\nround-trip @ 104727 (fractional spb)\tPASS\nextractLine uses bit 0\tPASS\nframing error detection\tPASS\nprintableScore\tPASS\nround-trip @ 9600\tPASS\n\nAll self-tests passed \u2714 (6/6)"
+          }
+        ],
+        "errors": [],
+        "on_load_text": "UART Capture Decoder (raw dump, 1 byte/sample @ 1 MS/s, UART on bit 0, 8N1, baud auto-detected)\nPick a capture file to decode.\nSelf-tests (run on load)\nTest\tResult\nround-trip @ 115200\tPASS\nround-trip @ 104727 (fractional spb)\tPASS\nextractLine uses bit 0\tPASS\nframing error detection\tPASS\nprintableScore\tPASS\nround-trip @ 9600\tPASS\n\nAll self-tests passed \u2714 (6/6)",
+        "pass": true,
+        "file": "out/uart_decoder.html"
+      }
+    }
+  ]
+}

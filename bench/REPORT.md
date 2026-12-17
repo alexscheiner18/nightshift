@@ -26,8 +26,8 @@ context 32K, GPU layers 38 · `20261216-0840-qwen3.8_27b-q4_K_M.json, 20261216-1
 | uart | PASS (done) | 3m26s | 2 | 0 | no | 4.1 | - |
 | dns | PASS (done) | 9m25s | 7 | 0 | no | 3.9 | - |
 
-## qwen4:35b-a3b-q4_K_M  (6/6 passed)
-context 256K, GPU layers auto · `20261216-1733-qwen4_35b-a3b-q4_K_M.json, 20261216-2035-qwen4_35b-a3b-q4_K_M.json`
+## qwen4:35b-a3b-q4_K_M  (9/9 passed)
+context 128K, GPU layers auto · `20261216-1733-qwen4_35b-a3b-q4_K_M.json, 20261216-2213-qwen4_35b-a3b-q4_K_M.json, 20261217-0137-qwen4_35b-a3b-q4_K_M.json, 20261217-0218-qwen4_35b-a3b-q4_K_M.json`
 
 | case | result | time | tool calls | errors | verified by running | avg tok/s | missing |
 |---|---|---|---|---|---|---|---|
@@ -36,7 +36,10 @@ context 256K, GPU layers auto · `20261216-1733-qwen4_35b-a3b-q4_K_M.json, 20261
 | firmware | PASS (done) | 6m16s | 16 | 0 | yes | 18.9 | - |
 | uart | PASS (done) | 1m32s | 5 | 1 | no | 19.7 | - |
 | dns | PASS (done) | 2m29s | 6 | 0 | no | 20.1 | - |
-| vm | PASS (done) | 10m39s | 13 | 0 | yes | 18.7 | - |
+| vm | PASS (done) | 12m53s | 18 | 0 | yes | 19.9 | - |
+| apk | PASS (done) | 26m41s | 62 | 6 | yes | 18.9 | - |
+| dotnet | PASS (done) | 10m47s | 34 | 1 | yes | 19.3 | - |
+| uarttool | PASS (done) | 28m58s | 53 | 2 | no | 18.6 | - |
 
 ## Side by side
 
@@ -47,4 +50,7 @@ context 256K, GPU layers auto · `20261216-1733-qwen4_35b-a3b-q4_K_M.json, 20261
 | firmware | ✅ 14m | ✅ 24m | ✅ 6m |
 | uart | ✅ 1m | ✅ 3m | ✅ 1m |
 | dns | ✅ 4m | ✅ 9m | ✅ 2m |
-| vm | ❌ 50m | - | ✅ 10m |
+| vm | ❌ 50m | - | ✅ 12m |
+| apk | - | - | ✅ 26m |
+| dotnet | - | - | ✅ 10m |
+| uarttool | - | - | ✅ 28m |

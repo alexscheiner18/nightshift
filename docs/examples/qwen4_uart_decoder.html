@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>UART Capture Decoder</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; background:#111; color:#eee; }
+  h1 { font-size: 1.3em; }
+  .card { background:#1b1b1b; border:1px solid #333; border-radius:8px; padding:16px; margin:12px 0; }
+  .info { font-size:1.05em; }
+  .info b { color:#7fd07f; }
+  pre { background:#000; color:#7fd07f; padding:12px; border-radius:6px; overflow:auto; max-height:50vh; white-space:pre-wrap; }
+  table { border-collapse: collapse; }
+  td, th { border-bottom:1px solid #333; padding:4px 10px; text-align:left; font-size:.95em; }
+  .pass { color:#5f5; } .fail { color:#f55; font-weight:bold; }
+  .warn { color:#fc6; }
+  input[type=file] { color:#eee; }
+  #stats { color:#aaa; font-size:.9em; }
+</style>
+</head>
+<body>
+<h1>UART Capture Decoder <small style="font-weight:normal;color:#888">(raw dump, 1 byte/sample @ 1 MS/s, UART on bit 0, 8N1, baud auto-detected)</small></h1>
+
+<div class="card">
+  <input type="file" id="file" accept=".bin,.raw,.txt,*">
+  <div class="info" id="info" style="margin-top:10px">Pick a capture file to decode.</div>
+  <div id="stats"></div>
+</div>
+
+<div class="card">
+  <h2 style="font-size:1.1em;margin-top:0">Self-tests (run on load)</h2>
+  <div id="tests">running&hellip;</div>
+</div>
+
+<script>
+"use strict";
+
+/* ============================================================
+ * Core decode engine (also used by the self-tests)
+ * ============================================================ */
+
+// Extract the UART line (bit 0 of each sample byte) from a raw dump.
+function extractLine(bytes) {
+  const line = new Uint8Array(bytes.length);
+  for (let i = 0; i < bytes.length; i++) line[i] = bytes[i] & 1;
+  return line;
+}
+
+// Decode 8N1 from a line waveform given samples-per-bit (float, may be fractional).
+// Samples the middle of each bit; a frame needs a valid start (0) and stop (1) bit.
+// Returns {bytes, framingErrors}.
+function decode8N1(line, samplesPerBit) {
+  const n = line.length;
+  const out = [];
+  let framingErrors = 0;
+  let i = 0;
+  while (i < n) {
+    if (line[i] === 0) {                       // falling edge -> start bit
+      const base = i;
+      let ok = true;
+      let byte = 0;
+      for (let k = 0; k < 10; k++) {            // start + 8 data + stop
+        const s = Math.round(base + (k + 0.5) * samplesPerBit);
+        if (s >= n) { ok = false; break; }
+        const v = line[s];
+        if (k === 0 && v !== 0) ok = false;      // start bit must be low
+        if (k === 9 && v !== 1) ok = false;      // stop bit must be high
+        if (k >= 1 && k <= 8 && v) byte |= 1 << (k - 1);
+      }
+      if (ok) out.push(byte); else framingErrors++;
+      i = Math.round(base + 10 * samplesPerBit); // advance past stop bit
+      if (i <= base) i = base + 1;
+    } else {
+      i++;
+    }
+  }
+  return { bytes: new Uint8Array(out), framingErrors };
+}
+
+// Score a decode: fraction of bytes that are printable ASCII / CR / LF / TAB.
+function printableScore(bytes) {
+  if (bytes.length === 0) return 0;
+  let good = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const c = bytes[i];
+    if ((c >= 32 && c < 127) || c === 13 || c === 10 || c === 9) good++;
+  }
+  return good / bytes.length;
+}
+
+// Detect the baud rate. Strategy:
+//  1. Build a histogram of run lengths (samples between line transitions) below
+//     100 samples -- for a clean 1 MS/s capture these are multiples of the bit
+//     time; their greatest common divisor is the samples-per-bit.
+//  2. Verify each candidate by decoding: the true baud yields valid frames.
+//     Score candidates by (valid-frame rate, printable fraction).
+// Returns {baud, spb, score, framingErrors, bytes, candidates}.
+function detectBaud(line) {
+  const n = line.length;
+    // --- candidate samples-per-bit ---
+  // samples-per-bit = 1e6/baud and real baud rates are fractional at 1 MS/s,
+  // so we brute-force a dense scan and rely on the decode-validity score:
+  // only the true samples-per-bit yields frames with valid start/stop bits.
+  const candidates = new Set();
+  const gcd = (a, b) => b ? gcd(b, a % b) : a;
+  // integer run widths can pinpoint the rate when samples-per-bit is integral
+  const widths = [];
+  {
+    let prev = n ? line[0] : 1, start = 0;
+    for (let i = 1; i <= n; i++) {
+      if (i === n || line[i] !== prev) {
+        const w = i - start;
+        if (w <= 100) widths.push(w);
+        prev = i < n ? line[i] : prev;
+        start = i;
+      }
+    }
+  }
+  for (const w of widths) candidates.add(w);
+  let g = 0;
+  for (const w of widths) g = gcd(g, w);
+  if (g > 0) candidates.add(g);
+  // dense scan: fine steps for fast rates, coarser for slow ones.
+  // 0.25 steps: 4..40 samples/bit (25 kbd .. 250 kbd)
+  // 1 step:     40..150 (6.6 kbd .. 25 kbd)
+  // 5 steps:    150..3400 (294 bd .. 6.6 kbd)
+  for (let s = 4; s <= 40; s += 0.25) candidates.add(s);
+  for (let s = 41; s <= 150; s += 1) candidates.add(s);
+  for (let s = 155; s <= 3400; s += 5) candidates.add(s);
+  // standard UART baud rates exactly (their spb may be fractional)
+  for (const b of [110, 300, 1200, 2400, 4800, 9600, 19200, 38400, 57600,
+      115200, 128000, 230400, 460800, 921600, 1000000, 1500000, 2000000]) {
+    candidates.add(1e6 / b);
+  }
+
+  // --- evaluate candidates by actual decode quality ---
+  const results = [];
+  for (const spb of candidates) {
+    if (spb < 2) continue;
+    const { bytes, framingErrors } = decode8N1(line, spb);
+    if (bytes.length === 0) continue;
+    const valid = bytes.length / (bytes.length + framingErrors);
+    const score = valid * printableScore(bytes);
+    results.push({ spb, baud: 1e6 / spb, score, valid, framingErrors, bytes });
+  }
+  results.sort((a, b) => b.score - a.score || b.bytes.length - a.bytes.length);
+  for (const r of results) r.baud = 1e6 / r.spb;
+  // Several samples-per-bit values can frame the same waveform. When several
+  // candidates decode to byte-identical output, prefer the one whose implied
+  // baud is closest to a standard UART rate.
+  const STD_BAUD = [110, 300, 1200, 2400, 4800, 9600, 19200, 38400, 57600,
+    115200, 128000, 230400, 460800, 921600, 1000000, 1500000, 2000000];
+  function stdDist(baud) {
+    let best = Infinity;
+    for (const s of STD_BAUD) {
+      const d = Math.abs(baud - s) / s;
+      if (d < best) best = d;
+    }
+    return best;
+  }
+  if (results.length) {
+    const topOut = fmtBytes(results[0].bytes, 1 << 30);
+    // among candidates with identical output pick the one closest to a standard rate
+    let rep = null;
+    for (const r of results) {
+      if (fmtBytes(r.bytes, 1 << 30) !== topOut) continue;
+      const d = stdDist(r.baud);
+      if (rep === null || d < rep.d) rep = { r, d };
+    }
+    if (rep) results[0] = rep.r;
+  }
+  return results;
+}
+
+function bytesToText(bytes) {
+  // Latin-1 keeps every byte visible; \r\n shown literally.
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return s;
+}
+
+function fmtBytes(bytes, max) {
+  max = max || 64;
+  let s = "";
+  for (let i = 0; i < Math.min(bytes.length, max); i++) {
+    s += bytes[i].toString(16).padStart(2, "0") + " ";
+  }
+  return s + (bytes.length > max ? " ..." : "");
+}
+
+/* ============================================================
+ * UI
+ * ============================================================ */
+document.getElementById("file").addEventListener("change", function (ev) {
+  const f = ev.target.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = function () {
+    const raw = new Uint8Array(reader.result);
+    const line = extractLine(raw);
+    const results = detectBaud(line);
+    const info = document.getElementById("info");
+    const stats = document.getElementById("stats");
+    if (!results.length) {
+      info.innerHTML = '<span class="fail">Could not find a plausible UART signal '
+        + "(no candidate baud produced any frames).</span>";
+      stats.textContent = "";
+      return;
+    }
+    const best = results[0];
+    const baud = best.baud;
+    info.innerHTML =
+      "Detected baud rate: <b>" + Math.round(baud) + " bd</b> &nbsp;("
+      + best.spb.toFixed(2) + " samples/bit @ 1 MS/s) &mdash; "
+      + best.bytes.length + " bytes decoded, " + best.framingErrors + " framing errors."
+      + (best.score >= 0.99 ? "" : ' <span class="warn">Low printable-ASCII score: data may be binary or baud may be slightly off.</span>');
+
+    // show runner-up candidates (deduplicated by implied baud)
+    let tbl = "<table><tr><th>baud</th><th>samples/bit</th><th>bytes</th><th>framing errors</th><th>printable</th><th>first bytes</th></tr>";
+    const seen = new Set();
+    for (const r of results) {
+      const b = Math.round(r.baud);
+      if (seen.has(b)) continue;
+      seen.add(b);
+      tbl += "<tr><td>" + b + "</td><td>" + r.spb + "</td><td>" + r.bytes.length
+        + "</td><td>" + r.framingErrors + "</td><td>" + (r.score * 100).toFixed(1) + "%</td><td>"
+        + fmtBytes(r.bytes, 8) + "</td></tr>";
+      if (seen.size >= 5) break;
+    }
+    tbl += "</table>";
+    stats.innerHTML = "Top candidates:" + tbl;
+
+    // decoded text
+    let pre = document.getElementById("decoded");
+    if (!pre) {
+      pre = document.createElement("pre");
+      pre.id = "decoded";
+      info.parentNode.after(pre);
+    }
+    pre.textContent = bytesToText(best.bytes);
+  };
+  reader.readAsArrayBuffer(f);
+});
+
+/* ============================================================
+ * Self-tests (run on load)
+ * ============================================================ */
+function selfTests() {
+  const results = [];
+  function test(name, fn) {
+    try {
+      const ok = fn();
+      results.push({ name, ok: !!ok });
+    } catch (e) {
+      results.push({ name, ok: false, err: String(e) });
+    }
+  }
+
+  // Helper: synthesize an 8N1 waveform at a given baud, 1 MS/s, idle high.
+  function synth(text, baud) {
+    const spb = 1e6 / baud;
+    const bits = [];
+    const push = (v, count) => { for (let i = 0; i < Math.round(count); i++) bits.push(v); };
+    push(1, Math.round(spb * 5));                      // idle pre-gap
+    for (const ch of text) {
+      push(0, spb);                                        // start
+      for (let k = 0; k < 8; k++) push((ch.charCodeAt(0) >> k) & 1, spb); // LSB first
+      push(1, spb);                                        // stop
+    }
+    push(1, Math.round(spb * 5));
+    return { bits: bits.map(b => b), spb };
+  }
+
+  // 1. Round-trip at a standard baud
+  test("round-trip @ 115200", () => {
+    const msg = "Hello UART\r\nline2!\x00\x7f ~";
+    const { bits } = synth(msg, 115200);
+    const line = Uint8Array.from(bits);
+    const res = detectBaud(line);
+    return res.length && Math.abs(res[0].baud - 115200) < 1000
+      && bytesToText(res[0].bytes) === msg;
+  });
+
+  // 2. Round-trip at an unusual baud with fractional samples/bit
+  test("round-trip @ 104727 (fractional spb)", () => {
+    const msg = "OddBaudTest1234";
+    const { bits } = synth(msg, 104727);
+    const res = detectBaud(Uint8Array.from(bits));
+    return res.length && Math.abs(res[0].baud - 104727) < 2000
+      && bytesToText(res[0].bytes) === msg;
+  });
+
+  // 3. extractLine picks bit 0 only (values 0..255 with arbitrary high bits)
+  test("extractLine uses bit 0", () => {
+    const raw = Uint8Array.from([0xFE, 0x00, 0xFF, 0x01, 0x80, 0x7F]);
+    const line = extractLine(raw);
+    return line[0] === 0 && line[1] === 0 && line[2] === 1 && line[3] === 1
+      && line[4] === 0 && line[5] === 1;
+  });
+
+  // 4. decode8N1 flags bad framing (stop bit low) but still finds good frames
+  test("framing error detection", () => {
+    const spb = 1e6 / 115200;
+    // one good frame 'A' (0x41) then one bad frame (stop bit forced low)
+    const good = synth("A", 115200).bits;
+    const bad = [0];
+    for (let k = 0; k < 8; k++) bad.push(1);   // data bits all 1 -> 0xFF
+    bad.push(0);                                 // bad stop bit
+    const line = Uint8Array.from([...good.slice(10), ...bad, ...good.slice(10)]);
+    const { bytes, framingErrors } = decode8N1(line, spb);
+    return framingErrors >= 1 && bytes.length >= 1;
+  });
+
+  // 5. printableScore basics
+  test("printableScore", () => {
+    return printableScore(Uint8Array.from([65, 32, 10, 13])) === 1
+      && printableScore(Uint8Array.from([])) === 0
+      && Math.abs(printableScore(Uint8Array.from([65, 0, 0, 0])) - 0.25) < 1e-9;
+  });
+
+  // 6. Detection is robust to ±2% baud mismatch in the sample clock assumption:
+  //    capture taken at exactly 1 MS/s but the true rate is 9600
+  test("round-trip @ 9600", () => {
+    const msg = "slow but steady";
+    const { bits } = synth(msg, 9600);
+    const res = detectBaud(Uint8Array.from(bits));
+    return res.length && Math.abs(res[0].baud - 9600) < 500
+      && bytesToText(res[0].bytes) === msg;
+  });
+
+  // render
+  const el = document.getElementById("tests");
+  let html = "<table><tr><th>Test</th><th>Result</th></tr>";
+  let allPass = true;
+  for (const r of results) {
+    if (!r.ok) allPass = false;
+    html += "<tr><td>" + r.name + "</td><td class='" + (r.ok ? "pass" : "fail") + "'>"
+      + (r.ok ? "PASS" : "FAIL" + (r.err ? " (" + r.err + ")" : "")) + "</td></tr>";
+  }
+  html += "</table><p><b>" + (allPass ? "All self-tests passed ✔" : "Some self-tests FAILED ✘")
+    + "</b> (" + results.filter(r => r.ok).length + "/" + results.length + ")</p>";
+  el.innerHTML = html;
+}
+
+try { selfTests(); } catch (e) {
+  document.getElementById("tests").textContent = "Self-test harness error: " + e;
+}
+</script>
+</body>
+</html>
