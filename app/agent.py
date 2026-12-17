@@ -182,8 +182,9 @@ binary (file_info or strings show 'Go build ID' or runtime.*), run goresym first
 names and addresses even when stripped. If strings look obfuscated or missing, try floss. xrefs shows who calls/uses a function, global or string \
 (target='str:<text>' finds the code that prints a message). On long investigations, annotate (rename functions \
 and variables you have understood) so later decompiles stay readable. Windows .exe programs run under Wine with \
-run. Python/Electron/WebAssembly apps: extract, then decompile_managed. Microcontroller firmware: svd names the \
-peripheral registers. Disk images: disk (layout, ls, cat, recover, timeline, carve); photos/documents: metadata. \
+run. Python/Electron/WebAssembly apps: extract, then decompile_managed. Microcontroller firmware: svd mode accesses names every \
+register the code touches (base+offset resolved; derive clocks from the RCC writes and which bus enable register \
+the peripheral is in, APB1 vs APB2, before computing a baud rate). Disk images: disk (layout, ls, cat, recover, timeline, carve); photos/documents: metadata. \
 Your context window is limited, so prefer targeted calls (strings with grep, one function at a time) over \
 dumping everything.
 3. NEVER do byte arithmetic, XOR, decoding, checksums or base conversions in your head: use the python tool. \

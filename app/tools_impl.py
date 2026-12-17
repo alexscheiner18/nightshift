@@ -1006,6 +1006,139 @@ def _svd_where(d, addr: int):
     return None, None
 
 
+def _fields_txt(r, val, how):
+    """Name the fields of register r touched by value val; how: '=' (store), '|=' (set bits), '&=~' (clear bits)."""
+    out = []
+    for f in r[4]:
+        m = ((1 << f[2]) - 1) << f[1]
+        if val & m:
+            v = (val & m) >> f[1]
+            out.append(f[0] if f[2] == 1 else f"{f[0]}={v}")
+    return " ".join(out[:16])
+
+
+def _svd_accesses(pid, a, d) -> str:
+    """Follow constants through ARM Thumb code (movw/movt, mov, ldr from literal pools, add) and name every
+    peripheral register the code reads or writes, with the bits it sets. A linear sweep: approximate."""
+    import capstone
+    from capstone import arm as A
+    p = resolve(pid, a["path"])
+    blob = p.read_bytes()
+    try:
+        base = int(str(a.get("base_address") or "0x08000000"), 0)
+    except ValueError:
+        raise ToolError("base_address must be a number like 0x08000000")
+    md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB | capstone.CS_MODE_MCLASS)
+    md.detail = True
+    md.skipdata = True
+    # vector table: SP, then handler pointers (odd, inside the image); code starts after the table
+    vec_end, handlers = 8, []
+    for i in range(1, min(len(blob) // 4, 256)):
+        w = int.from_bytes(blob[i * 4:i * 4 + 4], "little")
+        if w == 0 or (w & 1 and base <= w - 1 < base + len(blob)):
+            vec_end = i * 4 + 4
+            if w:
+                handlers.append(w - 1)
+        else:
+            break
+    start = min(handlers) - base if handlers else vec_end
+    start = max(start, vec_end) if handlers and min(handlers) - base >= vec_end else vec_end
+    def u32(addr):
+        o = addr - base
+        return int.from_bytes(blob[o:o + 4], "little") if 0 <= o <= len(blob) - 4 else None
+    regs, ops = {}, {}
+    rows, touched = [], {}
+    pool = set()
+    for ins in md.disasm(blob[start:], base + start):
+        if ins.address in pool or ins.mnemonic == ".byte" or ins.mnemonic == ".short":
+            continue
+        m = ins.mnemonic.split(".")[0]
+        try:
+            o = ins.operands
+        except Exception:
+            o = []
+        if (m == "bx" and "lr" in ins.op_str) or (m == "pop" and "pc" in ins.op_str):
+            regs.clear(); ops.clear()
+            continue
+        if m in ("bl", "blx"):
+            for r in (A.ARM_REG_R0, A.ARM_REG_R1, A.ARM_REG_R2, A.ARM_REG_R3, A.ARM_REG_R12, A.ARM_REG_LR):
+                regs.pop(r, None)
+            continue
+        if not o:
+            continue
+        d0 = o[0].reg if o[0].type == A.ARM_OP_REG else None
+        mem = next((x.mem for x in o if x.type == A.ARM_OP_MEM), None)
+        imm = next((x.imm & 0xffffffff for x in o if x.type == A.ARM_OP_IMM), None)
+        if m.startswith("ldr") and mem is not None and mem.base == A.ARM_REG_PC:
+            la = ((ins.address + 4) & ~3) + mem.disp
+            v = u32(la)
+            pool.update(range(la, la + 4))
+            if d0 is not None:
+                regs[d0] = v; ops[d0] = []
+            continue
+        if m.startswith(("str", "ldr")) and mem is not None and mem.base in regs and regs[mem.base] is not None \
+                and mem.index == 0:
+            addr = (regs[mem.base] + mem.disp) & 0xffffffff
+            pe, r = _svd_where(d, addr)
+            if pe:
+                name = f"{pe['name']}.{r[0]}" if r else f"{pe['name']}+0x{addr - pe['base']:x}"
+                touched.setdefault(pe["name"], set()).add(r[0] if r else hex(addr - pe["base"]))
+                if m.startswith("str"):
+                    src = d0
+                    if src in regs and regs[src] is not None:
+                        val = regs[src]
+                        what = f"= 0x{val:x}" + (f"  [{_fields_txt(r, val, '=')}]" if r else "")
+                    else:
+                        parts = []
+                        for kind, v in ops.get(src, []):
+                            if r:
+                                parts.append(f"{kind}0x{v:x} [{_fields_txt(r, v, kind)}]")
+                            else:
+                                parts.append(f"{kind}0x{v:x}")
+                        what = ("read-modify-write: " + ", ".join(parts)) if parts else "= (computed value)"
+                    rows.append(f"0x{ins.address:08x}  W  0x{addr:08x} {name:<22} {what}")
+                else:
+                    rows.append(f"0x{ins.address:08x}  R  0x{addr:08x} {name}")
+                    if d0 is not None:
+                        regs.pop(d0, None); ops[d0] = []
+                continue
+        if d0 is None or m.startswith(("str", "cmp", "tst", "cmn", "teq", "b", "cb", "it")):
+            continue
+        srcs = [x for x in o[1:]]
+        if m in ("mov", "movs", "movw", "mvn", "mvns") and imm is not None and len(o) == 2:
+            v = imm if not m.startswith("mvn") else (~imm & 0xffffffff)
+            regs[d0] = v; ops[d0] = []
+        elif m == "movt" and imm is not None:
+            regs[d0] = ((regs.get(d0) or 0) & 0xffff) | ((imm & 0xffff) << 16)
+        elif m in ("mov", "movs") and len(o) == 2 and o[1].type == A.ARM_OP_REG:
+            regs[d0] = regs.get(o[1].reg); ops[d0] = list(ops.get(o[1].reg, []))
+        elif m in ("add", "adds", "sub", "subs") and imm is not None:
+            rn = o[1].reg if len(o) == 3 and o[1].type == A.ARM_OP_REG else d0
+            b0 = regs.get(rn)
+            regs[d0] = None if b0 is None else ((b0 + imm) if m.startswith("add") else (b0 - imm)) & 0xffffffff
+        elif m in ("orr", "orrs", "bic", "bics", "and", "ands") and imm is not None:
+            rn = o[1].reg if len(o) == 3 and o[1].type == A.ARM_OP_REG else d0
+            kind = {"o": "|=", "b": "&=~", "a": "&="}[m[0]]
+            prev = list(ops.get(rn, []))
+            if regs.get(rn) is not None:
+                v0 = regs[rn]
+                regs[d0] = (v0 | imm) if kind == "|=" else (v0 & ~imm & 0xffffffff) if kind == "&=~" else (v0 & imm)
+            else:
+                regs[d0] = None
+            ops[d0] = prev + [(kind, imm if kind != "&=" else (~imm & 0xffffffff))]
+            if kind == "&=":
+                ops[d0][-1] = ("&=~", ~imm & 0xffffffff)
+        else:
+            regs.pop(d0, None); ops[d0] = []
+    head = (f"{d['label']}: register accesses found by following constants through the Thumb code "
+            f"(load address 0x{base:08x}; linear sweep from 0x{base + start:08x}, approximate: verify key ones "
+            "in the decompile). W = write, R = read; |= sets bits, &=~ clears bits.\n")
+    if not rows:
+        return head + "no peripheral accesses resolved (not Thumb code? wrong base_address? addresses computed in loops?)"
+    summ = "peripherals used: " + "; ".join(f"{k} ({', '.join(sorted(v))})" for k, v in sorted(touched.items()))
+    return head + summ + "\n" + _page("\n".join(rows), a, 16000)
+
+
 def t_svd(pid, a, out, work):
     mode = (a.get("mode") or "lookup").strip()
     if mode == "chips":
@@ -1044,6 +1177,8 @@ def t_svd(pid, a, out, work):
                 fl = " ".join(f"{f[0]}[{f[1]}{':' + str(f[1] + f[2] - 1) if f[2] > 1 else ''}]" for f in r[4][:24])
                 L.append(f"0x{v:08x} = {pe['name']}.{r[0]} ({r[3]}){'  fields: ' + fl if fl else ''}")
         return head + "\n".join(L or ["give addresses=[...] (hex) or names like RCC.CR"])
+    if mode == "accesses":
+        return head + _svd_accesses(pid, a, d)
     if mode == "scan":
         p = resolve(pid, a["path"])
         lb = a.get("base_address")

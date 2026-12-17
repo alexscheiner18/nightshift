@@ -167,8 +167,11 @@ SCHEMAS = [
         "GD32VF103... (mode chips lists all)> or svd=<a vendor .svd in the project>. mode lookup: addresses=[hex "
         "values, or names like 'USART2.BRR'] -> register + fields. mode peripherals: list peripherals with base "
         "addresses (grep filters). mode scan: path=<firmware> finds every 32-bit constant that points at a "
-        "peripheral register, so you see which peripherals the code drives and where.",
-        {"chip": S, "svd": S, "mode": {"type": "string", "enum": ["lookup", "peripherals", "scan", "chips"]},
+        "peripheral register (bases only). mode accesses (best for ARM Cortex-M firmware): path=<firmware>, "
+        "base_address (default 0x08000000) follows base+offset arithmetic through the code and lists every "
+        "register read/write with the bits set, e.g. 'W USART2.BRR = 0x271'. Never name a peripheral from "
+        "memory: take it from this tool.",
+        {"chip": S, "svd": S, "mode": {"type": "string", "enum": ["accesses", "lookup", "peripherals", "scan", "chips"]},
          "addresses": {"type": "array", "items": {"type": "string"}}, "path": P, "grep": S, "base_address": S}, []),
     _fn("disk", "Forensics and data recovery on a DISK IMAGE file (raw dd/img, E01/EWF), with The Sleuth Kit. "
         "Read-only: works on the image, never a device. mode layout: partitions and filesystems. mode ls: every "
