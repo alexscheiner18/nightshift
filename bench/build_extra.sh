@@ -6,8 +6,9 @@ cd "$(dirname "$0")"
 docker run --rm -v "$PWD":/bench -w /bench -u 0 ubuntu:26.04 sh -euc '
   apt-get update -qq >/dev/null
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user gcc-arm-none-eabi binutils-arm-none-eabi >/dev/null
-  mkdir -p build out/armdebug out/stm32
+    gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user gcc-arm-none-eabi binutils-arm-none-eabi \
+    dosfstools mtools fdisk libimage-exiftool-perl sleuthkit >/dev/null
+  mkdir -p build out/armdebug out/stm32 out/usbimg
 
   # 10. armdebug: stripped static AArch64, unlock code derived at runtime (debug it under qemu)
   aarch64-linux-gnu-gcc -O2 -static -s -o out/armdebug/meterd-svc src/meterd.c
@@ -23,6 +24,11 @@ docker run --rm -v "$PWD":/bench -w /bench -u 0 ubuntu:26.04 sh -euc '
   arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -O2 -nostdlib -ffreestanding -Wl,--gc-sections -T src/stm32fw.ld -o build/stm32fw.elf src/stm32fw.c
   arm-none-eabi-objcopy -O binary build/stm32fw.elf out/stm32/sensor-node_v0.9.bin
   ! strings out/stm32/sensor-node_v0.9.bin | grep -qi usart
+
+  # 16. usbimg: USB stick image with a deleted passphrase file and an EXIF-tagged photo
+  sh src/forensic/make_usb.sh out/usbimg/evidence_usb.img
+  fls -r -p -o 2048 out/usbimg/evidence_usb.img | grep -q "\* .*ecovery.txt"
+  ! fls -r -p -o 2048 -u out/usbimg/evidence_usb.img | grep -q recovery.txt
   chown -R '"$(id -u):$(id -g)"' out build
 '
-ls -la out/armdebug out/stm32; cat build/armdebug.expected
+ls -la out/armdebug out/stm32 out/usbimg; cat build/armdebug.expected

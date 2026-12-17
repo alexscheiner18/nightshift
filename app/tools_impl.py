@@ -1086,6 +1086,159 @@ def t_svd(pid, a, out, work):
     raise ToolError("mode must be lookup, peripherals, scan or chips")
 
 
+# ---------------------------------------------------------------- disk images: forensics and recovery
+# Everything works on image FILES (raw dd, E01/EWF) inside the project; nothing here touches a device.
+
+def _parts(img: Path) -> list[dict]:
+    rc, o, e = run(["mmls", str(img)], timeout=120, allow_fail=True)
+    parts = []
+    for l in o.splitlines():
+        m = re.match(r"\s*(\d+):\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(.*)", l)
+        if m and not m.group(2).startswith("Meta") and "Unallocated" not in m.group(6) and m.group(2) != "-------":
+            parts.append({"slot": m.group(1), "start": int(m.group(3)), "len": int(m.group(5)), "desc": m.group(6).strip()})
+    return parts
+
+
+def _part_offset(img: Path, a: dict) -> int:
+    v = a.get("partition")
+    if v in (None, ""):
+        ps = _parts(img)
+        fsps = [x for x in ps if run(["fsstat", "-o", str(x["start"]), str(img)], timeout=60, allow_fail=True)[0] == 0]
+        if len(fsps) == 1:
+            return fsps[0]["start"]
+        if not ps:
+            return 0
+        raise ToolError("this image has several partitions: give partition=<start sector from mode layout> "
+                        "(or the slot number shown there)")
+    v = str(v).strip()
+    ps = _parts(img)
+    for x in ps:
+        if v == x["slot"] or v.lstrip("0") == x["slot"].lstrip("0"):
+            return x["start"]
+    try:
+        return int(v, 0)
+    except ValueError:
+        raise ToolError(f"partition '{v}' not understood: give the start sector from mode layout")
+
+
+def t_disk(pid, a, out, work):
+    img = resolve(pid, a["path"])
+    mode = (a.get("mode") or "layout").strip()
+    dest_base = out / "extracted" / img.name
+    if mode == "layout":
+        L = [f"image: {a['path']} ({img.stat().st_size} bytes)"]
+        rc, o, e = run(["img_stat", str(img)], timeout=60, allow_fail=True)
+        if o.strip():
+            L.append("--- image (img_stat) ---\n" + o.strip()[:1500])
+        rc, o, e = run(["mmls", str(img)], timeout=120, allow_fail=True)
+        L.append("--- partitions (mmls; start/length in sectors) ---\n" + (o.strip() or "(no partition table: a bare filesystem, or damaged)"))
+        targets = [x["start"] for x in _parts(img)] or [0]
+        for st in targets[:12]:
+            rc, o, e = run(["fsstat", "-o", str(st), str(img)], timeout=120, allow_fail=True)
+            if rc == 0:
+                keep = [l for l in o.splitlines() if re.match(r"(File System Type|Volume Label|Volume Name|Volume ID|OEM Name|"
+                                                              r"Last Written|Last Mount|Last mounted|Sector Size|Cluster Size|Block Size|"
+                                                              r"Block Range|Total Range|Total Cluster|Source OS|Version|Inode Range)", l.strip())]
+                L.append(f"--- filesystem at sector {st} ---\n" + "\n".join(keep[:20]))
+            else:
+                L.append(f"--- sector {st}: no filesystem TSK can read (encrypted? damaged? try mode carve) ---")
+        L.append("next: mode ls (files, deleted ones marked *), cat (one file by inode), recover, timeline, carve")
+        return "\n".join(L)
+    if mode in ("ls", "timeline", "cat", "recover"):
+        off = _part_offset(img, a)
+    if mode == "ls":
+        cmd = ["fls", "-r", "-p", "-o", str(off)] + (["-d"] if a.get("deleted") else []) + [str(img)]
+        rc, o, e = run(cmd, timeout=600, allow_fail=True)
+        if rc != 0 and not o.strip():
+            raise ToolError("fls failed: " + e.strip()[-800:])
+        lines = o.splitlines()
+        dele = sum(1 for l in lines if " * " in l[:14] or "*" in l.split(":")[0])
+        head = (f"{len(lines)} entries ({dele} deleted, marked *); columns: type (r=file d=dir) [*=deleted] inode: path. "
+                "Read a file with mode cat inode=<n>.\n")
+        return head + _page(o, a, 20000)
+    if mode == "cat":
+        ino = str(a.get("inode") or "").strip()
+        if not ino:
+            raise ToolError("give inode (the number before ':' in mode ls)")
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", str(a.get("name") or f"inode_{ino}"))[:80]
+        to = dest_base / "files" / name
+        to.parent.mkdir(parents=True, exist_ok=True)
+        with open(to, "wb") as fh:
+            p = subprocess.run(["icat", "-o", str(off), str(img), ino], stdout=fh, stderr=subprocess.PIPE, timeout=600)
+        if p.returncode != 0 and to.stat().st_size == 0:
+            raise ToolError("icat failed: " + p.stderr.decode(errors="replace")[-800:])
+        data = to.read_bytes()[:4096]
+        rc, istat, _ = run(["istat", "-o", str(off), str(img), ino], timeout=60, allow_fail=True)
+        preview = data[:1500].decode("utf-8", "replace") if sum(32 <= b < 127 or b in (9, 10, 13) for b in data[:512]) > 0.85 * min(len(data), 512) \
+            else hexrows(data[:256], 0)
+        return (f"saved {rel(pid, to)} ({to.stat().st_size} bytes; type: {filetype(to)})\n--- metadata (istat) ---\n"
+                + "\n".join(istat.splitlines()[:25]) + f"\n--- content start ---\n{preview}")
+    if mode == "recover":
+        to = dest_base / ("recovered_all" if a.get("all") else "recovered_deleted")
+        to.mkdir(parents=True, exist_ok=True)
+        rc, o, e = run(["tsk_recover", "-o", str(off)] + (["-e"] if a.get("all") else []) + [str(img), str(to)],
+                       timeout=1200, allow_fail=True)
+        files = [x for x in to.rglob("*") if x.is_file()]
+        return (f"tsk_recover ({'all files' if a.get('all') else 'deleted files only'}): {o.strip()[-300:]}\n"
+                + "\n".join(f"{rel(pid, x)}  ({x.stat().st_size} bytes)" for x in files[:150])
+                + (f"\n... and {len(files) - 150} more" if len(files) > 150 else ""))
+    if mode == "timeline":
+        body = work / "body.txt"
+        with open(body, "wb") as fh:
+            subprocess.run(["fls", "-r", "-m", "/", "-o", str(off), str(img)], stdout=fh, stderr=subprocess.DEVNULL, timeout=900)
+        rc, o, e = run(["mactime", "-b", str(body), "-d", "-y"], timeout=600, allow_fail=True)
+        lines = o.splitlines()
+        head = (f"filesystem timeline (mactime): {max(len(lines) - 1, 0)} events; columns Date, Size, Type "
+                "(m=modified a=accessed c=changed b=born), Mode, UID, GID, Meta(inode), File name. Use grep to filter "
+                "(e.g. a date or a path).\n")
+        return head + _page(o, a, 20000)
+    if mode == "carve":
+        engine = (a.get("engine") or "foremost").strip()
+        to = dest_base / f"carved_{engine}"
+        shutil.rmtree(to, ignore_errors=True)
+        if engine == "photorec":
+            to.mkdir(parents=True, exist_ok=True)
+            rc, o, e = run(["photorec", "/log", "/d", str(to / "f"), "/cmd", str(img), "options,paranoid,search"],
+                           timeout=1800, allow_fail=True, cwd=str(work))
+        else:
+            rc, o, e = run(["foremost", "-t", "all", "-i", str(img), "-o", str(to)], timeout=1800, allow_fail=True, cwd=str(work))
+        files = [x for x in to.rglob("*") if x.is_file() and x.name not in ("audit.txt", "photorec.ses")]
+        by = {}
+        for x in files:
+            by[x.suffix.lower() or "(none)"] = by.get(x.suffix.lower() or "(none)", 0) + 1
+        aud = to / "audit.txt"
+        return (f"carved {len(files)} files with {engine} (by signature, ignoring the filesystem; names are lost): "
+                + ", ".join(f"{k} {v}" for k, v in sorted(by.items())) + "\n"
+                + "\n".join(f"{rel(pid, x)}  ({x.stat().st_size} bytes)" for x in sorted(files)[:120])
+                + (f"\n... and {len(files) - 120} more" if len(files) > 120 else "")
+                + (("\n--- foremost audit ---\n" + "\n".join(aud.read_text(errors="replace").splitlines()[-25:])) if aud.exists() else ""))
+    raise ToolError("mode must be layout, ls, cat, recover, timeline or carve")
+
+
+def t_metadata(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    cmd = ["exiftool", "-j", "-G1", "-a", "-api", "LargeFileSupport=1"] + (["-r"] if p.is_dir() else []) + [str(p)]
+    rc, o, e = run(cmd, timeout=600, allow_fail=True)
+    try:
+        items = json.loads(o or "[]")
+    except ValueError:
+        raise ToolError("exiftool failed: " + (e or o)[-800:])
+    skip = re.compile(r"^(ExifTool|System|File):(ExifToolVersion|FileName|Directory|FilePermissions|FileAccessDate|"
+                      r"FileInodeChangeDate|FileTypeExtension)$")
+    L = []
+    g = (a.get("grep") or "").lower()
+    for it in items[:300]:
+        src = it.get("SourceFile", "")
+        kv = [(k, v) for k, v in it.items() if k != "SourceFile" and not skip.match(k)]
+        if g:
+            kv = [(k, v) for k, v in kv if g in k.lower() or g in str(v).lower()]
+            if not kv:
+                continue
+        L.append(f"== {rel(pid, Path(src)) if src.startswith('/') else src}")
+        L += [f"  {k}: {str(v)[:200]}" for k, v in kv[:80]]
+    return _page("\n".join(L) or "no metadata matched", a, 20000)
+
+
 # ---------------------------------------------------------------- firmware / archives
 
 def t_binwalk_scan(pid, a, out, work):
@@ -1116,6 +1269,12 @@ def t_extract(pid, a, out, work):
             method = "upx"
         elif "squashfs" in low:
             method = "unsquashfs"
+        elif (b"_FVH" in big[:16 << 20] and (b"\x78\xe5\x8c\x8c" in big[:16 << 20] or p.stat().st_size in (4 << 20, 8 << 20, 16 << 20, 32 << 20))) \
+                or p.suffix.lower() in (".rom", ".cap", ".fd") and b"_FVH" in big:
+            method = "uefi"
+        elif head[:4] in (b"DSDT", b"SSDT", b"FACP", b"APIC", b"MCFG", b"HPET", b"DMAR") or p.suffix.lower() in (".aml", ".dsl") \
+                or b"DSDT @ 0x" in big[:1 << 20]:
+            method = "acpi"
         elif "device tree blob" in low or p.suffix.lower() == ".dts":
             method = "dtc"
         elif "ubi image" in low:
@@ -1168,6 +1327,33 @@ def t_extract(pid, a, out, work):
             log.append(f"overlay ({p.stat().st_size - ov} bytes from 0x{ov:x}) saved as overlay.bin")
         pe.close()
         log.append(f"saved {n} resources (type/name_lang)")
+    elif method == "uefi":
+        rc, o, e = run(["/opt/uefi/UEFIExtract", str(p), "all"], timeout=900, allow_fail=True, cwd=str(work))
+        dumped = work / (p.name + ".dump")
+        if dumped.exists():
+            shutil.move(str(dumped), str(dest / "dump"))
+        rep_ = work / (p.name + ".report.txt")
+        if rep_.exists():
+            shutil.copy(rep_, dest / "report.txt")
+        log.append((o + e)[-1500:])
+        if (dest / "report.txt").exists():
+            rows = (dest / "report.txt").read_text(errors="replace").splitlines()
+            log.append("--- UEFI structure (UEFIExtract report: type, subtype, base, size, name) ---\n" + "\n".join(rows[:150])
+                       + (f"\n[{len(rows) - 150} more rows in report.txt]" if len(rows) > 150 else ""))
+        log.append("modules are under dump/ (PE32 image sections are normal PE files: decompile them)")
+    elif method == "acpi":
+        tdir = dest
+        srcs = [p]
+        if b"DSDT @" in p.read_bytes()[:1 << 20] or p.suffix.lower() in (".txt", ".out", ".log"):  # acpidump text output
+            run(["acpixtract", "-a", str(p)], timeout=120, allow_fail=True, cwd=str(tdir))
+            srcs = sorted(tdir.glob("*.dat"))
+        else:
+            shutil.copy(p, tdir / p.name)
+            srcs = [tdir / p.name]
+        for f in srcs:
+            rc, o, e = run(["iasl", "-d", str(f)], timeout=300, allow_fail=True, cwd=str(tdir))
+            log.append(f"{f.name}: " + ("ok" if f.with_suffix(".dsl").exists() else (o + e).strip()[-400:]))
+        log.append("the .dsl files are readable ACPI source (devices, methods, OperationRegions = hardware register ranges)")
     elif method == "upx":
         rc, o, e = run(["upx", "-d", "-o", str(dest / p.name), str(p)], timeout=300, allow_fail=True)
         log.append((o + e)[-1500:])
@@ -2364,6 +2550,10 @@ SELFTEST = {
                   ["sh", "-c", "HOME=$(mktemp -d) QT_QPA_PLATFORM=offscreen diec -j $(readlink -f /bin/true) | grep -q ELF64 && echo diec ok"]],
     "xrefs": [["test", "-f", GHIDRA_SCRIPTS + "/Xrefs.java"], ["test", "-x", "/opt/ghidra/support/analyzeHeadless"]],
     "annotate": [["test", "-f", GHIDRA_SCRIPTS + "/Annotate.java"]],
+    "disk": [["mmls", "-V"], ["fls", "-V"], ["foremost", "-V"], ["sh", "-c", "photorec /version | head -3"],
+             ["ewfinfo", "-V"], ["sh", "-c", "d=$(mktemp -d); truncate -s 8M $d/i && mkfs.vfat -C $d/f 4096 >/dev/null 2>&1; "
+                                       "fsstat $d/f | grep -q FAT && echo TSK reads a fresh FAT image; r=$?; rm -rf $d; exit $r"]],
+    "metadata": [["exiftool", "-ver"]],
     "svd": [["sh", "-c", "n=$(ls /opt/svd/*.svd.xz | wc -l); [ $n -ge 30 ] && echo $n chip register maps"],
             [_PY, "-c", "import lzma, defusedxml.ElementTree as E; r=E.fromstring(lzma.decompress(open('/opt/svd/STM32F103xx.svd.xz','rb').read())); "
                         "assert any(p.findtext('name')=='RCC' for p in r.iter('peripheral')); print('STM32F103 SVD parses')"]],
@@ -2384,6 +2574,7 @@ SELFTEST = {
     "binwalk_scan": [["binwalk", "/bin/true"]],
     "extract": [["7z", "i"], ["sh", "-c", "d=$(mktemp -d); mksquashfs /etc/hostname $d/t.sqfs -noappend -quiet >/dev/null && unsquashfs -l $d/t.sqfs > $d/l && grep -q hostname $d/l; r=$?; rm -rf $d; [ $r = 0 ] && echo squashfs round-trip ok; exit $r"], ["apktool", "--version"], ["lz4", "-V"],
                 [_PY, "-c", "import pefile"], ["/venv/bin/pyinstxtractor-ng", "--help"],
+                ["/opt/uefi/UEFIExtract", "--version"], ["iasl", "-v"],
                 ["dumpimage", "-V"], [_PY, "-c", "import ubireader, jefferson"]],
     "pcap": [["tshark", "-v"], ["capinfos", "-v"]],
     "sigrok": [["sigrok-cli", "-V"]],
@@ -2436,5 +2627,5 @@ IMPL = {
     "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
     "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
     "browser_test": t_browser_test,
-    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
+    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "disk": t_disk, "metadata": t_metadata, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
 }

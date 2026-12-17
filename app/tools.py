@@ -88,11 +88,12 @@ SCHEMAS = [
         "(apktool: manifest, resources, smali), device trees (.dtb to .dts, plus a hardware summary: every device with "
         "compatible, status, register ranges, interrupts, clocks/GPIO links), U-Boot uImages, PyInstaller bundles "
         "(.pyc files), Electron .asar archives, Windows PE resources and overlay (method resources; installers "
-        "go to 7z); anything else "
+        "go to 7z), UEFI/BIOS firmware images (UEFIExtract: volumes, files, PE modules + structure report), ACPI "
+        "tables (.aml/.dat or acpidump output, decompiled to .dsl with iasl); anything else "
         "goes to recursive binwalk extraction. Then call list_files.",
         {"path": P, "method": {"type": "string", "enum": ["auto", "binwalk", "7z", "unsquashfs", "ubi", "jffs2",
                                                           "upx", "apktool", "dtc", "uimage", "lz4",
-                                                          "pyinstaller", "asar", "resources"]}},
+                                                          "pyinstaller", "asar", "resources", "uefi", "acpi"]}},
         ["path"]),
     # ---- captures
     _fn("pcap", "Analyze a network capture with tshark. mode: summary (capture info + protocol hierarchy), "
@@ -169,6 +170,19 @@ SCHEMAS = [
         "peripheral register, so you see which peripherals the code drives and where.",
         {"chip": S, "svd": S, "mode": {"type": "string", "enum": ["lookup", "peripherals", "scan", "chips"]},
          "addresses": {"type": "array", "items": {"type": "string"}}, "path": P, "grep": S, "base_address": S}, []),
+    _fn("disk", "Forensics and data recovery on a DISK IMAGE file (raw dd/img, E01/EWF), with The Sleuth Kit. "
+        "Read-only: works on the image, never a device. mode layout: partitions and filesystems. mode ls: every "
+        "file with inode numbers, deleted ones marked * (deleted=true for only those; grep to filter). mode cat: "
+        "save one file by inode (deleted files too) into the project and show its start. mode recover: save all "
+        "deleted files (all=true: every file). mode timeline: filesystem MAC-time timeline (grep a date or path). "
+        "mode carve: recover files by signature from unallocated/damaged space (engine foremost or photorec). "
+        "partition=<start sector or slot from layout> when there are several.",
+        {"path": P, "mode": {"type": "string", "enum": ["layout", "ls", "cat", "recover", "timeline", "carve"]},
+         "partition": S, "inode": S, "name": S, "deleted": {"type": "boolean"}, "all": {"type": "boolean"},
+         "engine": {"type": "string", "enum": ["foremost", "photorec"]}, "grep": S, "offset": I}, ["path"]),
+    _fn("metadata", "ExifTool metadata of a file or a whole folder: camera make/model, GPS position, dates, "
+        "author/company, software, document properties (photos, PDFs, Office files, media, executables). grep "
+        "filters tags or values.", {"path": P, "grep": S, "offset": I}, ["path"]),
     _fn("capa", "Mandiant capa: identifies what a program DOES from its code (e.g. 'encrypt data using AES', "
         "'create TCP socket', 'check for debugger', 'persist via registry', 'parse PE header'), with ATT&CK/MBC "
         "tags. Works on PE, ELF, .NET and shellcode. Run it early on an unknown binary to know where to look; "
@@ -235,9 +249,9 @@ SCHEMAS = [
 SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
              "read_symbol", "diff",
              "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb", "browser_test",
-             "capa", "floss", "goresym", "demangle", "xrefs", "annotate", "svd"}
+             "capa", "floss", "goresym", "demangle", "xrefs", "annotate", "svd", "disk", "metadata"}
 TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
-            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "binwalk_scan": 320, "yara": 320}
+            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "disk": 1900, "metadata": 620, "binwalk_scan": 320, "yara": 320}
 
 # ---------------------------------------------------------------- local tools
 

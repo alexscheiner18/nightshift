@@ -22,7 +22,10 @@ def check(name, cond, extra=""):
 
 src = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "/b/out")
 cases = {"goagent/syncd": ("go", "native"), "license/activate": ("native",), "apk/lumen-notes-2.3.1.apk": ("managed",),
-         "dns/ws44.pcap": ("captures",)}
+         "dns/ws44.pcap": ("captures",), "pyinst/orchard-sync": ("managed", "native"),
+         "wasm/serial.wasm": ("managed",), "peres/HarborSvc.exe": ("native",),
+         "stm32/sensor-node_v0.9.bin": ("firmware",), "usbimg/evidence_usb.img": ("forensics",),
+         "armdebug/meterd-svc": ("native",)}
 for rel, want in cases.items():
     f = src / rel
     if not f.exists():
@@ -36,7 +39,7 @@ for rel, want in cases.items():
     db.ex("INSERT INTO files(project_id,name,size,sha256,created) VALUES(?,?,?,'',0)", pid, f.name, f.stat().st_size)
     names, cats = registry.initial_tools(pid, "What does this do?", S)
     check(f"categories for {rel}", all(c in cats for c in want), f"got {cats}, {len(names)} tools")
-    check(f"tool count for {rel} is small", len(names) <= 22, str(len(names)))
+    check(f"tool count for {rel} is small", len(names) <= 24, str(len(names)))
 
 names, cats = registry.initial_tools(pid, "Build me a standalone HTML tool that decodes this", S)
 check("build prompt adds build tools", "build" in cats and "browser_test" in names, str(cats))

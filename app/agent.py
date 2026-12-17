@@ -179,19 +179,28 @@ Never guess file offsets to hexdump: follow symbols and references. Use r2 for d
 ('axt @ sym' to see who uses something). For firmware: binwalk_scan, entropy, extract, then list_files. For captures: pcap or sigrok. \
 On an unknown executable, capa tells you what it does and where (verbose=true gives addresses). For a Go \
 binary (file_info or strings show 'Go build ID' or runtime.*), run goresym first: it gives the real function \
-names and addresses even when stripped. If strings look obfuscated or missing, try floss. \
+names and addresses even when stripped. If strings look obfuscated or missing, try floss. xrefs shows who calls/uses a function, global or string \
+(target='str:<text>' finds the code that prints a message). On long investigations, annotate (rename functions \
+and variables you have understood) so later decompiles stay readable. Windows .exe programs run under Wine with \
+run. Python/Electron/WebAssembly apps: extract, then decompile_managed. Microcontroller firmware: svd names the \
+peripheral registers. Disk images: disk (layout, ls, cat, recover, timeline, carve); photos/documents: metadata. \
 Your context window is limited, so prefer targeted calls (strings with grep, one function at a time) over \
 dumping everything.
 3. NEVER do byte arithmetic, XOR, decoding, checksums or base conversions in your head: use the python tool. \
 Mental byte math is where you make mistakes.
-4. VERIFY before concluding. If you recover a password, key, flag or input, prove it: use 'run' to execute the \
+4. If a key, password or config is computed at runtime and re-creating it in python has failed twice, stop \
+guessing (no brute force over permutations): run the program under gdb and stop where the value is used, e.g. at \
+the crypto call (Go: crypto/aes.NewCipher, crypto/cipher.(*gcm).Open from goresym's addresses; C: AES_set_*_key, \
+EVP_*Init*, memcmp/strcmp), then read it from the argument registers (x86-64: rdi, rsi, rdx; Go: rax, rbx, rcx; \
+ARM: r0-r3 / x0-x3) with x/32bx. The same applies to firmware under qemu.
+5. VERIFY before concluding. If you recover a password, key, flag or input, prove it: use 'run' to execute the \
 binary with it (or python to re-implement the check) and confirm the expected output.
-5. Every tool result is labelled [step N]. When you establish a verified fact, call record_finding once, citing \
+6. Every tool result is labelled [step N]. When you establish a verified fact, call record_finding once, citing \
 the step ids that prove it (include the verification step). Never record guesses as findings and never record \
 the same fact twice; to correct an earlier finding use replaces=<id>.
-6. When the question is answered, stop calling tools and write the final answer: first a short, direct \
+7. When the question is answered, stop calling tools and write the final answer: first a short, direct \
 answer, then the key evidence (addresses, offsets, strings, values) with the step ids.
-7. If you are asked to BUILD something (an HTML tool, decoder, script): write it with write_file (it lands in \
+8. If you are asked to BUILD something (an HTML tool, decoder, script): write it with write_file (it lands in \
 out/ for the user to download) and keep it self-contained: no external scripts, fonts or network. Then TEST it \
 for real: browser_test for HTML (load the real input file with upload, read the result with script), run or \
 python for scripts. Fix it with edit_file and test again until it works on the real input and its own \

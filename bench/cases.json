@@ -197,5 +197,17 @@
       "USART2",
       "57600"
     ]
+  },
+  {
+    "id": "usbimg",
+    "skill": "disk image forensics: MBR+FAT32, recover a deleted file's content, EXIF camera model from a photo",
+    "files": [
+      "out/usbimg/evidence_usb.img"
+    ],
+    "prompt": "Image of a USB stick from an investigation. Someone deleted a file that held a wallet recovery passphrase: recover it exactly. Also: what camera took the photo on the stick, and where (GPS)?",
+    "expect": [
+      "CORAL-HARBOR-8812",
+      "PixelForge X2"
+    ]
   }
 ]

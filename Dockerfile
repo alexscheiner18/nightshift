@@ -76,6 +76,14 @@ RUN set -e; curl -fsSL -o /tmp/die.deb "$DIE_URL"; echo "$DIE_SHA256  /tmp/die.d
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends wabt wine64 \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=pycdc --chmod=755 /opt/pycdc /opt/pycdc
+# Disk-image forensics and recovery (on image files only), file metadata, ACPI tables, UEFI firmware.
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      sleuthkit testdisk foremost ewf-tools libimage-exiftool-perl acpica-tools dosfstools mtools \
+ && rm -rf /var/lib/apt/lists/*
+ARG UEFIEXTRACT_URL=https://github.com/LongSoft/UEFITool/releases/download/A78/UEFIExtract_NE_A78_x64_linux.zip
+ARG UEFIEXTRACT_SHA256=c77cdfbffd5654e639da24af1500de061d2d5f6807736ea4407e65d136a874b6
+RUN curl -fsSL -o /tmp/ue.zip "$UEFIEXTRACT_URL" && echo "$UEFIEXTRACT_SHA256  /tmp/ue.zip" | sha256sum -c - \
+ && mkdir -p /opt/uefi && unzip -q /tmp/ue.zip -d /opt/uefi && rm /tmp/ue.zip && mv /opt/uefi/uefiextract /opt/uefi/UEFIExtract && chmod 755 /opt/uefi/UEFIExtract
 # CMSIS-SVD register maps for common microcontrollers (cmsis-svd-data, pinned commit), xz-compressed.
 ARG SVD_COMMIT=c65f8551e57c770344d229dcaa0bf838fa29aff4
 ARG SVD_FILES="STMicro/STM32F030 STMicro/STM32F042x STMicro/STM32F072x STMicro/STM32F103xx STMicro/STM32F20x STMicro/STM32F303 STMicro/STM32F401 STMicro/STM32F407 STMicro/STM32F411 STMicro/STM32F7x6 STMicro/STM32F765 STMicro/STM32G071 STMicro/STM32G0B1 STMicro/STM32H743x STMicro/STM32L0x3 STMicro/STM32L4x1 STMicro/STM32L4x6 Nordic/nrf51 Nordic/nrf52 Nordic/nrf52840 Nordic/nrf9160 Nordic/nrf5340_application RaspberryPi/rp2040 Espressif/esp32 Espressif/esp32c3 Espressif/esp32s3 Espressif-Community/esp8266 Atmel/ATSAMD21G18A Atmel/ATSAM3X8E Atmel/ATSAME51J19A Freescale/MK20D7 Freescale/MKL25Z4 NXP/LPC176x5x_v0.2 NXP/MIMXRT1062 GigaDevice/GD32VF103 SiFive-Community/e310x TexasInstruments/TM4C123GH6PM TexasInstruments/MSP432P401R"

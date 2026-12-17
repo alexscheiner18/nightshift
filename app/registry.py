@@ -30,13 +30,15 @@ CATEGORIES = {
     "build": ("Build deliverables: write files for the user and test HTML tools in a browser",
               ["write_file", "edit_file", "browser_test"]),
     "compare": ("Compare files or versions, match byte patterns", ["diff", "yara"]),
+    "forensics": ("Disk images (dd, E01): partitions, files incl. deleted, recovery, timelines, carving; file "
+                  "metadata (EXIF, GPS, documents)", ["disk", "metadata", "extract", "entropy"]),
 }
 
 # Exact repeats of these return the earlier result instead of running again (pure lookups).
 # Tools that change state or depend on files the model writes are never deduplicated.
 IDEMPOTENT = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "decompile",
               "decompile_managed", "read_symbol", "capa", "floss", "goresym", "demangle", "pcap", "sigrok",
-              "binwalk_scan", "get_output", "diff", "yara", "xrefs", "svd"}
+              "binwalk_scan", "get_output", "diff", "yara", "xrefs", "svd", "metadata"}
 
 RUN_TOOLS: dict[int, set] = {}      # run_id -> loaded tool names
 RUN_CALLS: dict[int, dict] = {}     # run_id -> {call key: step id}
@@ -76,6 +78,13 @@ def _sniff(p: Path) -> str:
         return "managed"
     if h[:4] in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x0a\x0d\x0d\x0a", b"\x4d\x3c\xb2\xa1"):
         return "pcap"
+    if n.endswith((".e01", ".ex01", ".dd", ".img", ".raw", ".vhd", ".vmdk", ".001", ".iso")) or h[510:512] == b"\x55\xaa" \
+            and (h[0x1be + 4] or h[0x1ce + 4] or b"EFI PART" in h or b"FAT" in h[0x36:0x5a] or b"NTFS" in h[3:8]):
+        return "disk"
+    if h[:8] == b"EVF\x09\x0d\x0a\xff\x00":
+        return "disk"
+    if n.endswith((".jpg", ".jpeg", ".heic", ".png", ".tif", ".pdf", ".docx", ".mp4", ".mov")):
+        return "media"
     if n.endswith((".sr", ".vcd", ".csv")) or "logic" in n or "capture" in n or "uart" in n:
         return "logic"
     if n.endswith((".html", ".htm", ".js")):
@@ -113,6 +122,8 @@ PROMPT_HINTS = [
      r"javascript|\bjs\b|wasm|webassembly", "managed"),
     (r"\bgo\b|golang", "go"),
     (r"compare|diff|version|patch(ed)?\b|changed", "compare"),
+    (r"disk image|\bimage of|forensic|deleted|recover|partition|usb stick|hard drive|\bssd\b|sd card|e01|timeline|"
+     r"exif|gps|metadata|photo", "forensics"),
 ]
 
 
@@ -127,7 +138,8 @@ def initial_tools(pid: int, prompt: str, schemas) -> tuple[set, list[str]]:
             cats.add("managed")
         cats |= {"elf": {"native"}, "pe": {"native"}, "macho": {"native"}, "go": {"go", "native"},
                  "managed": {"managed"}, "java": {"managed"}, "pcap": {"captures"}, "logic": {"captures"},
-                 "archive": {"firmware"}, "web": {"build"}, "blob": {"firmware", "captures"}}.get(kind, set())
+                 "archive": {"firmware"}, "web": {"build"}, "blob": {"firmware", "captures"},
+                 "disk": {"forensics"}, "media": {"forensics"}}.get(kind, set())
     for rx, c in PROMPT_HINTS:
         if re.search(rx, prompt or "", re.I):
             cats.add(c)
