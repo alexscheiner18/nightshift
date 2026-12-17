@@ -120,6 +120,110 @@ def _die(p: Path, work) -> list[str]:
     return out
 
 
+RT_NAMES = {1: "CURSOR", 2: "BITMAP", 3: "ICON", 4: "MENU", 5: "DIALOG", 6: "STRING", 7: "FONTDIR", 8: "FONT",
+            9: "ACCELERATOR", 10: "RCDATA", 11: "MESSAGETABLE", 12: "GROUP_CURSOR", 14: "GROUP_ICON",
+            16: "VERSION", 17: "DLGINCLUDE", 19: "PLUGPLAY", 20: "VXD", 21: "ANICURSOR", 22: "ANIICON",
+            23: "HTML", 24: "MANIFEST"}
+
+
+def _pe_resources(pe):
+    """Yield (type, name, lang, data) for every resource leaf."""
+    if not hasattr(pe, "DIRECTORY_ENTRY_RESOURCE"):
+        return
+    for t in pe.DIRECTORY_ENTRY_RESOURCE.entries:
+        tn = str(t.name) if t.name else RT_NAMES.get(t.id, str(t.id))
+        for n in getattr(t.directory, "entries", []):
+            nn = str(n.name) if n.name else str(n.id)
+            for l in getattr(n.directory, "entries", []):
+                d = l.data.struct
+                try:
+                    data = pe.get_data(d.OffsetToData, d.Size)
+                except Exception:
+                    data = b""
+                yield tn, nn, l.id, data
+
+
+def _pe_summary(p: Path) -> str:
+    import datetime
+    import pefile
+    try:
+        pe = pefile.PE(str(p), fast_load=False)
+    except Exception as e:
+        return f"(pefile could not parse it: {e})"
+    L = []
+    fh, oh = pe.FILE_HEADER, pe.OPTIONAL_HEADER
+    ts = fh.TimeDateStamp
+    try:
+        when = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (OverflowError, OSError, ValueError):
+        when = "invalid"
+    L.append(f"machine 0x{fh.Machine:x}  timestamp {ts} ({when})  subsystem {oh.Subsystem}  "
+             f"image base 0x{oh.ImageBase:x}  entry RVA 0x{oh.AddressOfEntryPoint:x}  "
+             f"{'DLL' if fh.Characteristics & 0x2000 else 'EXE'}")
+    try:
+        L.append(f"imphash {pe.get_imphash()}")
+    except Exception:
+        pass
+    flags = []
+    dc = oh.DllCharacteristics
+    for bit, name in ((0x40, "ASLR"), (0x100, "DEP"), (0x4000, "CFG"), (0x400, "no SEH")):
+        if dc & bit:
+            flags.append(name)
+    if flags:
+        L.append("protections: " + ", ".join(flags))
+    L.append("sections (name, virtual address, raw size, entropy, flags):")
+    for sec in pe.sections:
+        nm = sec.Name.rstrip(b"\0").decode(errors="replace")
+        c = sec.Characteristics
+        fl = ("R" if c & 0x40000000 else "-") + ("W" if c & 0x80000000 else "-") + ("X" if c & 0x20000000 else "-")
+        L.append(f"  {nm:<9} 0x{sec.VirtualAddress:08x} {sec.SizeOfRawData:>9} {sec.get_entropy():5.2f} {fl}"
+                 + ("  <- high entropy: packed/encrypted?" if sec.get_entropy() > 7.2 and sec.SizeOfRawData > 4096 else ""))
+    ov = pe.get_overlay_data_start_offset()
+    if ov:
+        L.append(f"overlay: {p.stat().st_size - ov} bytes appended at file offset 0x{ov:x} (installers, configs, archives often live here)")
+    if getattr(pe, "RICH_HEADER", None):
+        L.append(f"rich header: {len(pe.RICH_HEADER.values) // 2} build-tool entries (MSVC toolchain fingerprint)")
+    if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+        L.append(f"imports ({len(pe.DIRECTORY_ENTRY_IMPORT)} DLLs):")
+        for imp in pe.DIRECTORY_ENTRY_IMPORT[:40]:
+            names = [(i.name or f"#{i.ordinal}".encode()).decode(errors="replace") for i in imp.imports]
+            L.append(f"  {imp.dll.decode(errors='replace')}: " + ", ".join(names[:25]) + (f" (+{len(names) - 25})" if len(names) > 25 else ""))
+    if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
+        ex = [(e.name or b"").decode(errors="replace") or f"#{e.ordinal}" for e in pe.DIRECTORY_ENTRY_EXPORT.symbols]
+        L.append(f"exports ({len(ex)}): " + ", ".join(ex[:40]) + (" ..." if len(ex) > 40 else ""))
+    if hasattr(pe, "DIRECTORY_ENTRY_TLS"):
+        try:
+            cb = pe.DIRECTORY_ENTRY_TLS.struct.AddressOfCallBacks
+            L.append(f"TLS callbacks table at 0x{cb:x} (code that runs before the entry point: check it)" if cb else "TLS directory present")
+        except Exception:
+            pass
+    sec_dir = oh.DATA_DIRECTORY[4] if len(oh.DATA_DIRECTORY) > 4 else None
+    if sec_dir is not None and sec_dir.Size:
+        L.append(f"Authenticode signature present ({sec_dir.Size} bytes)")
+    if hasattr(pe, "DIRECTORY_ENTRY_DEBUG"):
+        for dbg in pe.DIRECTORY_ENTRY_DEBUG:
+            e = getattr(dbg, "entry", None)
+            pdb = getattr(e, "PdbFileName", None) if e else None
+            if pdb:
+                L.append(f"PDB path: {pdb.rstrip(b'\0').decode(errors='replace')}")
+    if hasattr(pe, "FileInfo"):
+        for fi in pe.FileInfo or []:
+            for entry in fi:
+                for st in getattr(entry, "StringTable", []):
+                    vals = {k.decode(errors="replace"): v.decode(errors="replace") for k, v in st.entries.items() if v}
+                    if vals:
+                        L.append("version info: " + "; ".join(f"{k}={v}" for k, v in list(vals.items())[:10]))
+    res = list(_pe_resources(pe))
+    if res:
+        L.append(f"resources ({len(res)}; extract method=resources saves them):")
+        for tn, nn, lang, data in res[:30]:
+            L.append(f"  {tn}/{nn} lang {lang}: {len(data)} bytes" + (f"  starts {data[:16].hex(' ')}" if tn in ("RCDATA", "HTML") or not tn.isupper() else ""))
+        if len(res) > 30:
+            L.append(f"  [+{len(res) - 30} more]")
+    pe.close()
+    return "\n".join(L)
+
+
 def _hints(ft: str, die: list[str], info: str, p: Path) -> list[str]:
     t = (ft + "\n" + "\n".join(die) + "\n" + info).lower()
     try:
@@ -144,6 +248,9 @@ def _hints(ft: str, die: list[str], info: str, p: Path) -> list[str]:
         h.append("Java/Android: decompile_managed (Java source)")
     if "electron" in t or p.suffix.lower() == ".asar" or b"electron.asar" in head:
         h.append("Electron app: the JavaScript lives in app.asar; extract it")
+    if head[:2] == b"MZ" and ".net" not in t:
+        h.append("Windows PE: imports/sections/resources are above; extract method=resources saves resources and "
+                 "the overlay; decompile for the code")
     if "webassembly" in t or head[:4] == b"\0asm":
         h.append("WebAssembly module: decompile_managed decompiles it")
     if ("elf" in t or "pe32" in t or "mach-o" in t) and not h:
@@ -168,6 +275,13 @@ def t_file_info(pid, a, out, work):
             lines.append("--- linked libraries ---\n" + libs)
     else:
         info = ""
+    try:
+        with open(p, "rb") as fh:
+            is_pe = fh.read(2) == b"MZ"
+    except OSError:
+        is_pe = False
+    if is_pe:
+        lines.append("--- PE structure (pefile) ---\n" + _pe_summary(p))
     die = _die(p, work)
     if die:
         lines.append("--- Detect It Easy (compiler, packer, protector, format) ---\n" + "\n".join(die))
@@ -528,9 +642,18 @@ def _fix_data_sizes(p: Path, section: str, header: str, a: dict) -> str:
     return "\n".join(out)
 
 
+def _annots(key: str) -> list:
+    f = GHIDRA_CACHE / f"{key}.annot.json"
+    try:
+        return json.loads(f.read_text()) if f.exists() else []
+    except ValueError:
+        return []
+
+
 def _decompile_at(p: Path, key: str, gproj: Path, addr: str, work) -> str:
     """Decompile the function at/containing an address, creating it if analysis missed it."""
-    cached = GHIDRA_CACHE / f"{key}.{addr.lower()}.c"
+    ver = len(_annots(key))
+    cached = GHIDRA_CACHE / f"{key}.{addr.lower()}{f'.a{ver}' if ver else ''}.c"
     if not cached.exists():
         if not (gproj / "p.gpr").exists():
             raise ToolError("the Ghidra project for this file is gone; call decompile without function "
@@ -588,6 +711,21 @@ def t_decompile(pid, a, out, work):
     sections = re.split(r"(?m)^(?=// ==== FUNCTION )", text)
     header, funcs = sections[0], sections[1:]
     want = (a.get("function") or "").strip()
+    ann = _annots(key)
+    renames = {}
+    for x in ann:
+        for old, new in x.get("renames", []):
+            renames = {k: (new if v == old else v) for k, v in renames.items()}
+            renames[old] = new
+    if renames:  # apply the model's renames to the function index
+        def ren(sec):
+            h, _, rest = sec.partition("\n")
+            m = re.match(r"// ==== FUNCTION (\S+)( .*)", h)
+            if m and m.group(1) in renames:
+                h = f"// ==== FUNCTION {renames[m.group(1)]}{m.group(2)}"
+            return h + "\n" + rest
+        funcs = [ren(x) for x in funcs]
+        note += f"({len(ann)} annotation(s) applied; renamed functions show their new names)\n"
     if not want:
         idx = [s.splitlines()[0].replace("// ==== FUNCTION ", "").replace(" ====", "")
                for s in funcs if " thunk" not in s.splitlines()[0]]
@@ -597,6 +735,10 @@ def t_decompile(pid, a, out, work):
         tip = ""
         if any(i.startswith("main ") for i in named):
             tip = "main was identified (for a stripped binary: via the entry point). "
+        if not idx and proc:
+            tip = ("No functions found automatically in this raw image. For Cortex-M firmware the image starts with "
+                   "the vector table: word 0 is the initial stack pointer, word 1 the reset handler (odd = Thumb; "
+                   "decompile that address minus 1), then the exception/IRQ handlers. hexdump the first 64 bytes. ")
         return (note + header.strip() + f"\n{len(idx)} functions (name @ address size): named ones first, "
                 f"then unnamed FUN_ ones largest first. {tip}Call decompile again with "
                 "function=<name or address>.\n" + "\n".join(named + anon))
@@ -613,6 +755,17 @@ def t_decompile(pid, a, out, work):
             break
         if want.lower() in name:
             hits.append(s)
+    if ann and hits:
+        # annotated program: decompile fresh from the saved Ghidra project so names, types and comments show
+        fresh = []
+        for s_ in hits[:5]:
+            m = re.match(r"// ==== FUNCTION (\S+) @ 0x(\S+)", s_.splitlines()[0])
+            if m:
+                try:
+                    fresh.append(_decompile_at(p, key, gproj, m.group(2).lower().lstrip("0") or "0", work))
+                except ToolError:
+                    fresh.append(s_)
+        hits = fresh or hits
     if not hits and re.fullmatch(r"(0x)?[0-9a-fA-F]{3,16}|(fcn|sub|fun)[._][0-9a-fA-F]+", want, re.I):
         addr = re.sub(r"^(0x|fcn[._]|sub[._]|fun[._])", "", want, flags=re.I).lstrip("0") or "0"
         hits = [_decompile_at(p, key, gproj, addr, work)]
@@ -649,7 +802,7 @@ def t_xrefs(pid, a, out, work):
     if not (gproj / "p.gpr").exists() or not (GHIDRA_CACHE / f"{key}.c").exists():
         t_decompile(pid, {k: a[k] for k in ("path", "processor", "base_address") if a.get(k)}, out, work)
         note = "(ran Ghidra analysis first; later calls are fast)\n"
-    ck = hashlib.sha256(f"{mode}|{target}|{depth}".encode() + (Path(GHIDRA_SCRIPTS) / "Xrefs.java").read_bytes()).hexdigest()[:16]
+    ck = hashlib.sha256(f"{mode}|{target}|{depth}|{len(_annots(key))}".encode() + (Path(GHIDRA_SCRIPTS) / "Xrefs.java").read_bytes()).hexdigest()[:16]
     cached = GHIDRA_CACHE / f"{key}.xrefs.{ck}.txt"
     if not cached.exists():
         tmp = Path(str(cached) + ".tmp")
@@ -665,6 +818,272 @@ def t_xrefs(pid, a, out, work):
     if text.startswith("NOTFOUND "):
         raise ToolError(text[9:].strip() + ". Call decompile without function to list function names.")
     return note + _page(text, a, 16000)
+
+
+ANNOT_ACTIONS = ("rename_function", "rename_global", "rename_variable", "comment", "set_signature", "set_type")
+
+
+def t_annotate(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    action = (a.get("action") or "").strip()
+    if action not in ANNOT_ACTIONS:
+        raise ToolError("action must be one of " + ", ".join(ANNOT_ACTIONS))
+    target = str(a.get("target") or "").strip()
+    value = str(a.get("value") or "").strip()
+    func = str(a.get("function") or "").strip()
+    if not target or (not value and action != "comment"):
+        raise ToolError("give target (function/variable name or address) and value (new name, comment, prototype or type)")
+    if action.startswith("rename") and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}", value):
+        raise ToolError("a new name must be a C identifier (letters, digits, _)")
+    key, gproj = _gkey(p, a)
+    if not (gproj / "p.gpr").exists() or not (GHIDRA_CACHE / f"{key}.c").exists():
+        t_decompile(pid, {k: a[k] for k in ("path", "processor", "base_address") if a.get(k)}, out, work)
+    tmp = work / "annot.out"
+    cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless"), str(gproj), "p", "-process", p.name,
+           "-noanalysis", "-scriptPath", GHIDRA_SCRIPTS, "-postScript", "Annotate.java", str(tmp), action, target,
+           value] + ([func] if func else [])
+    rc, o, e = run(cmd, timeout=600, allow_fail=True, cwd=str(work))
+    res = tmp.read_text(errors="replace") if tmp.exists() else ""
+    if not res.strip():
+        raise ToolError(f"Ghidra annotate failed (exit {rc}):\n" + "\n".join((o + e).splitlines()[-15:]))
+    if res.startswith("ERROR"):
+        raise ToolError(res[6:].strip())
+    renames = [l.split()[1:3] for l in res.splitlines() if l.startswith("RENAME ") and len(l.split()) >= 3]
+    ann = _annots(key)
+    ann.append({"action": action, "target": target, "value": value, "function": func, "renames": renames})
+    (GHIDRA_CACHE / f"{key}.annot.json").write_text(json.dumps(ann))
+    msg = "\n".join(l for l in res.splitlines() if not l.startswith("RENAME "))
+    return msg + f"\n(saved in this file's Ghidra project: {len(ann)} annotation(s); decompile and xrefs now show them)"
+
+
+SVD_DIR = Path("/opt/svd")
+SVD_CACHE = Path("/jobs/svd")
+CORTEX_M_CORE = [  # always-present Arm Cortex-M system peripherals (often missing from vendor SVDs)
+    {"name": "SysTick", "base": 0xE000E010, "size": 0x10, "desc": "Cortex-M system timer",
+     "regs": [["CTRL", 0, 32, "control/status", []], ["LOAD", 4, 32, "reload value", []], ["VAL", 8, 32, "current value", []],
+              ["CALIB", 12, 32, "calibration", []]]},
+    {"name": "NVIC", "base": 0xE000E100, "size": 0x400, "desc": "Cortex-M interrupt controller",
+     "regs": [[f"ISER{i}", i * 4, 32, "interrupt set-enable", []] for i in range(8)] +
+             [[f"ICER{i}", 0x80 + i * 4, 32, "interrupt clear-enable", []] for i in range(8)]},
+    {"name": "SCB", "base": 0xE000ED00, "size": 0x90, "desc": "Cortex-M system control block",
+     "regs": [["CPUID", 0, 32, "CPU id", []], ["ICSR", 4, 32, "interrupt control/state", []], ["VTOR", 8, 32, "vector table offset", []],
+              ["AIRCR", 0xC, 32, "app interrupt/reset control (write 0x05FA0004 = reset)", []], ["SCR", 0x10, 32, "system control", []],
+              ["CCR", 0x14, 32, "configuration/control", []], ["SHCSR", 0x24, 32, "handler control/state", []],
+              ["CPACR", 0x88, 32, "coprocessor (FPU) access", []]]},
+]
+
+
+def _svd_chips() -> dict:
+    return {f.name.removesuffix(".svd.xz"): f for f in sorted(SVD_DIR.glob("*.svd.xz"))} if SVD_DIR.exists() else {}
+
+
+def _svd_parse(xml: bytes) -> dict:
+    """Minimal CMSIS-SVD parser: peripherals (derivedFrom), registers, clusters, dim arrays, fields."""
+    from defusedxml import ElementTree as ET
+    root = ET.fromstring(xml)
+
+    def num(t, d=0):
+        if t is None or t.text is None:
+            return d
+        x = t.text.strip().lower().replace("#", "0b")
+        try:
+            return int(x, 0)
+        except ValueError:
+            try:
+                return int(x, 16)
+            except ValueError:
+                return d
+
+    def txt(e, tag):
+        t = e.find(tag)
+        return " ".join((t.text or "").split()) if t is not None and t.text else ""
+
+    def dims(e, name, off):
+        n = num(e.find("dim"), 0)
+        if not n:
+            return [(name, off)]
+        inc = num(e.find("dimIncrement"), 4)
+        idx = txt(e, "dimIndex")
+        labels = idx.split(",") if "," in idx else [str(i) for i in range(n)]
+        if "-" in idx and "," not in idx:
+            a, b = idx.split("-")
+            labels = [str(i) for i in range(int(a), int(b) + 1)] if a.isdigit() else labels
+        return [(name.replace("[%s]", l).replace("%s", l), off + i * inc) for i, l in enumerate(labels[:64])]
+
+    def fields(r):
+        out = []
+        for f in r.iter("field"):
+            nm = txt(f, "name")
+            if f.find("bitOffset") is not None:
+                lo, w = num(f.find("bitOffset")), num(f.find("bitWidth"), 1)
+            elif f.find("lsb") is not None:
+                lo, w = num(f.find("lsb")), num(f.find("msb")) - num(f.find("lsb")) + 1
+            else:
+                br = txt(f, "bitRange").strip("[]")
+                hi, _, lo_s = br.partition(":")
+                lo = int(lo_s or 0)
+                w = int(hi or 0) - lo + 1
+            out.append([nm, lo, w])
+        return out[:40]
+
+    def regs(container, base_off=0, prefix=""):
+        out = []
+        for ch in container:
+            if ch.tag == "register":
+                for nm, off in dims(ch, txt(ch, "name"), base_off + num(ch.find("addressOffset"))):
+                    out.append([prefix + nm, off, num(ch.find("size"), 32), txt(ch, "description")[:90], fields(ch)])
+            elif ch.tag == "cluster":
+                for nm, off in dims(ch, txt(ch, "name"), base_off + num(ch.find("addressOffset"))):
+                    out += regs(ch, off, prefix + nm + ".")
+        return out
+    periph, by = [], {}
+    for p_ in root.iter("peripheral"):
+        name = txt(p_, "name")
+        base = num(p_.find("baseAddress"))
+        ab = p_.find("addressBlock")
+        size = num(ab.find("size"), 0x400) if ab is not None else 0x400
+        rs = p_.find("registers")
+        d = {"name": name, "base": base, "size": size, "desc": txt(p_, "description")[:90],
+             "regs": regs(rs) if rs is not None else [], "from": p_.get("derivedFrom")}
+        periph.append(d)
+        by[name] = d
+    for d in periph:
+        if d["from"] and d["from"] in by:
+            src = by[d["from"]]
+            if not d["regs"]:
+                d["regs"] = src["regs"]
+            if d["size"] == 0x400 and src["size"]:
+                d["size"] = src["size"]
+            d["desc"] = d["desc"] or src["desc"]
+    cpu = root.find("cpu")
+    return {"device": txt(root, "name"), "cpu": txt(cpu, "name") if cpu is not None else "", "peripherals": periph}
+
+
+def _svd_load(pid, a) -> dict:
+    import lzma
+    if a.get("svd"):
+        raw = resolve(pid, a["svd"]).read_bytes()
+        label = a["svd"]
+    else:
+        chips = _svd_chips()
+        want = (a.get("chip") or "").strip().lower()
+        if not want:
+            raise ToolError("give chip (e.g. STM32F103, nrf52840, rp2040, esp32) or svd=<a .svd file in the project>. "
+                            "Bundled: " + ", ".join(chips))
+        hit = [k for k in chips if k.lower() == want] or [k for k in chips if want in k.lower()] or \
+              [k for k in chips if k.lower().rstrip("x") in want or want.startswith(k.lower().rstrip("xx_"))]
+        if not hit:
+            raise ToolError(f"no bundled SVD matches '{a['chip']}'. Bundled: {', '.join(chips)}. Or upload the "
+                            "vendor .svd file and pass svd=<path>.")
+        raw = lzma.decompress(chips[hit[0]].read_bytes())
+        label = hit[0]
+    key = hashlib.sha256(raw).hexdigest()[:20]
+    cf = SVD_CACHE / f"{key}.json"
+    if cf.exists():
+        d = json.loads(cf.read_text())
+    else:
+        try:
+            d = _svd_parse(raw)
+        except Exception as e:
+            raise ToolError(f"could not parse the SVD: {e}")
+        SVD_CACHE.mkdir(parents=True, exist_ok=True)
+        cf.write_text(json.dumps(d))
+    d["label"] = label
+    if not d["cpu"] or d["cpu"].upper().startswith("CM"):
+        names = {x["name"] for x in d["peripherals"]}
+        d["peripherals"] += [c for c in CORTEX_M_CORE if c["name"] not in names]
+    return d
+
+
+def _svd_where(d, addr: int):
+    for pe in d["peripherals"]:
+        if pe["base"] <= addr < pe["base"] + max(pe["size"], 4):
+            off = addr - pe["base"]
+            for r in pe["regs"]:
+                if r[1] <= off < r[1] + max(r[2] // 8, 1):
+                    return pe, r
+            return pe, None
+    return None, None
+
+
+def t_svd(pid, a, out, work):
+    mode = (a.get("mode") or "lookup").strip()
+    if mode == "chips":
+        return "Bundled SVD register maps: " + ", ".join(_svd_chips()) + "\n(or upload a vendor .svd and pass svd=<path>)"
+    d = _svd_load(pid, a)
+    head = f"{d['label']}: device {d['device']} cpu {d['cpu'] or '?'}, {len(d['peripherals'])} peripherals\n"
+    if mode == "peripherals":
+        rows = sorted(d["peripherals"], key=lambda x: x["base"])
+        g = (a.get("grep") or "").lower()
+        rows = [x for x in rows if not g or g in x["name"].lower() or g in x["desc"].lower()]
+        return head + "name  base  size  registers  description\n" + "\n".join(
+            f"{x['name']:<14} 0x{x['base']:08x} 0x{x['size']:<6x} {len(x['regs']):>3}  {x['desc']}" for x in rows[:400])
+    if mode == "lookup":
+        items = a.get("addresses") or []
+        if isinstance(items, str):
+            items = re.split(r"[,\s]+", items)
+        L = []
+        for it in [str(x).strip() for x in items if str(x).strip()][:80]:
+            if "." in it and not re.fullmatch(r"(0x)?[0-9a-fA-F]+", it):  # NAME.REG -> address
+                pn, _, rn = it.partition(".")
+                pe = next((x for x in d["peripherals"] if x["name"].lower() == pn.lower()), None)
+                r = next((r for r in (pe or {}).get("regs", []) if r[0].lower() == rn.lower()), None) if pe else None
+                L.append(f"{it} = 0x{pe['base'] + r[1]:08x} ({r[3]})" if r else f"{it}: not found")
+                continue
+            try:
+                v = int(it, 16) if not it.lower().startswith("0x") else int(it, 0)
+            except ValueError:
+                L.append(f"{it}: not an address")
+                continue
+            pe, r = _svd_where(d, v)
+            if not pe:
+                L.append(f"0x{v:08x}: not a peripheral register in {d['label']}")
+            elif not r:
+                L.append(f"0x{v:08x}: {pe['name']} + 0x{v - pe['base']:x} ({pe['desc']}), no register at that offset")
+            else:
+                fl = " ".join(f"{f[0]}[{f[1]}{':' + str(f[1] + f[2] - 1) if f[2] > 1 else ''}]" for f in r[4][:24])
+                L.append(f"0x{v:08x} = {pe['name']}.{r[0]} ({r[3]}){'  fields: ' + fl if fl else ''}")
+        return head + "\n".join(L or ["give addresses=[...] (hex) or names like RCC.CR"])
+    if mode == "scan":
+        p = resolve(pid, a["path"])
+        lb = a.get("base_address")
+        try:
+            lbase = int(str(lb), 0) if lb else None
+        except ValueError:
+            lbase = None
+        data = p.read_bytes()[:64 << 20]
+        import struct
+        hits = {}
+        for off in range(0, len(data) - 3, 4):
+            v = struct.unpack_from("<I", data, off)[0]
+            if v < 0x20000000 and v >= 0x0:
+                continue
+            pe, r = _svd_where(d, v)
+            if pe:
+                k = (pe["name"], ("(base) " if v == pe["base"] else "") + (r[0] if r else f"+0x{v - pe['base']:x}"))
+                h = hits.setdefault(k, [0, []])
+                h[0] += 1
+                if len(h[1]) < 4:
+                    h[1].append(f"0x{off:x}" + (f"=0x{lbase + off:x}" if lbase is not None else ""))
+        if not hits:
+            return head + "no 32-bit words in this file point at this chip's peripherals (wrong chip, or the code builds addresses differently)"
+        per = {}
+        for (pn, rn), (c, _) in hits.items():
+            per[pn] = per.get(pn, 0) + c
+        L = [head + f"32-bit constants in {a['path']} that point at peripheral registers (literal pools / tables). "
+             "Peripherals by number of references:"]
+        L += [f"  {pn:<14} {c}" for pn, c in sorted(per.items(), key=lambda x: -x[1])[:40]]
+        L.append("Registers (peripheral.register  count  first file offsets" + ("=addresses" if lbase is not None else
+                 "; pass base_address to also see load addresses") + "):")
+        for (pn, rn), (c, offs) in sorted(hits.items(), key=lambda x: -x[1][0])[:80]:
+            L.append(f"  {pn}.{rn:<18} {c:>3}  {' '.join(offs)}")
+        L.append("Compiled code usually loads a peripheral's BASE address and writes registers at offsets from it "
+                 "(str r1,[r3,#0x8]), so '(base)' entries mean that peripheral is used; decompile (processor e.g. "
+                 "ARM:LE:32:Cortex, base_address 0x08000000 for STM32 flash) to see the offsets, then lookup base+offset "
+                 "to name the register and its fields. Not every base appears here: some are computed (e.g. base of "
+                 "another peripheral + 0x800).")
+        return "\n".join(L)
+    raise ToolError("mode must be lookup, peripherals, scan or chips")
 
 
 # ---------------------------------------------------------------- firmware / archives
@@ -683,8 +1102,15 @@ def t_extract(pid, a, out, work):
 
     if method == "auto":
         low = ft.lower()
+        with open(p, "rb") as fh:
+            head = fh.read(16)
+        big = p.read_bytes() if p.stat().st_size <= 300 << 20 else b""
         if p.suffix.lower() == ".apk" or "android package" in low:
             method = "apktool"
+        elif b"MEI\x0c\x0b\x0a\x0b\x0e" in big[-(64 << 10):] or b"pyi-runtime-tmpdir" in big or b"_MEIPASS" in big:
+            method = "pyinstaller"
+        elif p.suffix.lower() == ".asar" or (head[:4] == b"\x04\0\0\0" and b'{"files":' in head + big[16:64]):
+            method = "asar"
         elif "upx" in sh(["upx", "-t", str(p)], timeout=30, allow_fail=True).lower() and \
                 run(["upx", "-t", str(p)], timeout=30, allow_fail=True)[0] == 0:
             method = "upx"
@@ -704,6 +1130,10 @@ def t_extract(pid, a, out, work):
             method = "7z"
         elif "lz4" in low:
             method = "lz4"
+        elif head[:2] == b"MZ":
+            # installers / self-extracting archives open with 7z; plain programs: their resources
+            method = "7z" if run(["7z", "l", str(p)], timeout=60, allow_fail=True)[0] == 0 and \
+                "Type = PE" not in sh(["7z", "l", str(p)], timeout=60, allow_fail=True) else "resources"
         else:
             method = "binwalk"
     log.append(f"type: {ft}\nmethod: {method}")
@@ -712,6 +1142,32 @@ def t_extract(pid, a, out, work):
         rc, o, e = run(["apktool", "d", "-f", "-o", str(dest / "apktool"), str(p)], timeout=600, allow_fail=True)
         log.append((o + e)[-2000:])
         run(["7z", "x", "-y", f"-o{dest / 'raw'}", str(p)], timeout=600, allow_fail=True)
+    elif method == "pyinstaller":
+        rc, o, e = run(["/venv/bin/pyinstxtractor-ng", str(p)], timeout=600, allow_fail=True, cwd=str(dest))
+        log.append("\n".join(l for l in (o + e).splitlines() if "Extracting" not in l)[-2500:])
+        log.append("next: decompile_managed on the extracted folder (or one .pyc) gives Python source; the "
+                   "entry-point script is the .pyc at the top of the folder (not pyi_rth_*/pyiboot*)")
+    elif method == "asar":
+        log.append(_asar_extract(p, dest / "app"))
+        log.append("next: decompile_managed on extracted/.../app (beautified JavaScript, node_modules hidden), "
+                   "or on a single .js file")
+    elif method == "resources":
+        import pefile
+        pe = pefile.PE(str(p))
+        n = 0
+        for tn, nn, lang, data in _pe_resources(pe):
+            ext = {"MANIFEST": ".xml", "HTML": ".html", "ICON": ".ico.raw", "BITMAP": ".bmp.raw", "VERSION": ".bin",
+                   "STRING": ".strtab"}.get(tn, ".bin")
+            to = dest / tn / f"{nn}_{lang}{ext}"
+            to.parent.mkdir(parents=True, exist_ok=True)
+            to.write_bytes(data)
+            n += 1
+        ov = pe.get_overlay_data_start_offset()
+        if ov:
+            (dest / "overlay.bin").write_bytes(p.read_bytes()[ov:])
+            log.append(f"overlay ({p.stat().st_size - ov} bytes from 0x{ov:x}) saved as overlay.bin")
+        pe.close()
+        log.append(f"saved {n} resources (type/name_lang)")
     elif method == "upx":
         rc, o, e = run(["upx", "-d", "-o", str(dest / p.name), str(p)], timeout=300, allow_fail=True)
         log.append((o + e)[-1500:])
@@ -865,6 +1321,54 @@ def _fdt_summary(data: bytes) -> str:
 
 
 # ---------------------------------------------------------------- compare / signatures
+
+def _asar_extract(p: Path, dest: Path) -> str:
+    """Electron .asar: 16-byte pickle header, JSON file table, then file data. Unpacked files
+    (stored in app.asar.unpacked next to it) are copied if present."""
+    import struct
+    data = p.read_bytes()
+    hsize = struct.unpack("<I", data[4:8])[0]
+    jlen = struct.unpack("<I", data[12:16])[0]
+    table = json.loads(data[16:16 + jlen].decode("utf-8", "replace"))
+    base = 8 + hsize
+    unpacked = p.with_name(p.name + ".unpacked")
+    count, skipped = 0, 0
+
+    def walk(node, rel: Path):
+        nonlocal count, skipped
+        for name, ent in node.get("files", {}).items():
+            if "/" in name or name in ("..", ".") or "\\" in name:
+                skipped += 1
+                continue
+            r = rel / name
+            if "files" in ent:
+                walk(ent, r)
+                continue
+            to = dest / r
+            to.parent.mkdir(parents=True, exist_ok=True)
+            if ent.get("unpacked"):
+                src = unpacked / r
+                if src.is_file():
+                    shutil.copy(src, to)
+                    count += 1
+                continue
+            if "link" in ent:
+                skipped += 1
+                continue
+            off, size = int(ent.get("offset", 0)), int(ent.get("size", 0))
+            to.write_bytes(data[base + off: base + off + size])
+            count += 1
+    walk(table, Path("."))
+    pkg = dest / "package.json"
+    info = ""
+    if pkg.exists():
+        try:
+            j = json.loads(pkg.read_text(errors="replace"))
+            info = f"package.json: name={j.get('name')} version={j.get('version')} main={j.get('main')}"
+        except ValueError:
+            pass
+    return f"asar: {count} files extracted" + (f", {skipped} links/odd names skipped" if skipped else "") + ("\n" + info if info else "")
+
 
 def t_diff(pid, a, out, work):
     pa, pb = resolve(pid, a["path_a"]), resolve(pid, a["path_b"])
@@ -1068,6 +1572,83 @@ def t_python(pid, a, out, work):
     return res.strip() or "(no output; use print())"
 
 
+WINE_PREFIX = Path("/jobs/wine/prefix-v1")
+WINESERVER = "/usr/lib/x86_64-linux-gnu/wine/wineserver"
+WINE_REGS = ("system.reg", "user.reg", "userdef.reg")
+
+
+def _wine_env(work: Path, trace: bool) -> dict:
+    return {"PATH": "/usr/bin:/bin", "HOME": "/jobs/home", "WINEPREFIX": str(WINE_PREFIX),
+            "WINEDEBUG": "+loaddll,+process,+file,+reg" if trace else "-all",
+            "WINEDLLOVERRIDES": "mscoree,mshtml=;winedbg.exe=d", "XDG_RUNTIME_DIR": str(work),
+            "WINEARCH": "win64"}
+
+
+def _run_wine(pid, p: Path, a: dict, work: Path) -> str:
+    """Windows PE under Wine: one shared prefix (created on first use); its registry is restored after
+    every run so programs cannot leave changes behind; leftover Wine processes are killed."""
+    import fcntl
+    (Path("/jobs/home")).mkdir(parents=True, exist_ok=True)
+    WINE_PREFIX.parent.mkdir(parents=True, exist_ok=True)
+    trace = bool(a.get("trace"))
+    env = _wine_env(work, trace)
+    note = ""
+    with open(WINE_PREFIX.parent / "lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if not (WINE_PREFIX / "system.reg").exists() or not (WINE_PREFIX / ".clean").exists():
+            shutil.rmtree(WINE_PREFIX, ignore_errors=True)
+            run(["wine64", "wineboot", "-i"], timeout=180, cwd=str(work), env=dict(env, WINEDEBUG="-all"), allow_fail=True)
+            run([WINESERVER, "-w"], timeout=60, env=env, allow_fail=True)
+            snap = WINE_PREFIX / ".clean"
+            snap.mkdir(exist_ok=True)
+            for r in WINE_REGS:
+                if (WINE_PREFIX / r).exists():
+                    shutil.copy(WINE_PREFIX / r, snap / r)
+            note = "(created the Wine prefix: first run takes longer)\n"
+        exe = work / p.name
+        shutil.copy(p, exe)
+        for sib in p.parent.iterdir():  # DLLs and config next to it
+            if sib.is_file() and sib != p and sib.suffix.lower() in (".dll", ".ini", ".cfg", ".dat", ".json", ".xml", ".config"):
+                shutil.copy(sib, work / sib.name)
+        args = [str(x) for x in (a.get("args") or [])]
+        t = clamp(a.get("timeout"), 1, 120, 30)
+        try:
+            rc, o, e = run(["wine64", str(exe)] + args, timeout=t, cwd=str(work),
+                           stdin=(a.get("stdin") or "").encode(), env=env, allow_fail=True)
+        except ToolError as err:
+            rc, o, e = -1, "", str(err)
+        finally:
+            run([WINESERVER, "-k"], timeout=30, env=env, allow_fail=True)
+            for r in WINE_REGS:
+                if (WINE_PREFIX / ".clean" / r).exists():
+                    shutil.copy(WINE_PREFIX / ".clean" / r, WINE_PREFIX / r)
+    err_lines = [l for l in e.splitlines() if not re.search(r"XDG_RUNTIME_DIR|nodrv_CreateWindow|Make sure that your display|"
+                                                            r"fixme:|elf_search_auxv", l)]
+    if trace:  # keep what the program itself does: DLLs, files outside C:\windows, registry writes, processes
+        keep = []
+        for l in err_lines:
+            if ":trace:" not in l and ":err:" not in l:
+                keep.append(l)
+            elif "loaddll" in l and "Loaded" in l:
+                keep.append(re.sub(r"^[0-9a-f]+:trace:loaddll:\S+ ", "dll: ", l))
+            elif ":file:" in l and re.search(r"CreateFileW|NtCreateFile|DeleteFile|MoveFile", l) and \
+                    not re.search(r"(?i)\\windows\\|\\\?\?\\unix|\\nls\\|\.nls", l):
+                keep.append(l)
+            elif ":reg:" in l and re.search(r"RegCreateKey|RegSetValue|RegDeleteKey|RegDeleteValue|NtSetValueKey|NtCreateKey", l) \
+                    and "Software\\Wine" not in l:
+                keep.append(l)
+            elif ":process:" in l and re.search(r"CreateProcess|create_process|exec", l, re.I):
+                keep.append(l)
+        err_lines = keep
+    res = [note + "runner: Wine (Windows PE; no display, so console programs only)" + (" + Wine trace" if trace else ""),
+           f"exit code: {rc}", "--- stdout ---", o[-20000:] or "(empty)"]
+    if err_lines:
+        res += ["--- stderr" + (" + trace" if trace else "") + " ---", "\n".join(err_lines)[-25000:]]
+    if rc == 5 or "page fault" in e:
+        res.append("(the program crashed under Wine: an unsupported API, an anti-emulation check, or a real crash)")
+    return "\n".join(res)
+
+
 def t_run(pid, a, out, work):
     p = resolve(pid, a["path"])
     ft = filetype(p)
@@ -1076,8 +1657,10 @@ def t_run(pid, a, out, work):
         managed = "dotnet"
     elif p.suffix.lower() == ".jar" or "Java archive" in ft:
         managed = "java"
+    elif "PE32" in ft and "MS Windows" in ft:
+        return _run_wine(pid, p, a, work)
     elif "ELF" not in ft:
-        raise ToolError(f"can run ELF executables, .NET assemblies and .jar files; this is: {ft}")
+        raise ToolError(f"can run ELF executables, Windows PE (Wine), .NET assemblies and .jar files; this is: {ft}")
     q = None if managed else runner_for(ft)
     exe = work / p.name
     shutil.copy(p, exe)
@@ -1243,13 +1826,29 @@ MANAGED_CACHE = Path("/jobs/managed")
 # Library packages hidden from the class list (still searchable and readable).
 LIB_PREFIXES = ("android/", "androidx/", "kotlin/", "kotlinx/", "com/google/", "java/", "javax/",
                 "org/intellij/", "org/jetbrains/", "okhttp3/", "okio/", "retrofit2/", "dagger/",
-                "System/", "Microsoft/", "Newtonsoft/")
+                "System/", "Microsoft/", "Newtonsoft/", "node_modules/")
+PYC_MAGIC_TAIL = b"\r\n"
+SRC_SUFFIXES = (".java", ".cs", ".py", ".pyasm", ".js", ".dcmp", ".wat")
+PYCDC = "/opt/pycdc/pycdc"
+PYCDAS = "/opt/pycdc/pycdas"
+
+
+def _is_pyc(p: Path, head: bytes) -> bool:
+    return p.suffix.lower() == ".pyc" or (len(head) >= 4 and head[2:4] == PYC_MAGIC_TAIL and head[0] > 0 and head[1] in (0x0c, 0x0d))
 
 
 def _managed_kind(p: Path) -> str | None:
+    if p.is_dir():
+        return "tree"
     ft = filetype(p).lower()
     with open(p, "rb") as fh:
         head = fh.read(4)
+    if head == b"\0asm":
+        return "wasm"
+    if _is_pyc(p, head) or "python" in ft and "byte-compiled" in ft:
+        return "python"
+    if p.suffix.lower() in (".js", ".mjs", ".cjs", ".jsx"):
+        return "js"
     if "mono/.net assembly" in ft or ".net" in ft and "pe32" in ft:
         return "dotnet"
     if head[:4] == b"dex\n" or head == b"\xca\xfe\xba\xbe" and "compiled java class" in ft:
@@ -1261,10 +1860,97 @@ def _managed_kind(p: Path) -> str | None:
     return None
 
 
+def _pyc_one(f: Path, to: Path) -> str:
+    """pycdc source; if it fails or is partial, also pycdas disassembly. Returns a status word."""
+    to.parent.mkdir(parents=True, exist_ok=True)
+    rc, o, e = run([PYCDC, str(f)], timeout=60, allow_fail=True)
+    bad = rc != 0 or not o.strip() or "Unsupported" in e or "Unsupported" in o or "Error" in e
+    if o.strip():
+        to.with_suffix(".py").write_text(o + (f"\n# [pycdc warnings]\n# " + e.strip().replace("\n", "\n# ") if e.strip() else ""))
+    if bad:
+        rc2, o2, e2 = run([PYCDAS, str(f)], timeout=60, allow_fail=True)
+        if o2.strip():
+            to.with_suffix(".pyasm").write_text(o2)
+        return "partial" if o.strip() else "disasm"
+    return "ok"
+
+
+def _js_one(f: Path, to: Path):
+    import jsbeautifier
+    to.parent.mkdir(parents=True, exist_ok=True)
+    src = f.read_text(errors="replace")
+    if len(src) > 8 << 20:
+        to.write_text(src)
+        return
+    opts = jsbeautifier.default_options()
+    opts.indent_size = 2
+    to.write_text(jsbeautifier.beautify(src, opts))
+
+
+def _wasm_one(f: Path, to: Path):
+    to.parent.mkdir(parents=True, exist_ok=True)
+    rc, o, e = run(["wasm-decompile", str(f), "-o", str(to.with_suffix(".dcmp"))], timeout=300, allow_fail=True)
+    run(["wasm2wat", "--generate-names", str(f), "-o", str(to.with_suffix(".wat"))], timeout=300, allow_fail=True)
+    if not to.with_suffix(".dcmp").exists() and not to.with_suffix(".wat").exists():
+        raise ToolError("wabt could not read this WebAssembly module: " + (o + e)[-1500:])
+
+
+def _bytecode_decompile(kind: str, p: Path, dest: Path) -> str:
+    """Python bytecode, JavaScript and WebAssembly (one file or a whole extracted folder)."""
+    stats = {}
+    if kind == "tree":
+        items = []
+        for f in sorted(p.rglob("*")):
+            if not f.is_file() or f.stat().st_size > 64 << 20:
+                continue
+            with open(f, "rb") as fh:
+                h = fh.read(4)
+            k = "wasm" if h == b"\0asm" else "python" if _is_pyc(f, h) else "js" if f.suffix.lower() in (".js", ".mjs", ".cjs") else None
+            if k:
+                items.append((k, f, f.relative_to(p)))
+        if not items:
+            raise ToolError("no .pyc, .js or .wasm files in that folder")
+        items = items[:3000]
+    else:
+        items = [(kind, p, Path(p.name))]
+    for k, f, r in items:
+        to = dest / "sources" / r
+        try:
+            if k == "python":
+                st = _pyc_one(f, to)
+            elif k == "js":
+                _js_one(f, to)
+                st = "ok"
+            else:
+                _wasm_one(f, to)
+                st = "ok"
+        except ToolError:
+            if kind != "tree":
+                raise
+            st = "failed"
+        stats[f"{k} {st}"] = stats.get(f"{k} {st}", 0) + 1
+    return ", ".join(f"{v} {k}" for k, v in sorted(stats.items()))
+
+
 def _managed_decompile(p: Path) -> tuple[str, Path, str]:
     kind = _managed_kind(p)
     if not kind:
-        raise ToolError(f"not a Java/Android or .NET file ({filetype(p)}). For native code use decompile.")
+        raise ToolError(f"not a managed/bytecode file ({filetype(p)}): this handles Java/Android, .NET, Python "
+                        ".pyc, JavaScript, WebAssembly, or a folder of those. For native code use decompile.")
+    if kind in ("tree", "python", "js", "wasm"):
+        key = hashlib.sha256((sha256(p) if p.is_file() else
+                              "|".join(f"{f.relative_to(p)}:{f.stat().st_size}:{f.stat().st_mtime_ns}" for f in sorted(p.rglob("*")) if f.is_file())
+                              ).encode()).hexdigest()[:24]
+        dest = MANAGED_CACHE / f"{key}-{kind}"
+        note = ""
+        if not (dest / ".done").exists():
+            shutil.rmtree(dest, ignore_errors=True)
+            dest.mkdir(parents=True)
+            summary = _bytecode_decompile(kind, p, dest)
+            (dest / ".done").write_text(summary)
+            note = (f"(decompiled: {summary}; pycdc for Python, jsbeautifier for JavaScript, wabt for WebAssembly; "
+                    "where Python decompiling failed there is a .pyasm disassembly next to it)\n")
+        return kind, dest, note
     dest = MANAGED_CACHE / f"{sha256(p)[:24]}-{kind}"
     note = ""
     if not (dest / ".done").exists():
@@ -1293,7 +1979,7 @@ def _managed_decompile(p: Path) -> tuple[str, Path, str]:
 def _src_files(dest: Path) -> list[tuple[str, Path]]:
     out = []
     for f in dest.rglob("*"):
-        if f.suffix in (".java", ".cs") and f.is_file():
+        if f.suffix in SRC_SUFFIXES and f.is_file():
             r = f.relative_to(dest).as_posix()
             r = re.sub(r"^(sources/)", "", r)
             out.append((r, f))
@@ -1322,7 +2008,7 @@ def t_decompile_managed(pid, a, out, work):
                        + "\n".join(hits) if hits else f"no lines match /{grep}/")
     if cls:
         # accept "com.a.b.C", "com/a/b/C.java", "Kestrel.Licensing/Q.cs", "sources/..." alike
-        norm = lambda x: re.sub(r"\.(java|cs)$", "", x.strip().lower().removeprefix("sources/")).replace(".", "/")
+        norm = lambda x: re.sub(r"\.(java|cs|py|pyasm|js|dcmp|wat|pyc)$", "", x.strip().lower().removeprefix("sources/")).replace(".", "/")
         want = norm(cls)
         exact = [(r, f) for r, f in files if norm(r) == want or norm(r).endswith("/" + want)]
         hits = exact or [(r, f) for r, f in files if want in norm(r)]
@@ -1338,7 +2024,23 @@ def t_decompile_managed(pid, a, out, work):
                          + (f"\n// [{more} more chars: call again with offset={start + len(body)}]" if more > 0 else ""))
         extra = f"\n[{len(hits) - 3} more matches: {', '.join(r for r, _ in hits[3:12])}]" if len(hits) > 3 else ""
         return note + "\n".join(parts) + extra
-    app = [(r, f) for r, f in files if not r.startswith(LIB_PREFIXES)]
+    import sys as _sys
+    std = set(getattr(_sys, "stdlib_module_names", ())) | {"pyimod01_archive", "pyimod02_importers",
+                                                          "pyimod03_ctypes", "pyimod04_pywin32", "pyiboot01_bootstrap"}
+
+    def is_lib(r):
+        if r.startswith(LIB_PREFIXES) or "/node_modules/" in r:
+            return True
+        parts = r.split("/")
+        if kind in ("tree", "python"):
+            if parts[-1].startswith(("pyi_rth_", "pyiboot", "pyimod")):
+                return True
+            pyz = [i for i, x in enumerate(parts) if x.endswith(".pyz_extracted")]
+            if pyz and len(parts) > pyz[0] + 1:
+                top = parts[pyz[0] + 1].split(".")[0]
+                return top in std or top.startswith("_")
+        return False
+    app = [(r, f) for r, f in files if not is_lib(r)]
     lib = len(files) - len(app)
     head = note + f"{kind}: {len(files)} source files ({len(app)} app, {lib} library hidden)\n"
     if kind == "dotnet":  # embedded resources: save them into the project so other tools can read them
@@ -1661,6 +2363,10 @@ SELFTEST = {
     "file_info": [["file", "-b", "/bin/true"], ["rabin2", "-I", "/bin/true"], ["upx", "-V"],
                   ["sh", "-c", "HOME=$(mktemp -d) QT_QPA_PLATFORM=offscreen diec -j $(readlink -f /bin/true) | grep -q ELF64 && echo diec ok"]],
     "xrefs": [["test", "-f", GHIDRA_SCRIPTS + "/Xrefs.java"], ["test", "-x", "/opt/ghidra/support/analyzeHeadless"]],
+    "annotate": [["test", "-f", GHIDRA_SCRIPTS + "/Annotate.java"]],
+    "svd": [["sh", "-c", "n=$(ls /opt/svd/*.svd.xz | wc -l); [ $n -ge 30 ] && echo $n chip register maps"],
+            [_PY, "-c", "import lzma, defusedxml.ElementTree as E; r=E.fromstring(lzma.decompress(open('/opt/svd/STM32F103xx.svd.xz','rb').read())); "
+                        "assert any(p.findtext('name')=='RCC' for p in r.iter('peripheral')); print('STM32F103 SVD parses')"]],
     "strings": [[_PY, "-c", "import re"]],
     "hexdump": [[_PY, "-c", "import struct"]],
     "search": [[_PY, "-c", "import re"]],
@@ -1669,17 +2375,21 @@ SELFTEST = {
     "r2": [[_PY, "-c", "import r2pipe; r=r2pipe.open('/bin/true',flags=['-2']); "
                         "assert 'ELF' in r.cmd('i'); r.quit()"]],
     "decompile": [["test", "-x", "/opt/ghidra/support/analyzeHeadless"], ["java", "-version"]],
-    "decompile_managed": [["/opt/jadx/bin/jadx", "--version"], ["/opt/ilspy/ilspycmd", "--version"]],
+    "decompile_managed": [["/opt/jadx/bin/jadx", "--version"], ["/opt/ilspy/ilspycmd", "--version"],
+                          ["sh", "-c", "/opt/pycdc/pycdc 2>&1 | grep -q 'input file' && /opt/pycdc/pycdas 2>&1 | grep -q 'input file' && echo pycdc pycdas ok"],
+                          ["wasm-decompile", "--version"], [_PY, "-c", "import jsbeautifier"]],
     "read_symbol": [["rabin2", "-s", "/bin/true"]],
     "diff": [["radiff2", "-v"]],
     "yara": [["yara", "-v"]],
     "binwalk_scan": [["binwalk", "/bin/true"]],
     "extract": [["7z", "i"], ["sh", "-c", "d=$(mktemp -d); mksquashfs /etc/hostname $d/t.sqfs -noappend -quiet >/dev/null && unsquashfs -l $d/t.sqfs > $d/l && grep -q hostname $d/l; r=$?; rm -rf $d; [ $r = 0 ] && echo squashfs round-trip ok; exit $r"], ["apktool", "--version"], ["lz4", "-V"],
+                [_PY, "-c", "import pefile"], ["/venv/bin/pyinstxtractor-ng", "--help"],
                 ["dumpimage", "-V"], [_PY, "-c", "import ubireader, jefferson"]],
     "pcap": [["tshark", "-v"], ["capinfos", "-v"]],
     "sigrok": [["sigrok-cli", "-V"]],
     "python": [[_PY, "-I", "-c", "import capstone, unicorn, Crypto, elftools, lief, z3"]],
-    "run": [["/bin/true"], ["strace", "-V"], ["qemu-arm", "--version"], ["qemu-mipsel", "--version"]],
+    "run": [["/bin/true"], ["strace", "-V"], ["qemu-arm", "--version"], ["qemu-mipsel", "--version"],
+            ["wine64", "--version"]],
     "gdb": [["gdb-multiarch", "-q", "-batch", "-ex", "show version"], ["qemu-aarch64", "--version"]],
     "capa": [[str(Path("/opt/flare/capa/capa")), "--version"]],
     "floss": [[str(Path("/opt/flare/floss/floss")), "--version"]],
@@ -1726,5 +2436,5 @@ IMPL = {
     "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
     "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
     "browser_test": t_browser_test,
-    "xrefs": t_xrefs, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
+    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
 }

@@ -6,8 +6,8 @@ cd "$(dirname "$0")"
 docker run --rm -v "$PWD":/bench -w /bench -u 0 ubuntu:26.04 sh -euc '
   apt-get update -qq >/dev/null
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user >/dev/null
-  mkdir -p build out/armdebug
+    gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user gcc-arm-none-eabi binutils-arm-none-eabi >/dev/null
+  mkdir -p build out/armdebug out/stm32
 
   # 10. armdebug: stripped static AArch64, unlock code derived at runtime (debug it under qemu)
   aarch64-linux-gnu-gcc -O2 -static -s -o out/armdebug/meterd-svc src/meterd.c
@@ -18,6 +18,11 @@ docker run --rm -v "$PWD":/bench -w /bench -u 0 ubuntu:26.04 sh -euc '
   ! qemu-aarch64 ./out/armdebug/meterd-svc SM-40021-77 AAAA-AAAA-AAAA-AAAA
   ! grep -a -q "$(cat out/armdebug.expected)" out/armdebug/meterd-svc
   mv out/armdebug.expected build/armdebug.expected
+
+  # 15. stm32: bare-metal STM32F103 firmware as a raw flash image; only register writes say what it does
+  arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -O2 -nostdlib -ffreestanding -Wl,--gc-sections -T src/stm32fw.ld -o build/stm32fw.elf src/stm32fw.c
+  arm-none-eabi-objcopy -O binary build/stm32fw.elf out/stm32/sensor-node_v0.9.bin
+  ! strings out/stm32/sensor-node_v0.9.bin | grep -qi usart
   chown -R '"$(id -u):$(id -g)"' out build
 '
-ls -la out/armdebug; cat build/armdebug.expected
+ls -la out/armdebug out/stm32; cat build/armdebug.expected

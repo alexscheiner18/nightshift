@@ -3,6 +3,16 @@ FROM ubuntu:26.04 AS ilspy
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dotnet-sdk-10.0 ca-certificates \
  && DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet tool install --tool-path /opt/ilspy ilspycmd --version 11.3.0.10298
 
+# Python bytecode decompiler/disassembler (pycdc, pycdas), pinned commit, built in its own stage.
+FROM ubuntu:26.04 AS pycdc
+ARG PYCDC_COMMIT=b4289760970dbc399684f1e155ec6d1ea1cc787e
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      cmake g++ make python3 curl ca-certificates \
+ && curl -fsSL -o /tmp/p.tgz https://github.com/zrax/pycdc/archive/$PYCDC_COMMIT.tar.gz \
+ && mkdir /src && tar xzf /tmp/p.tgz -C /src --strip-components=1 \
+ && cmake -S /src -B /b -DCMAKE_BUILD_TYPE=Release >/dev/null && make -C /b -j4 pycdc pycdas >/dev/null \
+ && mkdir -p /opt/pycdc && cp /b/pycdc /b/pycdas /opt/pycdc/
+
 FROM ubuntu:26.04
 
 # One image, two containers: "rebench" (web UI + agent, has network to reach Ollama)
@@ -61,10 +71,23 @@ ARG DIE_SHA256=4cd107f2269c5ddcd3327272a279c5c9d7e726ff194a2d4c5fe46f9f90427480
 RUN set -e; curl -fsSL -o /tmp/die.deb "$DIE_URL"; echo "$DIE_SHA256  /tmp/die.deb" | sha256sum -c -; \
     apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /tmp/die.deb; \
     rm -rf /tmp/die.deb /var/lib/apt/lists/*; diec --version
+# WebAssembly toolkit (wasm-decompile, wasm2wat, wasm-objdump) and the Python bytecode decompiler.
+# Wine runs Windows console programs in the no-network sandbox (32- and 64-bit, WoW64).
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends wabt wine64 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=pycdc --chmod=755 /opt/pycdc /opt/pycdc
+# CMSIS-SVD register maps for common microcontrollers (cmsis-svd-data, pinned commit), xz-compressed.
+ARG SVD_COMMIT=c65f8551e57c770344d229dcaa0bf838fa29aff4
+ARG SVD_FILES="STMicro/STM32F030 STMicro/STM32F042x STMicro/STM32F072x STMicro/STM32F103xx STMicro/STM32F20x STMicro/STM32F303 STMicro/STM32F401 STMicro/STM32F407 STMicro/STM32F411 STMicro/STM32F7x6 STMicro/STM32F765 STMicro/STM32G071 STMicro/STM32G0B1 STMicro/STM32H743x STMicro/STM32L0x3 STMicro/STM32L4x1 STMicro/STM32L4x6 Nordic/nrf51 Nordic/nrf52 Nordic/nrf52840 Nordic/nrf9160 Nordic/nrf5340_application RaspberryPi/rp2040 Espressif/esp32 Espressif/esp32c3 Espressif/esp32s3 Espressif-Community/esp8266 Atmel/ATSAMD21G18A Atmel/ATSAM3X8E Atmel/ATSAME51J19A Freescale/MK20D7 Freescale/MKL25Z4 NXP/LPC176x5x_v0.2 NXP/MIMXRT1062 GigaDevice/GD32VF103 SiFive-Community/e310x TexasInstruments/TM4C123GH6PM TexasInstruments/MSP432P401R"
+RUN set -e; mkdir -p /opt/svd; for f in $SVD_FILES; do \
+      curl -fsSL "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/$SVD_COMMIT/data/$f.svd" | xz -9 > /opt/svd/$(basename $f).svd.xz; done; \
+    ls /opt/svd | wc -l; du -sh /opt/svd
 ENV DOTNET_ROLL_FORWARD=Major DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_ROOT=/usr/lib/dotnet
 
 COPY requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+# pyinstxtractor-ng pins an old pycryptodome (only needed for encrypted pre-6.0 bundles): no deps.
+RUN /venv/bin/pip install --no-cache-dir --no-deps pyinstxtractor-ng==2026.7.3
 ENV PATH="/venv/bin:$PATH" PYTHONUNBUFFERED=1
 
 # Headless Chromium for browser_test (the model tests the HTML tools it builds; sandbox has no network).

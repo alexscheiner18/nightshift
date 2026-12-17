@@ -12,6 +12,12 @@ pycryptodome>=3.20
 pyelftools>=0.31
 lief>=0.15
 z3-solver>=4.13
+# Windows PE structure/resources, JS beautifier (PyInstaller unpacker: see Dockerfile)
+pefile>=2024.8.26
+jsbeautifier>=1.15
+xdis==6.3.0
+# safe XML parsing for CMSIS-SVD register maps
+defusedxml>=0.7
 # headless browser for browser_test
 playwright>=1.50
 # filesystem extractors binwalk/extract use

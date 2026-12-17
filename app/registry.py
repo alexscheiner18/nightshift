@@ -19,12 +19,13 @@ CORE = ["list_files", "file_info", "strings", "hexdump", "search", "python", "ge
 CATEGORIES = {
     "native": ("Native executables (ELF, PE, Mach-O): decompile, disassemble, capabilities, hidden "
                "strings, run and debug",
-               ["decompile", "xrefs", "r2", "read_symbol", "capa", "floss", "find_crypto", "demangle", "run", "gdb"]),
+               ["decompile", "xrefs", "annotate", "r2", "read_symbol", "capa", "floss", "find_crypto", "demangle", "run", "gdb"]),
     "go": ("Go binaries, even stripped: real function names, types, build info", ["goresym", "decompile", "xrefs", "run"]),
-    "managed": ("Java/Android (APK, DEX, JAR) and .NET assemblies: decompile to source, run",
-                ["decompile_managed", "run", "find_crypto"]),
+    "managed": ("Java/Android, .NET, Python (PyInstaller, .pyc), Electron/JavaScript, WebAssembly: unpack "
+                "and decompile to source, run", ["decompile_managed", "extract", "run", "find_crypto"]),
     "firmware": ("Firmware images and blobs: scan, entropy, unpack filesystems, analyse raw code",
-                 ["binwalk_scan", "entropy", "extract", "find_crypto", "decompile", "xrefs", "r2", "read_symbol", "run", "gdb"]),
+                 ["binwalk_scan", "entropy", "extract", "find_crypto", "decompile", "xrefs", "r2", "read_symbol", "run", "gdb",
+                  "svd"]),
     "captures": ("Network captures (pcap) and logic-analyzer dumps (UART, I2C, SPI...)", ["pcap", "sigrok"]),
     "build": ("Build deliverables: write files for the user and test HTML tools in a browser",
               ["write_file", "edit_file", "browser_test"]),
@@ -35,7 +36,7 @@ CATEGORIES = {
 # Tools that change state or depend on files the model writes are never deduplicated.
 IDEMPOTENT = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "decompile",
               "decompile_managed", "read_symbol", "capa", "floss", "goresym", "demangle", "pcap", "sigrok",
-              "binwalk_scan", "get_output", "diff", "yara", "xrefs"}
+              "binwalk_scan", "get_output", "diff", "yara", "xrefs", "svd"}
 
 RUN_TOOLS: dict[int, set] = {}      # run_id -> loaded tool names
 RUN_CALLS: dict[int, dict] = {}     # run_id -> {call key: step id}
@@ -63,6 +64,8 @@ def _sniff(p: Path) -> str:
         return "go" if b"Go build" in h or b"\xff Go buildinf" in h else "elf"
     if h[:2] == b"MZ":
         return "pe"
+    if h[:4] == b"\0asm" or n.endswith((".pyc", ".asar", ".js", ".wasm")):
+        return "managed"
     if h[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
         return "java" if n.endswith(".class") else "macho"
     if h[:4] == b"PK\x03\x04":
@@ -90,12 +93,24 @@ def _go_tail(p: Path) -> bool:
         return False
 
 
+def _pyinst(p: Path) -> bool:
+    try:
+        if p.stat().st_size > 300 << 20:
+            return False
+        b = p.read_bytes()
+        return b"MEI\x0c\x0b\x0a\x0b\x0e" in b[-(64 << 10):] or b"_MEIPASS" in b
+    except OSError:
+        return False
+
+
 PROMPT_HINTS = [
     (r"\b(build|make|create|write)\b.*\b(tool|html|page|decoder|script|parser)\b|\bhtml\b", "build"),
-    (r"firmware|router|squashfs|flash dump|bootloader|u-?boot|\.bin\b", "firmware"),
+    (r"firmware|router|squashfs|flash dump|bootloader|u-?boot|\.bin\b|stm32|nrf5|rp2040|esp32|microcontroller|mcu\b|"
+     r"register|peripheral|cortex-m", "firmware"),
     (r"pcap|packet|network capture|wireshark|dns|traffic", "captures"),
     (r"logic|uart|i2c|spi|serial|baud|debug header|sigrok", "captures"),
-    (r"\bapk\b|android|\.dex|\bjar\b|java|\.net|\bc#|dotnet|assembly", "managed"),
+    (r"\bapk\b|android|\.dex|\bjar\b|java|\.net|\bc#|dotnet|assembly|python|pyinstaller|\.pyc|electron|asar|"
+     r"javascript|\bjs\b|wasm|webassembly", "managed"),
     (r"\bgo\b|golang", "go"),
     (r"compare|diff|version|patch(ed)?\b|changed", "compare"),
 ]
@@ -108,6 +123,8 @@ def initial_tools(pid: int, prompt: str, schemas) -> tuple[set, list[str]]:
         kind = _sniff(base / f["name"])
         if kind == "elf" and _go_tail(base / f["name"]):
             kind = "go"
+        if kind in ("elf", "pe") and _pyinst(base / f["name"]):
+            cats.add("managed")
         cats |= {"elf": {"native"}, "pe": {"native"}, "macho": {"native"}, "go": {"go", "native"},
                  "managed": {"managed"}, "java": {"managed"}, "pcap": {"captures"}, "logic": {"captures"},
                  "archive": {"firmware"}, "web": {"build"}, "blob": {"firmware", "captures"}}.get(kind, set())

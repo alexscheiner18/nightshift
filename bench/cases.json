@@ -137,5 +137,65 @@
     "expect": [
       "92PE-A634-XQ7E-4MHP"
     ]
+  },
+  {
+    "id": "pyinst",
+    "skill": "PyInstaller one-file ELF, Python 3.11 bytecode, XOR config with SHA-256 keystream from a runtime-built seed",
+    "files": [
+      "out/pyinst/orchard-sync"
+    ],
+    "prompt": "This 'backup sync helper' binary was found on a workstation. Where does it upload files and with what API key? Extract both exactly.",
+    "expect": [
+      "https://vault.orchard-sync.invalid/v2/upload",
+      "OS-API-55Q8-RT2K"
+    ]
+  },
+  {
+    "id": "electron",
+    "skill": "Electron app zip: app.asar, minified JS, endpoint as shifted char codes, token as reversed base64",
+    "files": [
+      "out/electron/LumenPad-2.1.0-linux-x64.zip"
+    ],
+    "prompt": "LumenPad desktop app (Electron). It sends telemetry somewhere. What host does it send it to and what token header value does it use?",
+    "expect": [
+      "telemetry.lumenpad.invalid",
+      "lp_tk_9fd3a1c07e"
+    ]
+  },
+  {
+    "id": "wasm",
+    "skill": "WebAssembly serial check: per-byte xor/multiply/add compared with a table; invert it",
+    "files": [
+      "out/wasm/serial.wasm",
+      "out/wasm/loader.js"
+    ],
+    "prompt": "A web app checks serial numbers in WebAssembly (serial.wasm, loaded by loader.js). What is the one serial its check() accepts? Prove it.",
+    "expect": [
+      "WASM-7Q4K-PL2Z"
+    ]
+  },
+  {
+    "id": "peres",
+    "skill": "Windows PE: RC4 config in an RCDATA resource, key = ProductVersion from its own version resource + '!'",
+    "files": [
+      "out/peres/HarborSvc.exe"
+    ],
+    "prompt": "HarborSvc.exe is a suspicious Windows service. Recover its configuration: what C2 URL and agent id does it use?",
+    "expect": [
+      "cdn-update.harbor-telemetry.invalid",
+      "HB-2291"
+    ]
+  },
+  {
+    "id": "stm32",
+    "skill": "bare-metal STM32F103 raw flash image; identify peripherals from register writes (SVD), compute baud from BRR and the clock tree",
+    "files": [
+      "out/stm32/sensor-node_v0.9.bin"
+    ],
+    "prompt": "Raw flash dump (loaded at 0x08000000) from a sensor board with an STM32F103 (Cortex-M3). Which USART does the firmware transmit on and at what baud rate? Also say which GPIO pin it toggles. Work out the clocks from the code itself.",
+    "expect": [
+      "USART2",
+      "57600"
+    ]
   }
 ]

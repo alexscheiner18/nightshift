@@ -68,8 +68,8 @@ ENGINES = {
     "extract": "7-Zip, unsquashfs, ubi_reader, jefferson, apktool, UPX, dtc (+ device-tree summary), dumpimage, binwalk",
     "pcap": "tshark (Wireshark), capinfos", "sigrok": "sigrok-cli",
     "python": "Python + capstone, unicorn, pycryptodome, pyelftools, LIEF, z3",
-    "run": "native, QEMU user mode, dotnet, java, strace", "gdb": "gdb-multiarch (+ QEMU gdb stub for ARM/MIPS/RISC-V)",
-    "xrefs": "Ghidra", "tool_catalog": "RE Bench", "load_tools": "RE Bench",
+    "run": "native, QEMU user mode, Wine, dotnet, java, strace", "gdb": "gdb-multiarch (+ QEMU gdb stub for ARM/MIPS/RISC-V)",
+    "xrefs": "Ghidra", "annotate": "Ghidra (saved project)", "svd": "CMSIS-SVD (38 bundled chip maps)", "tool_catalog": "RE Bench", "load_tools": "RE Bench",
     "browser_test": "Chromium (Playwright)", "capa": "Mandiant capa", "floss": "Mandiant FLOSS",
     "goresym": "Mandiant GoReSym", "demangle": "c++filt",
 }

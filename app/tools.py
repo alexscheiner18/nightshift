@@ -65,7 +65,7 @@ SCHEMAS = [
         "are instant. ONLY for raw blobs (not ELF/PE/Mach-O, which are detected automatically) give processor (Ghidra language id, e.g. 'ARM:LE:32:v7', "
         "'MIPS:BE:32:default', 'x86:LE:32:default') and base_address.",
         {"path": P, "function": S, "processor": S, "base_address": S}, ["path"]),
-    _fn("decompile_managed", "Decompile managed code to readable source: Java/Android (APK, DEX, JAR, AAR, .class) with jadx, or .NET assemblies (C#/VB EXE or DLL with a CLR header) with ILSpy. Use this instead of decompile for those. Without class/grep: lists the app's source files (library packages hidden) and, for APKs, the start of AndroidManifest.xml. class=<name, full name or path part>: returns that class's source (page long ones with offset). grep=<regex>: searches all decompiled sources (libraries included), e.g. for keys, URLs, crypto calls or native method declarations. First call decompiles the whole file (seconds to a few minutes); later calls are instant.",
+    _fn("decompile_managed", "Decompile managed code and bytecode to readable source: Java/Android (APK, DEX, JAR, AAR, .class) with jadx, .NET assemblies (C#/VB EXE or DLL with a CLR header) with ILSpy, Python .pyc (pycdc; a .pyasm disassembly where it fails), JavaScript (beautified), WebAssembly .wasm (wasm-decompile + .wat), or a whole extracted FOLDER of .pyc/.js/.wasm (e.g. a PyInstaller or Electron extraction). Use this instead of decompile for those. Without class/grep: lists the app's source files (library packages hidden) and, for APKs, the start of AndroidManifest.xml. class=<name, full name or path part>: returns that class's source (page long ones with offset). grep=<regex>: searches all decompiled sources (libraries included), e.g. for keys, URLs, crypto calls or native method declarations. First call decompiles the whole file (seconds to a few minutes); later calls are instant.",
         {"path": P, "class": S, "grep": S, "offset": I}, ["path"]),
     _fn("read_symbol", "Read the bytes of a global variable/array/table by symbol name (e.g. 'secret', 'key', "
         "'obj.table') or by address (e.g. '0x2040'). Uses the symbol table for the exact size, shows hex + "
@@ -86,10 +86,13 @@ SCHEMAS = [
     _fn("extract", "Unpack something into extracted/<name>/. method auto picks by file type: archives "
         "(zip/7z/tar/gz/xz/zstd/cpio/iso/cab) via 7z, SquashFS, UBI, JFFS2, UPX-packed binaries, Android APK "
         "(apktool: manifest, resources, smali), device trees (.dtb to .dts, plus a hardware summary: every device with "
-        "compatible, status, register ranges, interrupts, clocks/GPIO links), U-Boot uImages; anything else "
+        "compatible, status, register ranges, interrupts, clocks/GPIO links), U-Boot uImages, PyInstaller bundles "
+        "(.pyc files), Electron .asar archives, Windows PE resources and overlay (method resources; installers "
+        "go to 7z); anything else "
         "goes to recursive binwalk extraction. Then call list_files.",
         {"path": P, "method": {"type": "string", "enum": ["auto", "binwalk", "7z", "unsquashfs", "ubi", "jffs2",
-                                                          "upx", "apktool", "dtc", "uimage", "lz4"]}},
+                                                          "upx", "apktool", "dtc", "uimage", "lz4",
+                                                          "pyinstaller", "asar", "resources"]}},
         ["path"]),
     # ---- captures
     _fn("pcap", "Analyze a network capture with tshark. mode: summary (capture info + protocol hierarchy), "
@@ -120,7 +123,8 @@ SCHEMAS = [
         "(Crypto), pyelftools, lief, z3 (z3-solver: constraint solving, e.g. inverting a key check). Files written to ./out/ are saved to the project. Print your results.",
         {"code": S, "timeout": I}, ["code"]),
     _fn("run", "Execute a program in an isolated sandbox (no network) and capture stdout/stderr/exit code: ELF binaries, "
-        ".NET assemblies (.dll/.exe, run with dotnet) and .jar files. "
+        ".NET assemblies (.dll/.exe, run with dotnet), .jar files, and Windows PE programs (.exe, under Wine: "
+        "console programs; trace=true shows DLL loads, file and registry access). "
         "Non-x86-64 binaries (ARM, MIPS, PPC, RISC-V...) run under QEMU; give sysroot (an extracted firmware "
         "root folder) for dynamically linked ones. trace=true logs syscalls. Use it to verify conclusions, "
         "e.g. try a recovered password.",
@@ -146,6 +150,25 @@ SCHEMAS = [
         "check routine.",
         {"path": P, "target": S, "mode": {"type": "string", "enum": ["refs", "callees", "callers"]},
          "depth": I, "grep": S, "offset": I, "processor": S, "base_address": S}, ["path", "target"]),
+    _fn("annotate", "Save what you have worked out into the file's Ghidra project, so later decompile and xrefs "
+        "output reads like your notes instead of FUN_00101370 / local_28 / DAT_. One change per call. action: "
+        "rename_function (target=function name or address, value=new name), rename_global (target=address or "
+        "label, value=new name), rename_variable (function=<function>, target=current variable/param name as "
+        "decompile shows it, value=new name), comment (target=address, value=text), set_signature (target="
+        "function, value=C prototype e.g. 'int check_key(char *key, int len)'), set_type (target=global address, "
+        "value=C type e.g. 'char[16]', 'uint32_t'). Use it on long investigations of stripped binaries.",
+        {"path": P, "action": {"type": "string", "enum": ["rename_function", "rename_global", "rename_variable",
+                                                         "comment", "set_signature", "set_type"]},
+         "target": S, "value": S, "function": S, "processor": S, "base_address": S},
+        ["path", "action", "target"]),
+    _fn("svd", "Microcontroller register maps (CMSIS-SVD) for firmware: turn addresses like 0x40021000 into "
+        "RCC.CR with field names. chip=<STM32F103, STM32F4xx, nrf52840, rp2040, esp32, ATSAMD21, LPC1768, "
+        "GD32VF103... (mode chips lists all)> or svd=<a vendor .svd in the project>. mode lookup: addresses=[hex "
+        "values, or names like 'USART2.BRR'] -> register + fields. mode peripherals: list peripherals with base "
+        "addresses (grep filters). mode scan: path=<firmware> finds every 32-bit constant that points at a "
+        "peripheral register, so you see which peripherals the code drives and where.",
+        {"chip": S, "svd": S, "mode": {"type": "string", "enum": ["lookup", "peripherals", "scan", "chips"]},
+         "addresses": {"type": "array", "items": {"type": "string"}}, "path": P, "grep": S, "base_address": S}, []),
     _fn("capa", "Mandiant capa: identifies what a program DOES from its code (e.g. 'encrypt data using AES', "
         "'create TCP socket', 'check for debugger', 'persist via registry', 'parse PE header'), with ATT&CK/MBC "
         "tags. Works on PE, ELF, .NET and shellcode. Run it early on an unknown binary to know where to look; "
@@ -212,9 +235,9 @@ SCHEMAS = [
 SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
              "read_symbol", "diff",
              "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb", "browser_test",
-             "capa", "floss", "goresym", "demangle", "xrefs"}
+             "capa", "floss", "goresym", "demangle", "xrefs", "annotate", "svd"}
 TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
-            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "binwalk_scan": 320, "yara": 320}
+            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "binwalk_scan": 320, "yara": 320}
 
 # ---------------------------------------------------------------- local tools
 
