@@ -1224,6 +1224,16 @@ def t_svd(pid, a, out, work):
 # ---------------------------------------------------------------- disk images: forensics and recovery
 # Everything works on image FILES (raw dd, E01/EWF) inside the project; nothing here touches a device.
 
+def _orel(pid, out: Path, x: Path) -> str:
+    """Project-relative name for a file a tool wrote under out/ (sandbox job dir) or read from the project."""
+    for b in (out, proj(pid)):
+        try:
+            return x.resolve().relative_to(b.resolve()).as_posix()
+        except ValueError:
+            pass
+    return x.name
+
+
 def _parts(img: Path) -> list[dict]:
     rc, o, e = run(["mmls", str(img)], timeout=120, allow_fail=True)
     parts = []
@@ -1306,7 +1316,7 @@ def t_disk(pid, a, out, work):
         rc, istat, _ = run(["istat", "-o", str(off), str(img), ino], timeout=60, allow_fail=True)
         preview = data[:1500].decode("utf-8", "replace") if sum(32 <= b < 127 or b in (9, 10, 13) for b in data[:512]) > 0.85 * min(len(data), 512) \
             else hexrows(data[:256], 0)
-        return (f"saved {rel(pid, to)} ({to.stat().st_size} bytes; type: {filetype(to)})\n--- metadata (istat) ---\n"
+        return (f"saved {_orel(pid, out, to)} ({to.stat().st_size} bytes; type: {filetype(to)})\n--- metadata (istat) ---\n"
                 + "\n".join(istat.splitlines()[:25]) + f"\n--- content start ---\n{preview}")
     if mode == "recover":
         to = dest_base / ("recovered_all" if a.get("all") else "recovered_deleted")
@@ -1315,7 +1325,7 @@ def t_disk(pid, a, out, work):
                        timeout=1200, allow_fail=True)
         files = [x for x in to.rglob("*") if x.is_file()]
         return (f"tsk_recover ({'all files' if a.get('all') else 'deleted files only'}): {o.strip()[-300:]}\n"
-                + "\n".join(f"{rel(pid, x)}  ({x.stat().st_size} bytes)" for x in files[:150])
+                + "\n".join(f"{_orel(pid, out, x)}  ({x.stat().st_size} bytes)" for x in files[:150])
                 + (f"\n... and {len(files) - 150} more" if len(files) > 150 else ""))
     if mode == "timeline":
         body = work / "body.txt"
@@ -1344,7 +1354,7 @@ def t_disk(pid, a, out, work):
         aud = to / "audit.txt"
         return (f"carved {len(files)} files with {engine} (by signature, ignoring the filesystem; names are lost): "
                 + ", ".join(f"{k} {v}" for k, v in sorted(by.items())) + "\n"
-                + "\n".join(f"{rel(pid, x)}  ({x.stat().st_size} bytes)" for x in sorted(files)[:120])
+                + "\n".join(f"{_orel(pid, out, x)}  ({x.stat().st_size} bytes)" for x in sorted(files)[:120])
                 + (f"\n... and {len(files) - 120} more" if len(files) > 120 else "")
                 + (("\n--- foremost audit ---\n" + "\n".join(aud.read_text(errors="replace").splitlines()[-25:])) if aud.exists() else ""))
     raise ToolError("mode must be layout, ls, cat, recover, timeline or carve")
@@ -1369,9 +1379,13 @@ def t_metadata(pid, a, out, work):
             kv = [(k, v) for k, v in kv if g in k.lower() or g in str(v).lower()]
             if not kv:
                 continue
-        L.append(f"== {rel(pid, Path(src)) if src.startswith('/') else src}")
+        L.append(f"== {_orel(pid, out, Path(src)) if src.startswith('/') else src}")
         L += [f"  {k}: {str(v)[:200]}" for k, v in kv[:80]]
-    return _page("\n".join(L) or "no metadata matched", a, 20000)
+    txt = "\n".join(L) or "no metadata matched"
+    if "Unknown file type" in txt and p.is_file() and p.stat().st_size >= 1 << 20:
+        txt = ("This looks like a disk image or raw blob, not a single file: use disk (mode ls, then cat inode=<n> to "
+               "save a file), then metadata on the saved file.\n") + txt
+    return _page(txt, a, 20000)
 
 
 # ---------------------------------------------------------------- firmware / archives
