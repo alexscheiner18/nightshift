@@ -152,6 +152,7 @@ function route() {
   if (m) renderProject(+m[1], m[2] ? +m[2] : null);
   else if (location.hash === "#/tools") renderTools();
   else if (location.hash === "#/hardware") renderHardware();
+  else if (location.hash === "#/memory") renderMemory();
   else renderHome();
 }
 window.addEventListener("hashchange", route);
@@ -709,6 +710,83 @@ async function renderHardware() {
         el("li", { text: "When you plug in an adapter: bridge\\windows\\rebench-usb.ps1 (lists USB devices and attaches the one you pick)." })))),
     el("div", { class: "card" }, el("h2", { text: "Activity log" }), logBox));
   draw(); loadLog();
+}
+
+// ------------------------------------------------------------------ memory
+async function renderMemory() {
+  view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
+  let m;
+  try { m = await api("GET", "/api/memory"); }
+  catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+  const listBox = el("div");
+  const msg = el("span", { class: "small" });
+  const t = (x) => (x ? new Date(x * 1000).toLocaleString() : "");
+
+  const onoff = el("input", { type: "checkbox", checked: m.enabled, onchange: async () => {
+    try { m = await api("PUT", "/api/memory/settings", { enabled: onoff.checked }); draw(); }
+    catch (e) { onoff.checked = !onoff.checked; msg.textContent = e.message; } } });
+
+  function noteRow(n) {
+    const box = el("textarea", { rows: 2, text: n.text });
+    box.value = n.text;
+    const note = el("span", { class: "small" });
+    const save = async () => {
+      try { m = await api("PUT", `/api/memory/${n.id}`, { text: box.value }); draw(); }
+      catch (e) { note.textContent = e.message; }
+    };
+    const del = async () => {
+      try { m = await api("DELETE", `/api/memory/${n.id}`); draw(); } catch (e) { note.textContent = e.message; }
+    };
+    return el("div", { class: "memnote" }, box,
+      el("div", { class: "row small dim" },
+        el("span", { class: "grow", text: `note ${n.id} · ${n.author === "user" ? "written by you" : "written by the AI"}` +
+          (n.source_run ? ` in run ${n.source_run}` : "") + ` · ${t(n.updated)} · used ${n.uses}×` }),
+        el("button", { class: "ghost", text: "Save", onclick: save }),
+        el("button", { class: "ghost", text: "Delete", onclick: del }), note));
+  }
+
+  // add a note by hand
+  const scope = el("select", {}, el("option", { value: "", text: "General (all projects)" }));
+  const addBox = el("textarea", { rows: 2, placeholder: "Something the AI should always know, e.g. how your lab is set up" });
+  async function fillProjects() {
+    try {
+      const ps = await api("GET", "/api/projects");
+      (ps.projects || ps).forEach((p) => scope.append(el("option", { value: String(p.id), text: p.name })));
+    } catch { /* general notes still work */ }
+  }
+  const add = async () => {
+    try {
+      m = await api("POST", "/api/memory", { text: addBox.value, project_id: scope.value ? +scope.value : null });
+      addBox.value = ""; msg.textContent = "Saved."; draw();
+    } catch (e) { msg.textContent = e.message; }
+  };
+
+  function draw() {
+    onoff.checked = m.enabled;
+    const sections = [
+      el("h2", { text: `General lessons (${m.general.length})` }),
+      el("p", { class: "dim small", text: "Shown to every run whose task they match (the best 10)." }),
+      ...(m.general.length ? m.general.map(noteRow) : [el("p", { class: "dim", text: "None yet." })]),
+      ...m.projects.flatMap((p) => [
+        el("h2", {}, el("a", { href: `#/p/${p.id}`, text: p.name }), ` (${p.notes.length})`),
+        ...p.notes.map(noteRow)])];
+    listBox.replaceChildren(...sections);
+  }
+
+  view.replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" })),
+      el("h1", { style: "font-size:20px;margin:10px 0", text: "Memory" }),
+      el("p", { class: "dim small", text: "The model never changes; like a notebook, it keeps short notes. After each run it " +
+        "writes down what's worth knowing next time: facts about that project's target, and general lessons. New runs " +
+        "start with the relevant notes, and can search all earlier runs and findings with the recall tool " +
+        `(${m.indexed} indexed). Fix or delete anything wrong here; a wrong note would mislead every later run.` }),
+      el("label", { class: "row", style: "margin:8px 0" }, onoff,
+        el("span", { text: "Use memory (off: runs neither read nor write notes, and recall is disabled)" }))),
+    el("div", { class: "card" }, el("h2", { text: "Add a note" }), addBox,
+      el("div", { class: "row", style: "margin-top:6px" }, scope, el("button", { text: "Add", onclick: add }), msg)),
+    el("div", { class: "card" }, listBox));
+  draw(); fillProjects();
 }
 
 // ------------------------------------------------------------------ tools

@@ -11,6 +11,7 @@ import time
 import httpx
 
 import db
+import memory
 import registry
 import sandbox
 import tools
@@ -158,7 +159,7 @@ async def ensure_loaded(run_id: int, model: str, num_ctx: int):
         db.add_step(run_id, "status", f"Model ready in {dt:.0f}s")
 
 
-def system_prompt(pid: int) -> str:
+def system_prompt(pid: int, task: str = "") -> str:
     files = db.q("SELECT name,size FROM files WHERE project_id=? ORDER BY id", pid)
     flist = "\n".join(f"- {f['name']} ({f['size']} bytes)" for f in files) or "- (none)"
     prior = db.q("SELECT id,title,confidence FROM findings WHERE project_id=? ORDER BY id", pid)
@@ -222,7 +223,9 @@ did not appear in tool output. If a tool errors, read the error, adapt and try a
 {flist}
 
 Findings already recorded in this project (from earlier questions):
-{plist}"""
+{plist}
+
+{memory.prompt_block(pid, task)}""".rstrip()
 
 # ---------------------------------------------------------------- one model turn
 
@@ -291,7 +294,7 @@ async def run_agent(run_id: int):
     status, error, answer = "done", None, None
     try:
         await ensure_loaded(run_id, model, num_ctx)
-        messages = [{"role": "system", "content": system_prompt(pid)},
+        messages = [{"role": "system", "content": system_prompt(pid, run["prompt"])},
                     {"role": "user", "content": run["prompt"]}]
         cats = registry.start(run_id, pid, run["prompt"], tools.SCHEMAS)
         db.add_step(run_id, "status", f"Tools: core + {', '.join(cats)} "
@@ -417,10 +420,34 @@ async def run_agent(run_id: int):
     finally:
         db.ex("UPDATE runs SET status=?, error=?, answer=?, finished=? WHERE id=?",
               status, error, answer, time.time(), run_id)
+        if status in ("done", "failed"):
+            try:
+                memory.index_run(run_id)
+                if memory.enabled():
+                    await reflect(run_id, model, num_ctx)
+            except Exception as e:  # never let note-taking break a run
+                db.add_step(run_id, "status", f"Could not save notes for next time: {type(e).__name__}: {e}")
         CANCEL.discard(run_id)
         registry.finish(run_id)
         LIVE.pop(run_id, None)
         NUM_GPU.pop(run_id, None)
+
+
+async def reflect(run_id: int, model: str, num_ctx: int):
+    """One extra, tool-less model call after a run: the model writes the lessons worth keeping (memory.py)."""
+    inp = memory.reflection_input(run_id)
+    if not inp:
+        return
+    live(run_id, phase="saving notes for next time", detail="", thinking="", text="")
+    payload = {"model": model, "stream": False, "think": False, "format": "json", "keep_alive": KEEP_ALIVE,
+               "options": options(run_id, num_ctx),  # same context size: no model reload
+               "messages": [{"role": "system", "content": memory.REFLECT}, {"role": "user", "content": inp}]}
+    r = await client.post("/api/chat", json=payload, timeout=httpx.Timeout(600, connect=10))
+    if r.status_code != 200:
+        raise RunError(f"Ollama {r.status_code}")
+    saved = memory.apply_reflection(run_id, (r.json().get("message") or {}).get("content", ""))
+    db.add_step(run_id, "status", ("Saved notes for next time:\n" + "\n".join(f"- {s}" for s in saved))
+                if saved else "Nothing new to note for next time.", meta={"memory": saved})
 
 
 async def worker():

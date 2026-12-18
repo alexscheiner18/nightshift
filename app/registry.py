@@ -14,7 +14,7 @@ from pathlib import Path
 import db
 
 CORE = ["list_files", "file_info", "strings", "hexdump", "search", "python", "get_output",
-        "record_finding", "tool_catalog", "load_tools"]
+        "record_finding", "tool_catalog", "load_tools", "recall", "remember"]
 
 CATEGORIES = {
     "native": ("Native executables (ELF, PE, Mach-O): decompile, disassemble, capabilities, hidden "

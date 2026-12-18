@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 import agent
 import hardware
+import memory
 import sandbox
 import tools
 import db
@@ -33,6 +34,7 @@ async def lifespan(app):
     # Runs that were in flight when the server stopped did not finish: say so.
     db.ex("UPDATE runs SET status='failed', error='server restarted during run', finished=? "
           "WHERE status IN ('queued','running')", time.time())
+    await asyncio.to_thread(memory.backfill)  # index earlier runs for recall, once
     task = asyncio.create_task(agent.worker())
     yield
     task.cancel()
@@ -61,6 +63,7 @@ _health_lock = asyncio.Lock()
 # The program(s) behind each tool, shown on the Tools page.
 ENGINES = {
     "list_files": "RE Bench", "get_output": "RE Bench", "record_finding": "RE Bench",
+    "recall": "RE Bench memory (SQLite FTS5)", "remember": "RE Bench memory",
     "write_file": "RE Bench", "edit_file": "RE Bench",
     "file_info": "file, rabin2, Detect It Easy, pefile, UPX", "strings": "Python", "hexdump": "Python", "search": "Python",
     "entropy": "Python", "find_crypto": "Python (signature tables)", "r2": "radare2",
@@ -206,6 +209,7 @@ def delete_project(pid: int):
     project_or_404(pid)
     if db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
         raise HTTPException(409, "a run is active in this project; cancel it first")
+    memory.delete_project(pid)
     for t in ("findings", "files", "hw_allowed"):
         db.ex(f"DELETE FROM {t} WHERE project_id=?", pid)
     db.ex("DELETE FROM steps WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", pid)
@@ -472,6 +476,68 @@ def approval_decide(aid: int, body: Decision):
         return hardware.decide(aid, body.decision, body.scope)
     except hardware.HwError as e:
         raise HTTPException(404, str(e))
+
+# ---------------------------------------------------------------- memory (notes the model keeps)
+
+class NoteIn(BaseModel):
+    text: str
+    project_id: int | None = None
+
+
+class MemorySettings(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/memory")
+def memory_list():
+    names = {p["id"]: p["name"] for p in db.q("SELECT id, name FROM projects")}
+    proj = {}
+    for n in db.q("SELECT * FROM memories WHERE project_id IS NOT NULL ORDER BY project_id DESC, id"):
+        proj.setdefault(n["project_id"], []).append(n)
+    return {"enabled": memory.enabled(), "general": memory.notes(general=True),
+            "projects": [{"id": k, "name": names.get(k, f"project {k}"), "notes": v} for k, v in proj.items()],
+            "indexed": db.one("SELECT count(*) AS n FROM past_fts")["n"]}
+
+
+@app.put("/api/memory/settings")
+def memory_settings(body: MemorySettings):
+    memory.set_enabled(body.enabled)
+    return memory_list()
+
+
+@app.post("/api/memory")
+def memory_add(body: NoteIn):
+    if body.project_id is not None:
+        project_or_404(body.project_id)
+    try:
+        nid, new = memory.add(body.text, body.project_id, "user")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not new:
+        raise HTTPException(409, f"a very similar note already exists (note {nid})")
+    return memory_list()
+
+
+@app.put("/api/memory/{nid}")
+def memory_edit(nid: int, body: NoteIn):
+    if not db.one("SELECT id FROM memories WHERE id=?", nid):
+        raise HTTPException(404)
+    try:
+        memory.update(nid, body.text)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return memory_list()
+
+
+@app.delete("/api/memory/{nid}")
+def memory_delete(nid: int):
+    memory.delete(nid)
+    return memory_list()
+
+
+@app.get("/api/memory/search")
+def memory_search(q: str):
+    return {"hits": memory.search(q, limit=12)}
 
 # ---------------------------------------------------------------- findings + report
 

@@ -6,6 +6,7 @@ import json
 
 import db
 import hardware
+import memory
 import registry
 import sandbox
 
@@ -266,6 +267,16 @@ SCHEMAS = [
          "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
          "replaces": {"type": "integer", "description": "Optional id of an earlier finding this corrects"}},
         ["title", "detail", "evidence", "confidence"]),
+    # ---- memory (app/memory.py)
+    _fn("recall", "Search your earlier work in ALL projects: past tasks and their answers, recorded findings, and "
+        "your notes. Use it when a target, chip, file type, tool error or technique looks familiar, to see how it "
+        "was solved before. Query with specific words (chip names, function names, error text).",
+        {"query": {"type": "string"}}, ["query"]),
+    _fn("remember", "Save a short note for future runs: scope 'project' for facts about this target (how to reach "
+        "a device, a quirk, where something is), 'general' for a lesson that applies to any target (a tool pitfall, "
+        "a technique that worked). One or two concrete sentences. Notes are also written automatically at the end "
+        "of each run, so only use this for something important.",
+        {"text": {"type": "string"}, "scope": {"type": "string", "enum": ["project", "general"]}}, ["text"]),
 ]
 
 SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
@@ -382,7 +393,7 @@ LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding
          "tool_catalog": t_tool_catalog, "load_tools": t_load_tools,
          "write_file": t_write_file, "edit_file": t_edit_file,
          "hw_devices": hardware.t_hw_devices, "hw_read": hardware.t_hw_read, "hw_write": hardware.t_hw_write,
-         "hw_job": hardware.t_hw_job}
+         "hw_job": hardware.t_hw_job, "recall": memory.t_recall, "remember": memory.t_remember}
 
 
 def execute(pid: int, run_id: int, name: str, args: dict) -> str:
