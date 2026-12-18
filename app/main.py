@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -588,6 +588,14 @@ def report(pid: int):
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
+# The page links app.js/style.css with a content hash, and the page itself is never cached, so a browser
+# always picks up a new version after a deploy (no Ctrl+F5 needed).
+_ASSET_V = hashlib.sha256(b"".join((STATIC / f).read_bytes() for f in ("app.js", "style.css"))).hexdigest()[:10]
+_INDEX = ((STATIC / "index.html").read_text(encoding="utf-8")
+          .replace('/static/app.js"', f'/static/app.js?v={_ASSET_V}"')
+          .replace('/static/style.css"', f'/static/style.css?v={_ASSET_V}"'))
+
+
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html")
+    return HTMLResponse(_INDEX, headers={"Cache-Control": "no-cache"})

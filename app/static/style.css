@@ -37,8 +37,13 @@ main { max-width: 900px; margin: 0 auto; padding: 14px; }
 .small { font-size: 12px; }
 .mono { font-family: var(--mono); font-size: 12.5px; }
 
-.plist a { display: block; padding: 12px; border-bottom: 1px solid var(--line); color: var(--text); }
-.plist a:last-child { border-bottom: 0; }
+.prow { display: flex; align-items: center; gap: 10px; padding: 0 8px; border-bottom: 1px solid var(--line); }
+.prow:last-child { border-bottom: 0; }
+.prow.picked { background: var(--panel2); }
+.prow a { display: block; padding: 12px 4px; color: var(--text); min-width: 0; }
+.prow button.icon { background: transparent; border: 1px solid transparent; color: var(--dim); padding: 4px 8px; }
+.prow button.icon:hover:not(:disabled) { color: var(--bad); border-color: var(--line); }
+.plistbar { margin-bottom: 6px; }
 
 .file { display: flex; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .file:last-child { border-bottom: 0; }

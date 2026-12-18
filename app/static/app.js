@@ -190,16 +190,73 @@ async function renderHome() {
       el("strong", { class: "grow", text: b.project || `run ${b.run_id}` }),
       el("span", { class: "dim small", text: b.phase || "" }))),
     el("div", { class: "card" }, el("h2", { text: "New project" }), el("div", { class: "row" }, name, create)),
-    el("div", { class: "card" }, el("h2", { text: "Projects" }),
-      projects.length
-        ? el("div", { class: "plist" }, projects.map((p) =>
-            el("a", { href: `#/p/${p.id}` },
-              el("div", { class: "row" },
-                el("strong", { class: "grow", text: p.name }),
-                p.last_status && el("span", { class: "pill " + p.last_status, text: p.last_status })),
-              el("div", { class: "dim small",
-                text: `${p.n_files} file(s) · ${p.n_findings} finding(s) · ${p.model || "no model"} · ${kctx(p.num_ctx)} · ${ago(p.created)}` }))))
-        : el("p", { class: "dim", text: "No projects yet." })));
+    projectList(projects, busy));
+}
+
+function projectList(projects, busy) {
+  const card = el("div", { class: "card" });
+  const picked = new Set();
+  const active = new Set(busy.map((b) => b.project_id));
+  const bar = el("div", { class: "row plistbar" });
+  const msg = el("span", { class: "small" });
+
+  async function remove(ids) {
+    const names = projects.filter((p) => ids.includes(p.id)).map((p) => p.name);
+    const list = names.slice(0, 12).join("\n") + (names.length > 12 ? `\n… and ${names.length - 12} more` : "");
+    if (!confirm(`Delete ${ids.length} project${ids.length > 1 ? "s" : ""}?\n\n${list}\n\n` +
+        "Their files, runs, findings and project notes are deleted for good. This can't be undone.")) return;
+    let done = 0; const failed = [];
+    for (const id of ids) {
+      msg.textContent = `Deleting ${done + 1} of ${ids.length}…`;
+      try { await api("DELETE", `/api/projects/${id}`); done++; }
+      catch (e) { failed.push(`${projects.find((p) => p.id === id)?.name}: ${e.message}`); }
+    }
+    projects = projects.filter((p) => !ids.includes(p.id) || failed.some((f) => f.startsWith(p.name + ":")));
+    ids.forEach((id) => picked.delete(id));
+    draw();
+    msg.textContent = `Deleted ${done}.` + (failed.length ? ` Not deleted: ${failed.join("; ")}` : "");
+  }
+
+  function pickWhere(fn) {
+    picked.clear();
+    projects.filter((p) => fn(p) && !active.has(p.id)).forEach((p) => picked.add(p.id));
+    draw();
+  }
+
+  function draw() {
+    const nBench = projects.filter((p) => p.name.startsWith("bench ")).length;
+    bar.replaceChildren(
+      el("h2", { class: "grow", style: "margin:0", text: `Projects (${projects.length})` }),
+      picked.size
+        ? el("span", { class: "row" },
+            el("span", { class: "small", text: `${picked.size} selected` }),
+            el("button", { class: "ghost", text: "Clear", onclick: () => { picked.clear(); draw(); } }),
+            el("button", { class: "danger", text: `Delete ${picked.size}`, onclick: () => remove([...picked]) }))
+        : el("span", { class: "row" },
+            nBench ? el("button", { class: "ghost", text: `Select bench runs (${nBench})`,
+              onclick: () => pickWhere((p) => p.name.startsWith("bench ")) }) : "",
+            el("button", { class: "ghost", text: "Select all", onclick: () => pickWhere(() => true) })));
+    const rows = projects.map((p) => {
+      const busyNow = active.has(p.id);
+      const cb = el("input", { type: "checkbox", checked: picked.has(p.id), disabled: busyNow,
+        title: busyNow ? "running now" : "select", onchange: () => {
+          if (cb.checked) picked.add(p.id); else picked.delete(p.id); draw(); } });
+      return el("div", { class: "prow" + (picked.has(p.id) ? " picked" : "") },
+        cb,
+        el("a", { class: "grow", href: `#/p/${p.id}` },
+          el("div", { class: "row" },
+            el("strong", { class: "grow", text: p.name }),
+            p.last_status && el("span", { class: "pill " + p.last_status, text: p.last_status })),
+          el("div", { class: "dim small",
+            text: `${p.n_files} file(s) · ${p.n_findings} finding(s) · ${p.model || "no model"} · ${kctx(p.num_ctx)} · ${ago(p.created)}` })),
+        el("button", { class: "icon", title: busyNow ? "running now: cancel the run first" : "Delete this project",
+          disabled: busyNow, text: "🗑", onclick: () => remove([p.id]) }));
+    });
+    card.replaceChildren(bar, msg,
+      projects.length ? el("div", { class: "plist" }, rows) : el("p", { class: "dim", text: "No projects yet." }));
+  }
+  draw();
+  return card;
 }
 
 // ------------------------------------------------------------------ project
