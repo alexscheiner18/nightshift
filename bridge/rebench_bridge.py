@@ -181,14 +181,26 @@ def devices() -> list[dict]:
     for p in sorted(glob.glob("/dev/serial/by-id/*")) + (CFG.get("test_serial", []) if TEST else []):
         out.append({"id": f"serial:{os.path.basename(p)}", "kind": "serial", "label": os.path.basename(p),
                     "ops": ["serial_autobaud", "serial_capture", "serial_send"], "path": p})
+    try:
+        is_pi = "raspberry pi" in Path("/proc/device-tree/model").read_text(errors="replace").lower()
+    except OSError:
+        is_pi = False
     for p in sorted(glob.glob("/dev/i2c-*")):
         n = p.rsplit("-", 1)[1]
+        sysd = Path(f"/sys/bus/i2c/devices/i2c-{n}")
         try:
-            nm = Path(f"/sys/class/i2c-adapter/i2c-{n}/name").read_text().strip()
+            nm = (sysd / "name").read_text().strip()
         except OSError:
             nm = ""
+        real = os.path.realpath(sysd)
+        # Only buses that lead to external hardware: a USB I2C adapter (CH341, FT232H, MCP2221, CP2112...) or
+        # a Raspberry Pi's header pins. A PC's own buses (SMBus with RAM/battery/EC, display DDC/AUX) are
+        # listed but locked: probing them can upset the machine the bridge runs on.
+        external = "/usb" in real or (is_pi and "/pci" not in real)
         out.append({"id": f"i2c:{n}", "kind": "i2c", "label": f"I2C bus {n} {nm}".strip(),
-                    "ops": ["i2c_scan", "i2c_dump"]})
+                    "ops": ["i2c_scan", "i2c_dump"], "protected": not external,
+                    "why_protected": "" if external else "this machine's own internal bus (memory, battery, "
+                                                         "display); use a USB I2C adapter for boards"})
     ids = lsusb_ids()
     seen = set()
     for vid, prog in USB_SPI.items():
