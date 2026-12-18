@@ -40,6 +40,11 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="0483", ATTR{idProduct}=="3748|374b|374e|374f|
 SUBSYSTEM=="usb", ATTR{idVendor}=="1366", MODE="0660", GROUP="plugdev"
 SUBSYSTEM=="usb", ATTR{idVendor}=="2e8a", ATTR{idProduct}=="000c", MODE="0660", GROUP="plugdev"
 SUBSYSTEM=="usb", ATTR{idVendor}=="0d28", ATTR{idProduct}=="0204", MODE="0660", GROUP="plugdev"
+# ModemManager opens new serial ports to probe for cellular modems and holds them ("Device or resource busy").
+# Keep it off Linux USB gadget consoles (phones/boards running Linux) and common USB-UART adapters.
+ACTION=="add|change", SUBSYSTEM=="usb", ATTRS{idVendor}=="0525", ATTRS{idProduct}=="a4a2|a4a7|a4aa", ENV{ID_MM_DEVICE_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104|0106", ENV{ID_MM_DEVICE_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0525|1d6b|10c4|0403|1a86|067b", ENV{ID_MM_DEVICE_IGNORE}="1"
 EOF
 udevadm control --reload-rules && udevadm trigger --subsystem-match=usb || true
 
