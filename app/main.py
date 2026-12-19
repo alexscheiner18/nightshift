@@ -10,11 +10,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import agent
+import creator
 import hardware
 import memory
 import web
@@ -80,6 +81,9 @@ ENGINES = {
     "goresym": "Mandiant GoReSym", "demangle": "c++filt",
     "hw_devices": "RE Bench hardware bridge", "hw_read": "bridge: ddrescue, smartctl, pyserial, sigrok-cli, flashrom, i2c-tools",
     "hw_write": "bridge: pyserial, flashrom, OpenOCD, i2c-tools (your approval)", "hw_job": "RE Bench hardware bridge",
+    "web_search": "SearXNG (self-hosted)", "web_read": "httpx + HTML-to-text; PDFs via pdftotext in the sandbox",
+    "pdf_text": "pdftotext (Poppler)", "read_file": "RE Bench",
+    "app_test": "sh + Python 3.14/pytest, Go, Node.js (offline)", "deps_fetch": "pip download (PyPI, wheels only)",
 }
 
 
@@ -154,6 +158,8 @@ class NewProject(BaseModel):
     name: str
     model: str | None = None
     num_ctx: int = DEFAULT_CTX
+    kind: str = "re"            # re | app (Creator)
+    platform: str | None = None  # app projects: cli | web
 
 
 class PatchProject(BaseModel):
@@ -168,7 +174,8 @@ def projects():
     return db.q("""SELECT p.*,
         (SELECT count(*) FROM files f WHERE f.project_id=p.id) AS n_files,
         (SELECT count(*) FROM findings x WHERE x.project_id=p.id) AS n_findings,
-        (SELECT status FROM runs r WHERE r.project_id=p.id ORDER BY id DESC LIMIT 1) AS last_status
+        (SELECT status FROM runs r WHERE r.project_id=p.id ORDER BY id DESC LIMIT 1) AS last_status,
+        (SELECT max(n) FROM app_versions v WHERE v.project_id=p.id) AS n_versions
         FROM projects p ORDER BY p.id DESC""")
 
 
@@ -176,8 +183,13 @@ def projects():
 def create_project(body: NewProject):
     if body.num_ctx not in CTX_CHOICES:
         raise HTTPException(400, "bad context size")
-    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx) VALUES(?,?,?,?)",
-                body.name.strip()[:100] or "untitled", time.time(), body.model or DEFAULT_MODEL, body.num_ctx)
+    if body.kind not in ("re", "app"):
+        raise HTTPException(400, "kind must be re or app")
+    if body.kind == "app" and body.platform not in creator.PLATFORMS:
+        raise HTTPException(400, f"platform must be one of {', '.join(creator.PLATFORMS)}")
+    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx,kind,platform) VALUES(?,?,?,?,?,?)",
+                body.name.strip()[:100] or "untitled", time.time(), body.model or DEFAULT_MODEL, body.num_ctx,
+                body.kind, body.platform if body.kind == "app" else None)
     return db.one("SELECT * FROM projects WHERE id=?", pid)
 
 
@@ -188,6 +200,8 @@ def get_project(pid: int):
     p["runs"] = db.q("SELECT id,prompt,model,num_ctx,status,error,created,started,finished,ctx_used,"
                      "gen_tokens FROM runs WHERE project_id=? ORDER BY id DESC", pid)
     p["findings"] = findings(pid)
+    if p.get("kind") == "app":
+        p["versions"] = creator.versions(pid)
     return p
 
 
@@ -214,6 +228,7 @@ def delete_project(pid: int):
     if db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
         raise HTTPException(409, "a run is active in this project; cancel it first")
     memory.delete_project(pid)
+    creator.delete_project(pid)
     for t in ("findings", "files", "hw_allowed"):
         db.ex(f"DELETE FROM {t} WHERE project_id=?", pid)
     db.ex("DELETE FROM steps WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", pid)
@@ -305,6 +320,62 @@ def delete_file(pid: int, fid: int):
     (db.project_dir(pid) / f["name"]).unlink(missing_ok=True)
     db.ex("DELETE FROM files WHERE id=?", fid)
     return {"ok": True}
+
+# ---------------------------------------------------------------- Creator (app projects)
+
+def app_or_404(pid: int) -> dict:
+    p = project_or_404(pid)
+    if p.get("kind") != "app":
+        raise HTTPException(404, "not an app project")
+    return p
+
+
+@app.post("/api/projects/{pid}/versions/{n}/restore")
+def restore_version(pid: int, n: int):
+    app_or_404(pid)
+    if db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
+        raise HTTPException(409, "a run is changing this app right now; wait for it or cancel it")
+    try:
+        creator.restore(pid, n)
+    except creator.AppError as e:
+        raise HTTPException(404, str(e))
+    return {"versions": creator.versions(pid)}
+
+
+@app.get("/api/projects/{pid}/app.zip")
+def app_zip(pid: int):
+    p = app_or_404(pid)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", p["name"]).strip("-") or f"app-{pid}"
+    return Response(creator.zip_bytes(pid, name), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.zip"',
+                             "X-Content-Type-Options": "nosniff"})
+
+
+_PREVIEW_TYPES = {".html": "text/html", ".htm": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
+                  ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png",
+                  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+                  ".ico": "image/x-icon", ".txt": "text/plain", ".wasm": "application/wasm",
+                  ".woff2": "font/woff2", ".woff": "font/woff", ".mp3": "audio/mpeg", ".wav": "audio/wav"}
+
+
+@app.get("/api/projects/{pid}/app/{path:path}")
+def app_preview(pid: int, path: str):
+    """Serves a Creator web app so its own files (app.js, style.css...) load. The CSP sandbox gives the page an
+    opaque origin (it cannot use this app's API or cookies) and it gets no network beyond its own files."""
+    app_or_404(pid)
+    base = creator.app_dir(pid).resolve()
+    p = (base / (path or "index.html")).resolve()
+    if p.is_dir():
+        p = p / "index.html"
+    if (base not in p.parents and p != base) or not p.is_file():
+        raise HTTPException(404, "no such file in the app")
+    csp = ("sandbox allow-scripts allow-modals allow-downloads allow-forms; default-src 'none'; "
+           f"script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+           "img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src blob: 'self'; "
+           "connect-src 'none'; form-action 'none'; frame-ancestors 'self'")
+    return FileResponse(p, media_type=_PREVIEW_TYPES.get(p.suffix.lower(), "application/octet-stream"), headers={
+        "Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
 
 # ---------------------------------------------------------------- runs
 

@@ -18,6 +18,8 @@ jsbeautifier>=1.15
 xdis==6.3.0
 # safe XML parsing for CMSIS-SVD register maps
 defusedxml>=0.7
+# Creator: tests for apps the model builds
+pytest>=8.3
 # headless browser for browser_test
 playwright>=1.50
 # filesystem extractors binwalk/extract use

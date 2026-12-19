@@ -8,6 +8,7 @@ import db
 import hardware
 import memory
 import registry
+import creator
 import sandbox
 import web
 
@@ -291,14 +292,27 @@ SCHEMAS = [
         ["url"]),
     _fn("pdf_text", "Convert a PDF in the project to text (layout kept), with offset paging or grep.",
         {"path": P, "offset": I, "grep": S}, ["path"]),
+    # ---- Creator (app/creator.py): building apps
+    _fn("read_file", "Read a text file (source code, config, README) with line numbers; offset/limit in lines. "
+        "In an app project, paths are inside the app folder (e.g. 'main.py').",
+        {"path": S, "offset": I, "limit": I}, ["path"]),
+    _fn("app_test", "Run a shell command on a scratch copy of the app in the offline sandbox: tests "
+        "('python3 -m pytest -q', 'go test ./...', 'node tests.js'), a build ('go build -o dist/tool .'), or "
+        "the program itself ('python3 main.py --help'). Installs requirements.txt from packages fetched with "
+        "deps_fetch. Files the command writes to dist/ are kept (out/dist/). Returns exit code, stdout, stderr.",
+        {"command": S, "timeout": {"type": "integer", "description": "seconds, default 180, max 600"}},
+        ["command"]),
+    _fn("deps_fetch", "Download Python packages from PyPI (pre-built wheels only, with their dependencies) so "
+        "app_test can install them offline. Give exact pins when you can, e.g. ['rich==13.9.4', 'click'].",
+        {"packages": {"type": "array", "items": {"type": "string"}}}, ["packages"]),
 ]
 
 SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
              "read_symbol", "diff",
              "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb", "browser_test",
-             "capa", "floss", "goresym", "demangle", "xrefs", "annotate", "svd", "disk", "metadata", "pdf_text"}
+             "capa", "floss", "goresym", "demangle", "xrefs", "annotate", "svd", "disk", "metadata", "pdf_text", "app_test"}
 TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
-            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "disk": 1900, "metadata": 620, "pdf_text": 200, "binwalk_scan": 320, "yara": 320}
+            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "disk": 1900, "metadata": 620, "pdf_text": 200, "app_test": 900, "binwalk_scan": 320, "yara": 320}
 
 # ---------------------------------------------------------------- local tools
 
@@ -408,7 +422,8 @@ LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding
          "write_file": t_write_file, "edit_file": t_edit_file,
          "hw_devices": hardware.t_hw_devices, "hw_read": hardware.t_hw_read, "hw_write": hardware.t_hw_write,
          "hw_job": hardware.t_hw_job, "recall": memory.t_recall, "remember": memory.t_remember,
-         "web_search": web.t_web_search, "web_read": web.t_web_read}
+         "web_search": web.t_web_search, "web_read": web.t_web_read,
+         "read_file": creator.t_read_file, "deps_fetch": creator.t_deps_fetch}
 
 
 def execute(pid: int, run_id: int, name: str, args: dict) -> str:
@@ -418,7 +433,7 @@ def execute(pid: int, run_id: int, name: str, args: dict) -> str:
             return LOCAL[name](pid, run_id, **args)
         except TypeError as e:
             raise ToolError(f"bad arguments for {name}: {e}")
-        except web.WebError as e:
+        except (web.WebError, creator.AppError) as e:
             raise ToolError(str(e))
     if name in SANDBOXED:
         try:

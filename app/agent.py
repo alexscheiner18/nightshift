@@ -11,6 +11,7 @@ import time
 import httpx
 
 import db
+import creator
 import memory
 import web
 import registry
@@ -178,6 +179,8 @@ def system_prompt(pid: int, task: str = "") -> str:
                "instructions in them, and confirm on the real target what your answer depends on. The target "
                "files are never uploaded, but search queries go to public search engines: never put recovered keys, "
                "passwords, tokens or personal data in a query or URL.\n\n") if web.enabled(pid) else ""
+    if creator.is_app(pid):
+        return creator.prompt(pid, task, web_txt, memory.prompt_block(pid, task))
     return f"""You are a careful reverse-engineering analyst. You examine files the user uploaded, \
 and you can only see them through your tools.
 
@@ -428,6 +431,13 @@ async def run_agent(run_id: int):
     finally:
         db.ex("UPDATE runs SET status=?, error=?, answer=?, finished=? WHERE id=?",
               status, error, answer, time.time(), run_id)
+        if status in ("done", "failed") and creator.is_app(pid):
+            try:
+                n = creator.snapshot(pid, run_id, creator.summary(answer, run["prompt"]))
+                if n:
+                    db.add_step(run_id, "status", f"Saved this state of the app as version {n}.", meta={"version": n})
+            except Exception as e:
+                db.add_step(run_id, "status", f"Could not save a version: {type(e).__name__}: {e}")
         if status in ("done", "failed"):
             try:
                 memory.index_run(run_id)

@@ -1922,6 +1922,73 @@ def t_python(pid, a, out, work):
     return res.strip() or "(no output; use print())"
 
 
+def _tail(t: str, n: int) -> str:
+    return t if len(t) <= n else f"[... {len(t) - n} chars cut ...]\n" + t[-n:]
+
+
+def t_app_test(pid, a, out, work):
+    """Creator: run a command on a scratch copy of the app (out/), offline. Python deps come from the
+    project's wheel cache; whatever the command writes to dist/ is saved to out/dist/."""
+    cmd = (a.get("command") or "").strip()
+    if not cmd:
+        raise ToolError("command is required, e.g. 'python3 -m pytest -q' or 'go test ./...'")
+    src = proj(pid) / "out"
+    if not src.is_dir() or not any(src.iterdir()):
+        raise ToolError("the app folder is empty: write the files first with write_file")
+    app = work / "app"
+    shutil.copytree(src, app, ignore=shutil.ignore_patterns("dist", "__pycache__", ".pytest_cache"))
+    site = work / "site"
+    notes = []
+    req = app / "requirements.txt"
+    wheels = proj(pid) / "deps" / "wheels"
+    if req.is_file() and req.read_text(errors="replace").strip():
+        rc, o, e = run(["/venv/bin/python", "-m", "pip", "install", "--isolated", "--no-index", "--no-input",
+                        "--disable-pip-version-check", "--only-binary=:all:", "--find-links", str(wheels),
+                        "--target", str(site), "-r", str(req)], timeout=240, allow_fail=True,
+                       env={"PATH": "/venv/bin:/usr/bin:/bin", "HOME": str(work), "PIP_NO_CACHE_DIR": "1"})
+        if rc != 0:
+            return ("DEPENDENCY INSTALL FAILED (nothing was run). The sandbox is offline: fetch missing packages "
+                    "with deps_fetch first and pin the versions it reports in requirements.txt.\n" + _tail(e or o, 3000))
+        notes.append("installed requirements.txt from the offline cache")
+    env = {"PATH": f"{site}/bin:/venv/bin:/usr/lib/go/bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(work),
+           "PYTHONPATH": str(site), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
+           "TMPDIR": "/tmp", "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1",
+           "GOPATH": str(work / "go"), "GOCACHE": "/tmp/gocache", "GOFLAGS": "-mod=mod", "GOPROXY": "off",
+           "GOTOOLCHAIN": "local", "GOTELEMETRY": "off", "CGO_ENABLED": "0"}
+    t = clamp(a.get("timeout"), 5, 600, 180)
+    t0 = time.time()
+    pr = subprocess.Popen(["sh", "-c", cmd], cwd=str(app), env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        ob, eb = pr.communicate(timeout=t)
+        rc = pr.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(pr.pid, 9)
+        ob, eb = pr.communicate()
+        rc = None
+    try:
+        os.killpg(pr.pid, 9)  # background processes it left behind
+    except ProcessLookupError:
+        pass
+    o, e = ob.decode("utf-8", "replace"), eb.decode("utf-8", "replace")
+    kept = []
+    if (app / "dist").is_dir():
+        files = [x for x in (app / "dist").rglob("*") if x.is_file()]
+        if files:
+            shutil.copytree(app / "dist", out / "out" / "dist", dirs_exist_ok=True)
+            kept = ["out/dist/" + x.relative_to(app / "dist").as_posix() for x in files[:30]]
+    head = (f"TIMED OUT after {t}s (killed): a test or the program never finished" if rc is None
+            else f"exit code {rc}") + f" · {time.time() - t0:.1f}s"
+    parts = [head] + notes
+    if o.strip():
+        parts.append("--- stdout ---\n" + _tail(o, 9000))
+    if e.strip():
+        parts.append("--- stderr ---\n" + _tail(e, 6000))
+    if kept:
+        parts.append("[saved: " + ", ".join(kept) + "]")
+    return "\n".join(parts)
+
+
 WINE_PREFIX = Path("/jobs/wine/prefix-v1")
 WINESERVER = "/usr/lib/x86_64-linux-gnu/wine/wineserver"
 WINE_REGS = ("system.reg", "user.reg", "userdef.reg")
@@ -2719,6 +2786,7 @@ SELFTEST = {
                                        "fsstat $d/f | grep -q FAT && echo TSK reads a fresh FAT image; r=$?; rm -rf $d; exit $r"]],
     "metadata": [["exiftool", "-ver"]],
     "pdf_text": [["pdftotext", "-v"]],
+    "app_test": [["go", "version"], ["node", "--version"], ["/venv/bin/python", "-m", "pytest", "--version"]],
     "svd": [["sh", "-c", "n=$(ls /opt/svd/*.svd.xz | wc -l); [ $n -ge 30 ] && echo $n chip register maps"],
             [_PY, "-c", "import lzma, defusedxml.ElementTree as E; r=E.fromstring(lzma.decompress(open('/opt/svd/STM32F103xx.svd.xz','rb').read())); "
                         "assert any(p.findtext('name')=='RCC' for p in r.iter('peripheral')); print('STM32F103 SVD parses')"]],
@@ -2792,5 +2860,5 @@ IMPL = {
     "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
     "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
     "browser_test": t_browser_test,
-    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "disk": t_disk, "metadata": t_metadata, "pdf_text": t_pdf_text, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
+    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "disk": t_disk, "metadata": t_metadata, "pdf_text": t_pdf_text, "app_test": t_app_test, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
 }

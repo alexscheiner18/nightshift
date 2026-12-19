@@ -16,6 +16,10 @@ import db
 CORE = ["list_files", "file_info", "strings", "hexdump", "search", "python", "get_output",
         "record_finding", "tool_catalog", "load_tools", "recall", "remember", "web_search", "web_read"]
 
+# What an app-building (Creator) run starts with, plus the "app" category.
+APP_CORE = ["list_files", "python", "get_output", "tool_catalog", "load_tools", "recall", "remember",
+            "web_search", "web_read"]
+
 CATEGORIES = {
     "native": ("Native executables (ELF, PE, Mach-O): decompile, disassemble, capabilities, hidden "
                "strings, run and debug",
@@ -28,11 +32,13 @@ CATEGORIES = {
                   "svd"]),
     "captures": ("Network captures (pcap) and logic-analyzer dumps (UART, I2C, SPI...)", ["pcap", "sigrok"]),
     "build": ("Build deliverables: write files for the user and test HTML tools in a browser",
-              ["write_file", "edit_file", "browser_test"]),
+              ["write_file", "edit_file", "browser_test", "read_file"]),
     "compare": ("Compare files or versions, match byte patterns", ["diff", "yara"]),
     "hardware": ("Real hardware on the bridge machine (only devices the user enabled): drive health and imaging, "
                  "serial consoles, logic analyzer, I2C, SPI flash, SWD/JTAG debug probes",
                  ["hw_devices", "hw_read", "hw_write", "hw_job"]),
+    "app": ("Building apps (Creator projects): read and write source, run tests and builds offline, fetch PyPI "
+            "packages, test web pages", ["read_file", "write_file", "edit_file", "app_test", "deps_fetch", "browser_test"]),
     "web": ("Web lookup (read-only, public internet): search, read pages and PDFs such as datasheets and manuals",
             ["web_search", "web_read", "pdf_text"]),
     "forensics": ("Disk images (dd, E01): partitions, files incl. deleted, recovery, timelines, carving; file "
@@ -133,6 +139,14 @@ PROMPT_HINTS = [
 
 
 def initial_tools(pid: int, prompt: str, schemas) -> tuple[set, list[str]]:
+    p = db.one("SELECT kind, platform, web_enabled FROM projects WHERE id=?", pid)
+    if p and p["kind"] == "app":   # Creator: builder tools instead of analysis tools
+        names = set(APP_CORE) | set(CATEGORIES["app"][1])
+        if p["platform"] != "web":
+            names.discard("browser_test")
+        if not p["web_enabled"]:
+            names -= set(CATEGORIES["web"][1])
+        return names & all_tool_names(schemas), ["app"]
     cats = set()
     base = db.project_dir(pid)
     for f in db.q("SELECT name FROM files WHERE project_id=?", pid):
