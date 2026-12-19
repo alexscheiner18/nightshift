@@ -108,7 +108,7 @@ def after_run(pid: int, run_id: int, status: str, request: str) -> int | None:
         return None
     p = db.one("SELECT model, num_ctx, num_gpu FROM projects WHERE id=?", pid)
     prompt = (f"Build the app described in {SPEC} (clean room: work only from the spec, not from the original app). "
-              f"The user's request was:\n{request}")
+              f"Stop as soon as tests for everything in the spec pass. The user's request was:\n{request}")
     return db.ex("INSERT INTO runs(project_id,prompt,model,num_ctx,num_gpu,status,created) VALUES(?,?,?,?,?,?,?)",
                  pid, prompt, p["model"], p["num_ctx"], p.get("num_gpu"), "queued", time.time())
 
@@ -331,6 +331,11 @@ def prompt(pid: int, task: str, web_txt: str, memory_block: str) -> str:
                 + f"\n\n{web_txt}{memory_block}").rstrip()
     clean = (f"\nCLEAN ROOM: this app is a rebuild of an existing app. Build ONLY from {SPEC} (read it first with "
              f"read_file). The original app's files are not yours to inspect and the analysis tools are off.\n"
+             f"KNOW WHEN TO STOP: the goal is the behaviour {SPEC} describes, including its examples. Write tests "
+             f"for every feature and example in {SPEC}; once they pass and you have run the app the way the user "
+             f"would, STOP and give your answer. Do not hunt for edge cases the spec does not mention (exotic "
+             f"Unicode, locale quirks, large fuzz runs, differences between language runtimes): list any you "
+             f"suspect under 'Possible differences' in your answer instead.\n"
              if has_original(pid) else "")
     files = [f"- {x.relative_to(app_dir(pid)).as_posix()} ({x.stat().st_size} bytes)"
              for x in sorted(app_dir(pid).rglob("*")) if x.is_file()][:200]
