@@ -1388,6 +1388,21 @@ def t_metadata(pid, a, out, work):
     return _page(txt, a, 20000)
 
 
+def t_pdf_text(pid, a, out, work):
+    """PDF -> text with pdftotext, here in the no-network sandbox (PDFs from the web are untrusted)."""
+    p = resolve(pid, a["path"])
+    rc, o, e = run(["pdftotext", "-layout", "-enc", "UTF-8", str(p), "-"], timeout=180, allow_fail=True,
+                   limit_mem=2 << 30)
+    if rc != 0 and not o.strip():
+        raise ToolError("pdftotext failed: " + (e or "")[-500:])
+    o = re.sub(r"\n{3,}", "\n\n", o.replace("\f", "\n"))
+    if not o.strip():
+        raise ToolError("this PDF has no text layer (scanned images); OCR is not available")
+    if a.get("full"):
+        return o[:8_000_000]
+    return _page(o, a, 20000)
+
+
 # ---------------------------------------------------------------- firmware / archives
 
 def t_binwalk_scan(pid, a, out, work):
@@ -2703,6 +2718,7 @@ SELFTEST = {
              ["ewfinfo", "-V"], ["sh", "-c", "d=$(mktemp -d); truncate -s 8M $d/i && mkfs.vfat -C $d/f 4096 >/dev/null 2>&1; "
                                        "fsstat $d/f | grep -q FAT && echo TSK reads a fresh FAT image; r=$?; rm -rf $d; exit $r"]],
     "metadata": [["exiftool", "-ver"]],
+    "pdf_text": [["pdftotext", "-v"]],
     "svd": [["sh", "-c", "n=$(ls /opt/svd/*.svd.xz | wc -l); [ $n -ge 30 ] && echo $n chip register maps"],
             [_PY, "-c", "import lzma, defusedxml.ElementTree as E; r=E.fromstring(lzma.decompress(open('/opt/svd/STM32F103xx.svd.xz','rb').read())); "
                         "assert any(p.findtext('name')=='RCC' for p in r.iter('peripheral')); print('STM32F103 SVD parses')"]],
@@ -2776,5 +2792,5 @@ IMPL = {
     "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
     "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
     "browser_test": t_browser_test,
-    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "disk": t_disk, "metadata": t_metadata, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
+    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "disk": t_disk, "metadata": t_metadata, "pdf_text": t_pdf_text, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
 }

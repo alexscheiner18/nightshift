@@ -17,6 +17,7 @@ from pydantic import BaseModel
 import agent
 import hardware
 import memory
+import web
 import sandbox
 import tools
 import db
@@ -129,6 +130,9 @@ async def tool_check():
                 hw = {"ok": ok, "detail": "bridges: " + "; ".join(parts)}
             for name in ("hw_devices", "hw_read", "hw_write", "hw_job"):
                 res[name] = {"tool": name, "seconds": 0, **hw}
+            wh = await asyncio.to_thread(web.health)
+            for name in ("web_search", "web_read"):
+                res[name] = {"tool": name, "seconds": 0, **wh}
             _health.update(results=res, checked=time.time(), error=None)
         except Exception as e:
             _health.update(checked=time.time(), error=str(e))
@@ -432,6 +436,23 @@ def hw_audit_log():
             remote.append({"error": str(e), "bridge": b["name"]})
     remote.sort(key=lambda x: x.get("time", ""), reverse=True)
     return {"local": local, "approvals": appr, "bridge": remote if hardware.bridges() else None}
+
+
+class WebSwitch(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/projects/{pid}/web")
+def web_get(pid: int):
+    project_or_404(pid)
+    return {"enabled": web.enabled(pid)}
+
+
+@app.put("/api/projects/{pid}/web")
+def web_set(pid: int, body: WebSwitch):
+    project_or_404(pid)
+    web.set_enabled(pid, body.enabled)
+    return web_get(pid)
 
 
 class AllowedDevices(BaseModel):

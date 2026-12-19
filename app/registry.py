@@ -14,7 +14,7 @@ from pathlib import Path
 import db
 
 CORE = ["list_files", "file_info", "strings", "hexdump", "search", "python", "get_output",
-        "record_finding", "tool_catalog", "load_tools", "recall", "remember"]
+        "record_finding", "tool_catalog", "load_tools", "recall", "remember", "web_search", "web_read"]
 
 CATEGORIES = {
     "native": ("Native executables (ELF, PE, Mach-O): decompile, disassemble, capabilities, hidden "
@@ -33,6 +33,8 @@ CATEGORIES = {
     "hardware": ("Real hardware on the bridge machine (only devices the user enabled): drive health and imaging, "
                  "serial consoles, logic analyzer, I2C, SPI flash, SWD/JTAG debug probes",
                  ["hw_devices", "hw_read", "hw_write", "hw_job"]),
+    "web": ("Web lookup (read-only, public internet): search, read pages and PDFs such as datasheets and manuals",
+            ["web_search", "web_read", "pdf_text"]),
     "forensics": ("Disk images (dd, E01): partitions, files incl. deleted, recovery, timelines, carving; file "
                   "metadata (EXIF, GPS, documents)", ["disk", "metadata", "extract", "entropy"]),
 }
@@ -157,6 +159,9 @@ def initial_tools(pid: int, prompt: str, schemas) -> tuple[set, list[str]]:
     names = set(CORE)
     for c in cats:
         names |= set(CATEGORIES[c][1])
+    w = db.one("SELECT web_enabled FROM projects WHERE id=?", pid)
+    if w and not w["web_enabled"]:
+        names -= set(CATEGORIES["web"][1])
     return names & all_tool_names(schemas), sorted(cats)
 
 

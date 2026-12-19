@@ -57,7 +57,8 @@ _conn.executescript(SCHEMA)
 # Migrations for columns added after the first deploy.
 for _sql in ("ALTER TABLE projects ADD COLUMN num_gpu INTEGER",
              "ALTER TABLE runs ADD COLUMN num_gpu INTEGER",
-             "ALTER TABLE projects ADD COLUMN hw_auto_approve INTEGER NOT NULL DEFAULT 0"):
+             "ALTER TABLE projects ADD COLUMN hw_auto_approve INTEGER NOT NULL DEFAULT 0",
+             "ALTER TABLE projects ADD COLUMN web_enabled INTEGER NOT NULL DEFAULT 1"):
     try:
         _conn.execute(_sql)
     except sqlite3.OperationalError:

@@ -78,7 +78,7 @@ RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq 
 COPY --from=pycdc --chmod=755 /opt/pycdc /opt/pycdc
 # Disk-image forensics and recovery (on image files only), file metadata, ACPI tables, UEFI firmware.
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      sleuthkit testdisk foremost ewf-tools libimage-exiftool-perl acpica-tools dosfstools mtools \
+      sleuthkit testdisk foremost ewf-tools libimage-exiftool-perl acpica-tools dosfstools mtools poppler-utils \
  && rm -rf /var/lib/apt/lists/*
 ARG UEFIEXTRACT_URL=https://github.com/LongSoft/UEFITool/releases/download/A78/UEFIExtract_NE_A78_x64_linux.zip
 ARG UEFIEXTRACT_SHA256=c77cdfbffd5654e639da24af1500de061d2d5f6807736ea4407e65d136a874b6

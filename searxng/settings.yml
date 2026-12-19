@@ -1,0 +1,19 @@
+# SearXNG for RE Bench's web_search tool. Reached only by the rebench app container (no port is
+# published). The secret comes from SEARXNG_SECRET in ~/rebench/.env on the server.
+use_default_settings: true
+general:
+  instance_name: "rebench-search"
+  enable_metrics: false
+server:
+  limiter: false          # only one client (the app), no bot protection needed
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+search:
+  safe_search: 0
+  formats: [html, json]
+ui:
+  query_in_title: false
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 15.0

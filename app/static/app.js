@@ -290,6 +290,13 @@ async function renderProject(pid, runId) {
             const v = e.target.value.trim();
             try { await api("PATCH", `/api/projects/${pid}`, { num_gpu: v === "" ? -1 : +v }); }
             catch (err) { alert(err.message); } } }))),
+    el("label", { class: "row small", style: "margin-top:8px",
+      title: "Lets the model search the web and read pages and PDFs (datasheets, manuals, docs). Read-only, public " +
+        "internet only; your files are never uploaded. The analysis sandbox stays offline either way." },
+      el("input", { type: "checkbox", checked: p.web_enabled !== 0, onchange: async (e) => {
+        try { await api("PUT", `/api/projects/${pid}/web`, { enabled: e.target.checked }); }
+        catch (err) { e.target.checked = !e.target.checked; alert(err.message); } } }),
+      "Web lookup (search and read datasheets, manuals, docs; read-only)"),
     el("p", { class: "dim small", text: "Context is a ceiling: it costs nothing until a run fills it. 128K is the tested default; 256K only helps very long sessions." })));
 
   // --- files
