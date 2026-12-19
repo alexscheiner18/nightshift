@@ -1926,17 +1926,30 @@ def _tail(t: str, n: int) -> str:
     return t if len(t) <= n else f"[... {len(t) - n} chars cut ...]\n" + t[-n:]
 
 
-def t_app_test(pid, a, out, work):
-    """Creator: run a command on a scratch copy of the app (out/), offline. Python deps come from the
-    project's wheel cache; whatever the command writes to dist/ is saved to out/dist/."""
-    cmd = (a.get("command") or "").strip()
-    if not cmd:
-        raise ToolError("command is required, e.g. 'python3 -m pytest -q' or 'go test ./...'")
+class _DepsFailed(Exception):
+    pass
+
+
+def _app_prepare(pid, a, work):
+    """Scratch copy of the app plus the environment its commands run in (offline)."""
     src = proj(pid) / "out"
-    if not src.is_dir() or not any(src.iterdir()):
-        raise ToolError("the app folder is empty: write the files first with write_file")
     app = work / "app"
-    shutil.copytree(src, app, ignore=shutil.ignore_patterns("dist", "__pycache__", ".pytest_cache"))
+    if a.get("_originals"):   # clean-room spec step: a scratch copy of the original app the user uploaded
+        app.mkdir()
+        for n in a["_originals"]:
+            f = (proj(pid) / n).resolve()
+            if proj(pid).resolve() in f.parents and f.is_file():
+                shutil.copy2(f, app / f.name)
+                if f.suffix.lower() in (".zip",):
+                    shutil.unpack_archive(f, app / f.stem)
+                os.chmod(app / f.name, 0o755)
+    else:
+        if not src.is_dir() or not any(src.iterdir()):
+            raise ToolError("the app folder is empty: write the files first with write_file")
+        shutil.copytree(src, app, ignore=shutil.ignore_patterns("dist", "__pycache__", ".pytest_cache"))
+    if a.get("_platform") == "android" and (src / "dist" / "debug.keystore").is_file():
+        (app / "dist").mkdir(exist_ok=True)   # same signing key every build, so updates install over the old app
+        shutil.copy2(src / "dist" / "debug.keystore", app / "dist" / "debug.keystore")
     site = work / "site"
     notes = []
     req = app / "requirements.txt"
@@ -1947,17 +1960,78 @@ def t_app_test(pid, a, out, work):
                         "--target", str(site), "-r", str(req)], timeout=240, allow_fail=True,
                        env={"PATH": "/venv/bin:/usr/bin:/bin", "HOME": str(work), "PIP_NO_CACHE_DIR": "1"})
         if rc != 0:
-            return ("DEPENDENCY INSTALL FAILED (nothing was run). The sandbox is offline: fetch missing packages "
-                    "with deps_fetch first and pin the versions it reports in requirements.txt.\n" + _tail(e or o, 3000))
+            raise _DepsFailed("DEPENDENCY INSTALL FAILED (nothing was run). The sandbox is offline: fetch missing "
+                              "packages with deps_fetch first and pin the versions it reports in requirements.txt.\n"
+                              + _tail(e or o, 3000))
         notes.append("installed requirements.txt from the offline cache")
     env = {"PATH": f"{site}/bin:/venv/bin:/usr/lib/go/bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(work),
            "PYTHONPATH": str(site), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
            "TMPDIR": "/tmp", "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1",
            "GOPATH": str(work / "go"), "GOCACHE": "/tmp/gocache", "GOFLAGS": "-mod=mod", "GOPROXY": "off",
            "GOTOOLCHAIN": "local", "GOTELEMETRY": "off", "CGO_ENABLED": "0"}
+    plat = a.get("_platform") or "cli"
+    if plat == "desktop":   # the system Python has GTK 4 (python3-gi) and pytest; the venv does not
+        env["PATH"] = f"{site}/bin:/usr/local/bin:/usr/bin:/bin:/usr/lib/go/bin"
+    if plat == "android":
+        env.update(ANDROID_HOME="/opt/android-sdk", JAVA_HOME="/usr/lib/jvm/default-java")
+        env["PATH"] = "/opt/rebench/bin:" + env["PATH"]
+    return app, env, notes, plat
+
+
+class _Display:
+    """A private virtual screen (Xvfb) for desktop apps; the sandbox has no real display."""
+
+    def __enter__(self):
+        n = next(n for n in range(90, 190) if not Path(f"/tmp/.X{n}-lock").exists()
+                 and not Path(f"/tmp/.X11-unix/X{n}").exists())
+        self.name = f":{n}"
+        self.p = subprocess.Popen(["Xvfb", self.name, "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+        t0 = time.time()
+        while not Path(f"/tmp/.X11-unix/X{n}").exists():
+            if self.p.poll() is not None or time.time() - t0 > 15:
+                raise ToolError("could not start the virtual screen (Xvfb)")
+            time.sleep(0.1)
+        return self
+
+    def env(self, work: Path) -> dict:
+        xdg = work / "xdg"
+        xdg.mkdir(mode=0o700, exist_ok=True)
+        return {"DISPLAY": self.name, "GDK_BACKEND": "x11", "GSK_RENDERER": "cairo", "LIBGL_ALWAYS_SOFTWARE": "1",
+                "XDG_RUNTIME_DIR": str(xdg), "GTK_A11Y": "atspi", "NO_AT_BRIDGE": "0"}
+
+    def __exit__(self, *exc):
+        try:
+            os.killpg(self.p.pid, 9)
+        except ProcessLookupError:
+            pass
+        self.p.wait()
+
+
+def t_app_test(pid, a, out, work):
+    """Creator: run a command on a scratch copy of the app (out/), offline. Python deps come from the
+    project's wheel cache; whatever the command writes to dist/ is saved to out/dist/. Desktop apps get a
+    virtual screen and a D-Bus session, so GUI tests can open windows."""
+    cmd = (a.get("command") or "").strip()
+    if not cmd:
+        raise ToolError("command is required, e.g. 'python3 -m pytest -q' or 'go test ./...'")
+    try:
+        app, env, notes, plat = _app_prepare(pid, a, work)
+    except _DepsFailed as e:
+        return str(e)
+    if plat == "desktop":
+        with _Display() as dsp:
+            env.update(dsp.env(work))
+            return _app_exec(app, env, notes, cmd, a, out, work, gui=True)
+    return _app_exec(app, env, notes, cmd, a, out, work)
+
+
+def _app_exec(app, env, notes, cmd, a, out, work, gui=False):
     t = clamp(a.get("timeout"), 5, 600, 180)
     t0 = time.time()
-    pr = subprocess.Popen(["sh", "-c", cmd], cwd=str(app), env=env, stdin=subprocess.DEVNULL,
+    argv = ["dbus-run-session", "--", "sh", "-c", cmd] if gui else ["sh", "-c", cmd]
+    pr = subprocess.Popen(argv, cwd=str(app), env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
         ob, eb = pr.communicate(timeout=t)
@@ -1986,6 +2060,54 @@ def t_app_test(pid, a, out, work):
         parts.append("--- stderr ---\n" + _tail(e, 6000))
     if kept:
         parts.append("[saved: " + ", ".join(kept) + "]")
+    return "\n".join(parts)
+
+
+def t_app_gui(pid, a, out, work):
+    """Creator, desktop apps: start the app on a virtual screen, do the given actions through its
+    accessibility tree, then report the widget tree (roles, names, texts), its output and a screenshot."""
+    cmd = (a.get("command") or "").strip()
+    if not cmd:
+        raise ToolError("command is required: how to start the app, e.g. 'python3 main.py'")
+    actions = a.get("actions") or []
+    if not isinstance(actions, list) or len(actions) > 60:
+        raise ToolError("actions must be a list (at most 60) of objects like {\"click\": \"Count\"}")
+    try:
+        app, env, notes, _ = _app_prepare(pid, {**a, "_platform": "desktop"}, work)
+    except _DepsFailed as e:
+        return str(e)
+    shot = work / "shot.png"
+    spec = {"cmd": cmd, "cwd": str(app), "actions": actions, "shot": str(shot),
+            "wait": clamp(a.get("wait"), 0, 30, 1), "start_timeout": clamp(a.get("start_timeout"), 3, 120, 25)}
+    (work / "spec.json").write_text(json.dumps(spec))
+    with _Display() as dsp:
+        env.update(dsp.env(work))
+        rc, o, e = run(["dbus-run-session", "--", "/usr/bin/python3", "/app/deskdrive.py", str(work / "spec.json")],
+                       timeout=spec["start_timeout"] + 60 + sum(min(float(x.get("wait", 0) or 0), 30)
+                                                                for x in actions if isinstance(x, dict)),
+                       cwd=str(app), env=env, allow_fail=True)
+    try:
+        r = json.loads(o.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        raise ToolError("the desktop driver failed: " + _tail(e or o, 3000))
+    parts = notes[:]
+    if r.get("error"):
+        parts.append("PROBLEM: " + r["error"])
+    if r.get("windows"):
+        parts.append(f"Window(s): {', '.join(json.dumps(w) for w in r['windows'])} · shown after {r.get('startup_s')}s · "
+                     + ("still running when checked (then closed)" if r.get("running")
+                        else f"the app exited (code {r.get('exit_code')})"))
+    for i, x in enumerate(r.get("actions", []), 1):
+        parts.append(f" {i}. {json.dumps(x.get('action')) if x.get('action') else ''} -> {x['result']}")
+    if r.get("tree"):
+        parts.append("--- widget tree ([role] \"name\" text=...) ---\n" + r["tree"])
+    if (r.get("log") or "").strip():
+        parts.append("--- app output ---\n" + _tail(r["log"], 4000))
+    if shot.is_file():
+        name = f"gui-{time.strftime('%Y%m%d-%H%M%S')}.png"
+        (out / "screens").mkdir(parents=True, exist_ok=True)
+        shutil.copy(shot, out / "screens" / name)
+        parts.append(f"[image: screens/{name}]")
     return "\n".join(parts)
 
 
@@ -2787,6 +2909,9 @@ SELFTEST = {
     "metadata": [["exiftool", "-ver"]],
     "pdf_text": [["pdftotext", "-v"]],
     "app_test": [["go", "version"], ["node", "--version"], ["/venv/bin/python", "-m", "pytest", "--version"]],
+    "app_gui": [["/usr/bin/python3", "-c", "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Atspi', "
+                 "'2.0'); from gi.repository import Gtk, Atspi; print('GTK', Gtk.get_major_version(), "
+                 "Gtk.get_minor_version())"], ["Xvfb", "-help"], ["xdotool", "version"]],
     "svd": [["sh", "-c", "n=$(ls /opt/svd/*.svd.xz | wc -l); [ $n -ge 30 ] && echo $n chip register maps"],
             [_PY, "-c", "import lzma, defusedxml.ElementTree as E; r=E.fromstring(lzma.decompress(open('/opt/svd/STM32F103xx.svd.xz','rb').read())); "
                         "assert any(p.findtext('name')=='RCC' for p in r.iter('peripheral')); print('STM32F103 SVD parses')"]],
@@ -2860,5 +2985,5 @@ IMPL = {
     "binwalk_scan": t_binwalk_scan, "extract": t_extract, "diff": t_diff, "yara": t_yara,
     "pcap": t_pcap, "sigrok": t_sigrok, "python": t_python, "run": t_run, "gdb": t_gdb,
     "browser_test": t_browser_test,
-    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "disk": t_disk, "metadata": t_metadata, "pdf_text": t_pdf_text, "app_test": t_app_test, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
+    "xrefs": t_xrefs, "annotate": t_annotate, "svd": t_svd, "disk": t_disk, "metadata": t_metadata, "pdf_text": t_pdf_text, "app_test": t_app_test, "app_gui": t_app_gui, "capa": t_capa, "floss": t_floss, "goresym": t_goresym, "demangle": t_demangle,
 }

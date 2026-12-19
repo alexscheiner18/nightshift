@@ -38,7 +38,8 @@ CATEGORIES = {
                  "serial consoles, logic analyzer, I2C, SPI flash, SWD/JTAG debug probes",
                  ["hw_devices", "hw_read", "hw_write", "hw_job"]),
     "app": ("Building apps (Creator projects): read and write source, run tests and builds offline, fetch PyPI "
-            "packages, test web pages", ["read_file", "write_file", "edit_file", "app_test", "deps_fetch", "browser_test"]),
+            "packages, test web pages and desktop windows",
+            ["read_file", "write_file", "edit_file", "app_test", "deps_fetch", "browser_test", "app_gui"]),
     "web": ("Web lookup (read-only, public internet): search, read pages and PDFs such as datasheets and manuals",
             ["web_search", "web_read", "pdf_text"]),
     "forensics": ("Disk images (dd, E01): partitions, files incl. deleted, recovery, timelines, carving; file "
@@ -141,12 +142,29 @@ PROMPT_HINTS = [
 def initial_tools(pid: int, prompt: str, schemas) -> tuple[set, list[str]]:
     p = db.one("SELECT kind, platform, web_enabled FROM projects WHERE id=?", pid)
     if p and p["kind"] == "app":   # Creator: builder tools instead of analysis tools
+        import creator
+        if creator.stage(pid) == "spec":   # clean-room analyst: study the original, write only SPEC.md
+            p2 = dict(p)
+            names, cats = _re_tools(pid, prompt, schemas)
+            names |= {"read_file", "write_file", "edit_file", "app_gui" if p2["platform"] == "desktop" else "run"}
+            names.discard("record_finding")
+            if not p2["web_enabled"]:
+                names -= set(CATEGORIES["web"][1])
+            return names & all_tool_names(schemas), ["spec"] + cats
         names = set(APP_CORE) | set(CATEGORIES["app"][1])
         if p["platform"] != "web":
             names.discard("browser_test")
+        if p["platform"] != "desktop":
+            names.discard("app_gui")
+        if p["platform"] == "android" and db.one("SELECT 1 x FROM hw_allowed WHERE project_id=? LIMIT 1", pid):
+            names |= set(CATEGORIES["hardware"][1])
         if not p["web_enabled"]:
             names -= set(CATEGORIES["web"][1])
         return names & all_tool_names(schemas), ["app"]
+    return _re_tools(pid, prompt, schemas, p)
+
+
+def _re_tools(pid: int, prompt: str, schemas, p=None) -> tuple[set, list[str]]:
     cats = set()
     base = db.project_dir(pid)
     for f in db.q("SELECT name FROM files WHERE project_id=?", pid):

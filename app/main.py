@@ -159,7 +159,8 @@ class NewProject(BaseModel):
     model: str | None = None
     num_ctx: int = DEFAULT_CTX
     kind: str = "re"            # re | app (Creator)
-    platform: str | None = None  # app projects: cli | web
+    platform: str | None = None  # app projects: cli | web | desktop | android
+    rebuild: bool = False        # app projects: rebuild an uploaded app (clean room: spec step, then build)
 
 
 class PatchProject(BaseModel):
@@ -187,9 +188,9 @@ def create_project(body: NewProject):
         raise HTTPException(400, "kind must be re or app")
     if body.kind == "app" and body.platform not in creator.PLATFORMS:
         raise HTTPException(400, f"platform must be one of {', '.join(creator.PLATFORMS)}")
-    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx,kind,platform) VALUES(?,?,?,?,?,?)",
+    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx,kind,platform,rebuild) VALUES(?,?,?,?,?,?,?)",
                 body.name.strip()[:100] or "untitled", time.time(), body.model or DEFAULT_MODEL, body.num_ctx,
-                body.kind, body.platform if body.kind == "app" else None)
+                body.kind, body.platform if body.kind == "app" else None, int(body.kind == "app" and body.rebuild))
     return db.one("SELECT * FROM projects WHERE id=?", pid)
 
 
@@ -293,6 +294,21 @@ def raw(pid: int, path: str):
     # Always a download, never rendered: these files are untrusted / model-generated.
     return FileResponse(p, media_type="application/octet-stream", filename=p.name,
                         headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/api/projects/{pid}/image")
+def image(pid: int, path: str):
+    """Screenshots (desktop app runs, phones) shown inline in the run view: PNG files only."""
+    project_or_404(pid)
+    base = db.project_dir(pid).resolve()
+    p = (base / path.lstrip("/")).resolve()
+    if base not in p.parents or not p.is_file() or p.suffix.lower() != ".png":
+        raise HTTPException(404, "image not found")
+    with open(p, "rb") as f:
+        if f.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise HTTPException(415, "not a PNG")
+    return FileResponse(p, media_type="image/png", headers={
+        "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'"})
 
 
 @app.get("/api/projects/{pid}/view")

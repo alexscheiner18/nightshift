@@ -302,6 +302,16 @@ SCHEMAS = [
         "deps_fetch. Files the command writes to dist/ are kept (out/dist/). Returns exit code, stdout, stderr.",
         {"command": S, "timeout": {"type": "integer", "description": "seconds, default 180, max 600"}},
         ["command"]),
+    _fn("app_gui", "Desktop apps: start the app on a virtual screen, then do actions in order and report the "
+        "window, the widget tree (role, name, text of every visible widget), the app's output, and a screenshot "
+        "you can see. Actions: {\"click\": \"Count\"} presses the widget with that name, {\"fill\": \"text#1\", "
+        "\"text\": \"hi\"} sets the text of the 1st widget with role 'text' (any widget: name or 'role#n'), "
+        "{\"type\": \"abc\"}, {\"key\": \"Return\"}, {\"click_xy\": [x, y]}, {\"wait\": 1.5}. Check results by reading "
+        "the tree after the actions.",
+        {"command": {"type": "string", "description": "how to start the app, e.g. 'python3 main.py'"},
+         "actions": {"type": "array", "items": {"type": "object"}},
+         "wait": {"type": "number", "description": "seconds to wait after the actions before reading, default 1"}},
+        ["command"]),
     _fn("deps_fetch", "Download Python packages from PyPI (pre-built wheels only, with their dependencies) so "
         "app_test can install them offline. Give exact pins when you can, e.g. ['rich==13.9.4', 'click'].",
         {"packages": {"type": "array", "items": {"type": "string"}}}, ["packages"]),
@@ -310,9 +320,9 @@ SCHEMAS = [
 SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
              "read_symbol", "diff",
              "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb", "browser_test",
-             "capa", "floss", "goresym", "demangle", "xrefs", "annotate", "svd", "disk", "metadata", "pdf_text", "app_test"}
+             "capa", "floss", "goresym", "demangle", "xrefs", "annotate", "svd", "disk", "metadata", "pdf_text", "app_test", "app_gui"}
 TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
-            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "disk": 1900, "metadata": 620, "pdf_text": 200, "app_test": 900, "binwalk_scan": 320, "yara": 320}
+            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "disk": 1900, "metadata": 620, "pdf_text": 200, "app_test": 900, "app_gui": 400, "binwalk_scan": 320, "yara": 320}
 
 # ---------------------------------------------------------------- local tools
 
@@ -382,6 +392,7 @@ def _out_path(pid, path):
 
 def t_write_file(pid, run_id, path, content, append=False, **_):
     p = _out_path(pid, path)
+    creator.check_write(pid, str(path))
     p.parent.mkdir(parents=True, exist_ok=True)
     data = str(content)
     if (p.stat().st_size if append and p.exists() else 0) + len(data.encode()) > OUT_MAX:
@@ -394,6 +405,7 @@ def t_write_file(pid, run_id, path, content, append=False, **_):
 
 def t_edit_file(pid, run_id, path, old, new, **_):
     p = _out_path(pid, path)
+    creator.check_write(pid, str(path))
     if not p.is_file():
         raise ToolError(f"no such file under out/: {path}")
     t = p.read_text(encoding="utf-8")
@@ -426,8 +438,18 @@ LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding
          "read_file": creator.t_read_file, "deps_fetch": creator.t_deps_fetch}
 
 
+# Tools that look inside the original app; a clean-room build run may not use them.
+ANALYSIS = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile",
+            "decompile_managed", "read_symbol", "diff", "yara", "binwalk_scan", "extract", "run", "gdb", "capa",
+            "floss", "goresym", "demangle", "xrefs", "annotate", "record_finding"}
+
+
 def execute(pid: int, run_id: int, name: str, args: dict) -> str:
     args = args or {}
+    try:
+        creator.check_tool(pid, name, ANALYSIS)
+    except creator.AppError as e:
+        raise ToolError(str(e))
     if name in LOCAL:
         try:
             return LOCAL[name](pid, run_id, **args)
@@ -436,6 +458,10 @@ def execute(pid: int, run_id: int, name: str, args: dict) -> str:
         except (web.WebError, creator.AppError) as e:
             raise ToolError(str(e))
     if name in SANDBOXED:
+        if name in ("app_test", "app_gui"):  # the sandbox needs the app's platform (it cannot read the database)
+            args = {**args, "_platform": creator.platform(pid)}
+            if creator.stage(pid) == "spec":   # the analyst runs the ORIGINAL app (the uploads)
+                args["_originals"] = [f["name"] for f in db.q("SELECT name FROM files WHERE project_id=?", pid)]
         try:
             return sandbox.call(pid, name, args, TIMEOUTS.get(name, 200))
         except sandbox.SandboxError as e:

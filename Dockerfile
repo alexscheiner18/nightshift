@@ -80,6 +80,29 @@ COPY --from=pycdc --chmod=755 /opt/pycdc /opt/pycdc
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       sleuthkit testdisk foremost ewf-tools libimage-exiftool-perl acpica-tools dosfstools mtools poppler-utils golang-go nodejs \
  && rm -rf /var/lib/apt/lists/*
+# Creator, Linux desktop apps: GTK 4 for the system Python, a virtual screen to run them headless,
+# xdotool to click and type, scrot for screenshots, dpkg-deb (base image) for .deb packages.
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      python3-gi python3-gi-cairo gir1.2-gtk-4.0 python3-pytest xvfb xauth xdotool scrot x11-utils \
+      dbus dbus-x11 fonts-dejavu-core adwaita-icon-theme at-spi2-core gir1.2-atspi-2.0 zip \
+ && rm -rf /var/lib/apt/lists/*
+# Creator, Android apps (the JDK is already here for Ghidra): Google's Android build tools and platform (official zips, SHA-1 from Google's
+# repository2-3.xml). Off unless built with --build-arg ANDROID_SDK=yes, which means the user has read and
+# accepted the Android SDK License Agreement (https://developer.android.com/studio/terms).
+ARG ANDROID_SDK=no
+ARG ANDROID_BT_URL=https://dl.google.com/android/repository/build-tools_r36.1_linux.zip
+ARG ANDROID_BT_SHA1=936a0d6bd5ae3e2118a7567dddbc95ff67ed46e9
+ARG ANDROID_PF_URL=https://dl.google.com/android/repository/platform-36_r02.zip
+ARG ANDROID_PF_SHA1=2c1a80dd4d9f7d0e6dd336ec603d9b5c55a6f576
+RUN if [ "$ANDROID_SDK" = yes ]; then set -e; \
+      mkdir -p /opt/android-sdk/build-tools /opt/android-sdk/platforms /tmp/asdk; \
+      curl -fsSL -o /tmp/asdk/bt.zip "$ANDROID_BT_URL" && echo "$ANDROID_BT_SHA1  /tmp/asdk/bt.zip" | sha1sum -c -; \
+      curl -fsSL -o /tmp/asdk/pf.zip "$ANDROID_PF_URL" && echo "$ANDROID_PF_SHA1  /tmp/asdk/pf.zip" | sha1sum -c -; \
+      unzip -q /tmp/asdk/bt.zip -d /tmp/asdk/bt && mv /tmp/asdk/bt/* /opt/android-sdk/build-tools/36.1.0; \
+      unzip -q /tmp/asdk/pf.zip -d /tmp/asdk/pf && mv /tmp/asdk/pf/* /opt/android-sdk/platforms/android-36; \
+      rm -rf /tmp/asdk; chmod -R a+rX /opt/android-sdk; \
+    fi
+COPY --chmod=755 app/bin/apkbuild /opt/rebench/bin/apkbuild
 ARG UEFIEXTRACT_URL=https://github.com/LongSoft/UEFITool/releases/download/A78/UEFIExtract_NE_A78_x64_linux.zip
 ARG UEFIEXTRACT_SHA256=c77cdfbffd5654e639da24af1500de061d2d5f6807736ea4407e65d136a874b6
 RUN curl -fsSL -o /tmp/ue.zip "$UEFIEXTRACT_URL" && echo "$UEFIEXTRACT_SHA256  /tmp/ue.zip" | sha256sum -c - \

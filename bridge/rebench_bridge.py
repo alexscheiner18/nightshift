@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.0"
+VERSION = "1.1"
 CFG_PATH = Path(os.environ.get("REBENCH_BRIDGE_CONFIG", "/etc/rebench-bridge/config.json"))
 CFG = json.loads(CFG_PATH.read_text())
 TOKEN = CFG["token"]
@@ -57,6 +57,7 @@ OPS = {
     "logic_capture": ("read", "logic"), "i2c_dump": ("read", "i2c"), "spi_flash_read": ("read", "spi"),
     "i2c_scan": ("caution", "i2c"), "swd_dump": ("caution", "swd"), "swd_regs": ("caution", "swd"),
     "serial_send": ("write", "serial"), "spi_flash_write": ("write", "spi"), "swd_program": ("write", "swd"),
+    "android_info": ("read", "android"), "android_screenshot": ("read", "android"), "apk_install": ("write", "android"),
 }
 
 # USB IDs of common adapters -> (kind, how the tool addresses them)
@@ -237,7 +238,32 @@ def devices() -> list[dict]:
         if TEST:
             out.append({"id": "logic:demo", "kind": "logic", "label": "TEST sigrok demo device",
                         "ops": ["logic_capture"]})
+    out += _android_devices()
     out.append({"id": "host", "kind": "host", "label": f"this machine ({socket.gethostname()})", "ops": ["host_info"]})
+    return out
+
+
+def _android_devices() -> list[dict]:
+    """Android phones over USB debugging (adb). Only phones that authorised this machine are usable."""
+    if not shutil.which("adb"):
+        return []
+    try:
+        rc, o, _ = sh(["adb", "devices", "-l"], timeout=20)
+    except BridgeError:
+        return []
+    out = []
+    for line in o.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 2 or not re.fullmatch(r"[A-Za-z0-9._:-]+", parts[0]):
+            continue
+        serial, state = parts[0], parts[1]
+        model = next((p.split(":", 1)[1] for p in parts if p.startswith("model:")), "Android device")
+        if state == "device":
+            out.append({"id": f"android:{serial}", "kind": "android", "label": f"{model} (USB debugging)",
+                        "serial": serial, "ops": ["android_info", "android_screenshot", "apk_install"]})
+        else:
+            out.append({"id": f"android:{serial}", "kind": "android", "serial": serial, "ops": [],
+                        "label": f"{model}: {state} (unlock the phone and allow USB debugging for this computer)"})
     return out
 
 
@@ -696,6 +722,61 @@ def op_swd_program(job, dev, p):
     if "Verified OK" not in out and "verified" not in out.lower():
         raise BridgeError("programming was not verified; the backup is " + backup.name + ". " + out[-600:])
     job.log(f"programmed {len(job.data)} bytes at {addr:#x}, verified, reset. Previous contents: {backup.name}")
+
+
+# ---------------------------------------------------------------- operations: Android (adb)
+
+def _adb(dev) -> list[str]:
+    return ["adb", "-s", dev["serial"]]
+
+
+def _screencap(job, dev, name="screen.png"):
+    r = subprocess.run(_adb(dev) + ["exec-out", "screencap", "-p"], capture_output=True, timeout=30)
+    if r.returncode == 0 and r.stdout[:8] == b"\x89PNG\r\n\x1a\n":
+        job.file(name).write_bytes(r.stdout)
+        return True
+    return False
+
+
+def op_android_info(job, dev, p):
+    props = job.run(_adb(dev) + ["shell", "getprop"], timeout=30)
+    keep = ("ro.product.model", "ro.product.manufacturer", "ro.build.version.release", "ro.build.version.sdk",
+            "ro.product.cpu.abi", "ro.build.display.id")
+    lines = [l for l in props.splitlines() if any(f"[{k}]" in l for k in keep)]
+    job.file("device.txt").write_text("\n".join(lines) + "\n")
+    job.log("; ".join(lines))
+
+
+def op_android_screenshot(job, dev, p):
+    if not _screencap(job, dev):
+        raise BridgeError("could not take a screenshot (is the phone unlocked?)")
+    job.log("saved screen.png")
+
+
+def op_apk_install(job, dev, p):
+    if not job.data or job.data[:2] != b"PK":
+        raise BridgeError("no APK sent (an APK is a zip file)")
+    apk = job.file("app.apk")
+    apk.write_bytes(job.data)
+    out = job.run(_adb(dev) + ["install", "-r", "-t", str(apk)], timeout=300)
+    msg = [f"installed: {out.strip()[-200:]}"]
+    pkg = str(p.get("package") or "")
+    if pkg:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+", pkg):
+            raise BridgeError("package must be a Java package name like io.rebench.app")
+        job.run(_adb(dev) + ["logcat", "-c"], timeout=30)
+        job.run(_adb(dev) + ["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=60)
+        time.sleep(num(p.get("seconds"), 1, 30, "seconds", 4))
+        _, o, _ = sh(_adb(dev) + ["shell", "pidof", pkg], timeout=20)
+        msg.append(f"launched {pkg}: " + ("running" if o.strip() else "NOT running (crashed or exited)"))
+        _, log, _ = sh(_adb(dev) + ["logcat", "-d", "-v", "brief", "AndroidRuntime:E", "ActivityManager:W", "*:S"],
+                       timeout=30)
+        job.file("logcat.txt").write_text(log)
+        if "FATAL EXCEPTION" in log:
+            msg.append("CRASH: see logcat.txt")
+        if _screencap(job, dev):
+            msg.append("screenshot: screen.png")
+    job.log(". ".join(msg))
 
 
 # ---------------------------------------------------------------- HTTP

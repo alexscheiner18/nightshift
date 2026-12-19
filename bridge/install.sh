@@ -15,6 +15,9 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
   dmidecode acpica-tools lm-sensors pciutils usbutils sudo util-linux >/dev/null
 # acpidump comes from acpica-tools on Debian; on some releases it is a separate package
 command -v acpidump >/dev/null || apt-get install -y -qq acpidump >/dev/null 2>&1 || true
+# Android phones (Creator: install and try apps the model built). Optional; the udev rules let plugdev use them.
+apt-get install -y -qq --no-install-recommends adb android-sdk-platform-tools-common >/dev/null 2>&1 \
+  || apt-get install -y -qq --no-install-recommends adb >/dev/null 2>&1 || echo "   (adb not available: no Android support)"
 
 echo "== user $U"
 id $U >/dev/null 2>&1 || useradd --system --home-dir /var/lib/rebench-bridge --shell /usr/sbin/nologin $U

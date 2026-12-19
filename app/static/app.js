@@ -264,8 +264,10 @@ function projectList(projects, busy, apps = false) {
 }
 
 // ------------------------------------------------------------------ creator (apps)
-const PLATFORM_NAMES = { cli: "Command line", web: "Web app" };
+const PLATFORM_NAMES = { cli: "Command line", web: "Web app", desktop: "Linux desktop", android: "Android" };
 const PLATFORM_HINTS = {
+  desktop: "e.g. “A window where I pick a firmware file and it shows its strings in a searchable list, with a Copy button”",
+  android: "e.g. “An app with a big counter button and a reset button that remembers the count after a restart”",
   cli: "e.g. “A tool that takes a firmware .bin and prints every printable string with its offset, with --min-len and --json options”",
   web: "e.g. “A page where I paste a hex dump of a serial capture and it decodes the frames into a table, with CSV export”",
 };
@@ -285,12 +287,20 @@ async function renderCreator() {
   const modelSel = el("select", {}, mdl.models.map((m) => el("option", { value: m.name,
     selected: m.name === mdl.default_model, text: `${m.name} (${gb(m.size)})` })));
   const msg = el("span", { class: "dim small" });
+  const orig = el("input", { type: "file", multiple: true });
   const go = el("button", { text: "Build it", onclick: async () => {
     if (!desc.value.trim()) { msg.textContent = "Describe what the app should do first."; return; }
     go.disabled = true;
     try {
+      const rebuild = orig.files.length > 0;
       const p = await api("POST", "/api/projects", { name: name.value.trim() || "untitled app", kind: "app",
-        platform: plat.value, model: modelSel.value, num_ctx: mdl.default_ctx || 131072 });
+        platform: plat.value, model: modelSel.value, num_ctx: mdl.default_ctx || 131072, rebuild });
+      for (const f of orig.files) {
+        msg.textContent = `Uploading ${f.name}…`;
+        const fd = new FormData(); fd.append("file", f);
+        const up = await fetch(`/api/projects/${p.id}/files`, { method: "POST", body: fd });
+        if (!up.ok) throw new Error(`upload of ${f.name} failed (${up.status})`);
+      }
       const r = await api("POST", `/api/projects/${p.id}/runs`, { prompt: desc.value.trim() });
       location.hash = `#/p/${p.id}/r/${r.id}`;
     } catch (e) { msg.textContent = e.message; go.disabled = false; }
@@ -306,10 +316,16 @@ async function renderCreator() {
         "keeps fixing it until its tests pass. Every change is saved as a version you can go back to." }),
       el("div", { class: "row" }, name, plat),
       desc,
+      el("details", { class: "small", style: "margin-top:8px" },
+        el("summary", { text: "Rebuild an existing app instead (optional)" }),
+        el("p", { class: "dim small", text: "Upload the app you want your own version of (a program, an APK, a zip). " +
+          "Clean room: first the model studies it and writes SPEC.md, a description of what it does with no code. " +
+          "Then a second run builds your new app from the spec alone, without the original." }),
+        orig),
       el("div", { class: "row", style: "margin-top:8px" }, el("span", { class: "dim small", text: "Model" }), modelSel,
         el("span", { class: "grow" }), msg, go),
-      el("p", { class: "dim small", text: "Now: command-line tools (Python or Go) and web apps that run in the browser. " +
-        "Linux desktop apps, rebuilding an existing app, and Android come next." })),
+      el("p", { class: "dim small", text: "Command-line tools (Python or Go), web apps that run in the browser, Linux " +
+        "desktop apps (GTK, with a .deb package) and Android apps (APK; install it on a phone through the hardware bridge)." })),
     projectList(projects.filter((p) => p.kind === "app"), busy, true));
 }
 
@@ -507,7 +523,13 @@ async function renderProject(pid, runId) {
   if (isApp) {
     drawVersions(p.versions || []); drawPreview(p.versions || []);
     filesCard.querySelector("h2").textContent = "Uploads";
-    view.replaceChildren(settings, askCard, prevCard, runCard, outCard, verCard, histCard, filesCard);
+    const extra = [];
+    if (p.platform === "android") {   // a phone on the hardware bridge to install and try the APK on
+      const hwCard = el("div", { class: "card", hidden: true });
+      drawHardwareCard(hwCard, pid);
+      extra.push(hwCard);
+    }
+    view.replaceChildren(settings, askCard, prevCard, runCard, outCard, verCard, histCard, filesCard, ...extra);
   } else {
     drawFindings(p.findings);
     const hwCard = el("div", { class: "card", hidden: true });
@@ -549,6 +571,8 @@ function stepEl(s) {
         el("span", { class: "name", text: s.tool }), " ", argText(s.tool, s.args), " ",
         el("span", { class: "sid", text: `[step ${s.id}] ${m.ms ?? "?"}ms · ${m.chars ?? 0} chars` })),
       el("pre", { text: s.content || "" }),
+      ...[...(s.content || "").matchAll(/\[image: ([^\]\n]+\.png)\]/g)].map((m) => el("img", { class: "shot", loading: "lazy",
+        alt: "screenshot", src: `/api/projects/${(location.hash.match(/#\/p\/(\d+)/) || [])[1]}/image?path=${encodeURIComponent(m[1])}` })),
       more && el("a", { href: "javascript:void 0", class: "small", text: "Show full output",
         onclick: () => showStep(s.id) })));
   }

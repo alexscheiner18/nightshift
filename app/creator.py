@@ -11,7 +11,13 @@ with write_file/edit_file). Each request is a normal run with a builder prompt a
 After every run the app folder is saved as a version (only if something changed); a version can be
 restored, and the app can be downloaded as a zip.
 
-Phase 1 platforms: command-line tools (Python or Go) and web apps (static HTML/CSS/JS)."""
+Platforms: command-line tools (Python or Go), web apps (static HTML/CSS/JS), Linux desktop apps (Python +
+GTK 4, driven on a virtual screen with app_gui) and Android apps (Java, built to an APK without Gradle).
+
+Rebuilding an existing app (clean room): when the user uploads an app to an app project, the first run is a
+SPEC run. It studies the original with the analysis tools (running it, decompiling) and writes only SPEC.md,
+a description of what the app does, never its code. A BUILD run is then queued automatically; it writes
+new code from SPEC.md alone, and the analysis tools are not available to it."""
 import hashlib
 import io
 import json
@@ -29,7 +35,11 @@ import db
 PLATFORMS = {
     "cli": "Command line",
     "web": "Web",
+    "desktop": "Linux desktop",
+    "android": "Android",
 }
+SPEC = "SPEC.md"
+STAGE: dict[int, str] = {}     # project id -> stage of its current run ("spec" | "build"); one run at a time
 VERSIONS = db.DATA / "app_versions"
 WHEEL_CAP = 400 << 20          # total size of a project's downloaded packages
 SNAP_SKIP = {"dist"}           # build output is not part of a version
@@ -38,7 +48,8 @@ db.ex("""CREATE TABLE IF NOT EXISTS app_versions(
   id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, n INTEGER NOT NULL, run_id INTEGER,
   summary TEXT NOT NULL, files INTEGER NOT NULL, digest TEXT NOT NULL, created REAL NOT NULL)""")
 for _sql in ("ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT 're'",
-             "ALTER TABLE projects ADD COLUMN platform TEXT"):
+             "ALTER TABLE projects ADD COLUMN platform TEXT",
+             "ALTER TABLE projects ADD COLUMN rebuild INTEGER NOT NULL DEFAULT 0"):
     try:
         db.ex(_sql)
     except Exception:
@@ -52,6 +63,54 @@ class AppError(Exception):
 def is_app(pid: int) -> bool:
     r = db.one("SELECT kind FROM projects WHERE id=?", pid)
     return bool(r and r["kind"] == "app")
+
+
+def platform(pid: int) -> str:
+    r = db.one("SELECT platform FROM projects WHERE id=?", pid)
+    return (r or {}).get("platform") or "cli"
+
+
+def has_original(pid: int) -> bool:
+    """A rebuild project (the user chose 'rebuild an existing app') whose uploads are the original app."""
+    r = db.one("SELECT rebuild FROM projects WHERE id=?", pid)
+    return bool(r and r["rebuild"] and db.one("SELECT 1 x FROM files WHERE project_id=? LIMIT 1", pid))
+
+
+def begin(pid: int) -> str:
+    """Called when a run starts: fix its stage for the whole run."""
+    st = "spec" if has_original(pid) and not (app_dir(pid) / SPEC).is_file() else "build"
+    STAGE[pid] = st
+    return st
+
+
+def stage(pid: int) -> str:
+    return STAGE.get(pid) or ("spec" if has_original(pid) and not (app_dir(pid) / SPEC).is_file() else "build")
+
+
+def check_write(pid: int, rel: str):
+    """In a spec run the only file that may be written is SPEC.md (no code from the original)."""
+    if is_app(pid) and stage(pid) == "spec" and rel.strip("/").replace("out/", "", 1) != SPEC:
+        raise AppError(f"this is the clean-room SPEC step: write only {SPEC} (a description of behaviour, no code). "
+                       "The build step that follows writes the code.")
+
+
+def check_tool(pid: int, name: str, analysis_tools: set):
+    """In a build run of a rebuilt app, the original app is off limits (clean room)."""
+    if is_app(pid) and has_original(pid) and stage(pid) == "build" and name in analysis_tools:
+        raise AppError(f"clean room: {name} is not available while building. Work only from {SPEC}; if it is "
+                       "missing something, say so in your answer (the user can run a new spec step).")
+
+
+def after_run(pid: int, run_id: int, status: str, request: str) -> int | None:
+    """After a successful spec run, queue the build run. -> new run id."""
+    st = STAGE.pop(pid, None)
+    if st != "spec" or status != "done" or not (app_dir(pid) / SPEC).is_file():
+        return None
+    p = db.one("SELECT model, num_ctx, num_gpu FROM projects WHERE id=?", pid)
+    prompt = (f"Build the app described in {SPEC} (clean room: work only from the spec, not from the original app). "
+              f"The user's request was:\n{request}")
+    return db.ex("INSERT INTO runs(project_id,prompt,model,num_ctx,num_gpu,status,created) VALUES(?,?,?,?,?,?,?)",
+                 pid, prompt, p["model"], p["num_ctx"], p.get("num_gpu"), "queued", time.time())
 
 
 def app_dir(pid: int) -> Path:
@@ -239,12 +298,40 @@ inline. Plain modern JavaScript: no frameworks, no build step, no CDN links or o
 - Include a self-test: a tests.html (or a ?selftest URL flag) that exercises the logic and prints PASS/FAIL, \
 and test the real page with browser_test (path 'out/index.html'; use script to click things and read results).
 - README.md: what it does and how to use it.""",
+    "desktop": """Platform: LINUX DESKTOP APP (a window with widgets) in Python 3 + GTK 4 (PyGObject).
+- Use the SYSTEM Python: 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk, GLib'. Structure: a Gtk.Application with an application_id like 'io.rebench.<name>', a Gtk.ApplicationWindow with a clear title, and logic in a separate module (no GTK imports) so it can be unit-tested. Entry point main.py.
+- Give every button a visible label and set a tooltip or accessible label on inputs (widget.update_property([Gtk.AccessibleProperty.LABEL], ["Input"])) so they can be found and tested.
+- Test the logic with pytest (tests/), then test the REAL WINDOW with app_gui: start it ('python3 main.py'), fill inputs, click buttons, and check the results in the widget tree; look at the screenshot to check the layout. Third-party packages: deps_fetch (pure-Python wheels only; GTK itself is provided).
+- Packaging: also build a .deb into dist/ with app_test: a folder dist/pkg with DEBIAN/control (Package, Version, Architecture: all, Depends: python3, python3-gi, gir1.2-gtk-4.0, Maintainer, Description), the app in /opt/<name>/, a launcher /usr/bin/<name> (sh script: exec python3 /opt/<name>/main.py "$@") and a /usr/share/applications/<name>.desktop file; then 'dpkg-deb --root-owner-group --build dist/pkg dist/<name>.deb' and remove dist/pkg. README.md: install with 'sudo apt install ./<name>.deb', or run 'python3 main.py'.""",
+    "android": """Platform: ANDROID APP in Java (no Kotlin, no Gradle, no AndroidX or other libraries: only the Android framework, API level 26 to 36).
+- Layout of the app folder: AndroidManifest.xml (package attribute set, e.g. io.rebench.<name>; one launcher activity with android:exported="true"), res/ (layout/*.xml, values/strings.xml, optional drawable/), src/<package path>/*.java. Put the logic in plain Java classes that do not import android.* so it can be tested on the desktop JVM.
+- Build with app_test command 'apkbuild' (compiles resources with aapt2, Java with javac, dex with d8, signs with the project's debug key; result dist/app.apk, plus a report of the package name and permissions). Read compile errors carefully, fix, rebuild.
+- Tests: plain Java test classes in tests/ with a main method that checks the logic and prints PASS/FAIL and exits non-zero on failure; run with 'javac -d /tmp/t src/<path>/Logic.java tests/LogicTest.java && java -cp /tmp/t LogicTest'.
+- Ask only for the permissions the app needs. If the project has an Android phone on the hardware bridge, you may install and launch the APK with hw_write op apk_install (file 'out/dist/app.apk', package=<package name>); the user approves it on their side. It returns a screenshot and any crash log.
+- README.md: what it does, how to install (adb install dist/app.apk, or copy the APK to the phone).""",
 }
+
+SPEC_PROMPT = """You are the ANALYST in a clean-room rebuild. The user uploaded an existing app and wants their own app that does the same job. Your only output is the file {spec}: a precise description of the app's BEHAVIOUR that another engineer will build from without ever seeing the original.
+
+How you work:
+1. Examine the original with the analysis tools: file_info, strings, run it with inputs (run/app tools), decompile where behaviour is unclear (decompile, decompile_managed). Observe, then confirm by running.
+2. Write {spec} with write_file (path '{spec}'). Describe: purpose; every feature; inputs and outputs (command-line options, screens and their controls, file formats with field layouts, network protocol messages); exact output formats where compatibility matters (show a short example); error cases and messages; edge cases you tested; anything you could not determine (say so).
+3. Do NOT copy code: no source, pseudo-code or decompiled listings, no copied functions, artwork, icons or long texts. Describe algorithms in words or as math (e.g. "CRC-32/IEEE over the payload"). Short UI labels and format constants are fine. Never include keys, passwords or personal data found in the original.
+4. Finish with a short answer summarising the spec. Do not write any other file: the build step follows."""
 
 
 def prompt(pid: int, task: str, web_txt: str, memory_block: str) -> str:
     p = db.one("SELECT name, platform FROM projects WHERE id=?", pid)
     plat = (p or {}).get("platform") or "cli"
+    originals = db.q("SELECT name, size FROM files WHERE project_id=? ORDER BY id", pid)
+    if stage(pid) == "spec":
+        return (SPEC_PROMPT.format(spec=SPEC) + f"\n\nTarget platform of the new app: {PLATFORMS.get(plat, plat)}."
+                f"\nThe original app (uploaded files):\n"
+                + "\n".join(f"- {f['name']} ({f['size']} bytes)" for f in originals)
+                + f"\n\n{web_txt}{memory_block}").rstrip()
+    clean = (f"\nCLEAN ROOM: this app is a rebuild of an existing app. Build ONLY from {SPEC} (read it first with "
+             f"read_file). The original app's files are not yours to inspect and the analysis tools are off.\n"
+             if has_original(pid) else "")
     files = [f"- {x.relative_to(app_dir(pid)).as_posix()} ({x.stat().st_size} bytes)"
              for x in sorted(app_dir(pid).rglob("*")) if x.is_file()][:200]
     hist = versions(pid)[:8]
@@ -253,7 +340,7 @@ def prompt(pid: int, task: str, web_txt: str, memory_block: str) -> str:
     return f"""You are a careful software engineer building an app for the user: '{p['name'] if p else 'app'}'.
 
 {PLATFORM_RULES.get(plat, PLATFORM_RULES['cli'])}
-
+{clean}
 How you work:
 1. Read what exists first (list_files, read_file) and the change history below; change only what the request \
 needs and keep everything else working.

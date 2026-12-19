@@ -32,12 +32,16 @@ OPS = {
     "serial_send": ("write", "serial", "send text to a serial console and record the reply (data, baud, seconds)"),
     "spi_flash_write": ("write", "spi", "write an image to the flash chip (backup is read first; verified after)"),
     "swd_program": ("write", "swd", "program a microcontroller (target, address, file; backup first, verified)"),
+    "android_info": ("read", "android", "model, Android version, CPU of a phone with USB debugging on"),
+    "android_screenshot": ("read", "android", "screenshot of the phone's screen"),
+    "apk_install": ("write", "android", "install an APK on the phone (file=out/dist/app.apk), launch it "
+                    "(package=<name>), report crash logs and a screenshot"),
 }
 WAIT_READ = 15 * 60       # a tool call waits this long for a job, then hands back a job id
 APPROVAL_TIMEOUT = 30 * 60
 MAX_WRITE_FILE = 64 << 20
 PARAM_KEYS = ("baud", "seconds", "seconds_each", "samplerate", "samples", "channels", "trigger", "address",
-              "length", "chip", "target", "retries", "data", "speed_khz")
+              "length", "chip", "target", "retries", "data", "speed_khz", "package")
 
 
 class HwError(Exception):
@@ -385,6 +389,8 @@ def collect(pid: int, bname: str, st: dict) -> str:
                                   f"(job='{bname}/{st['id']}') again")
             rel = p.relative_to(db.project_dir(pid)).as_posix()
             out.append(f"{rel}  ({f['size']} bytes, sha256 {f['sha256'][:16]}...)")
+            if p.suffix.lower() == ".png" and f["size"] < 4 << 20:
+                out.append(f"[image: {rel}]")
             pv = _preview(p)
             if pv:
                 prev.append(f"--- {rel} ---\n{pv}")
@@ -472,7 +478,7 @@ def t_hw_write(pid, run_id, device, op, reason="", file="", **args):
         risk, full, b, d = _check(pid, device, op, {"caution", "write"})
         params = _params(args)
         data, finfo = None, ""
-        if op in ("spi_flash_write", "swd_program"):
+        if op in ("spi_flash_write", "swd_program", "apk_install"):
             if not file:
                 raise HwError(f"{op} needs file=<project path of the image to write>")
             base = db.project_dir(pid).resolve()

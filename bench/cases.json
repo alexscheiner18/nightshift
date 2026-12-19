@@ -318,5 +318,107 @@
         ]
       }
     }
+  },
+  {
+    "id": "tempgtk",
+    "skill": "Creator (Linux desktop, GTK 4): a window app with exact widget names; graded by driving the real window on a virtual screen",
+    "app": {
+      "platform": "desktop"
+    },
+    "files": [],
+    "prompt": "Build a Linux desktop app (Python + GTK 4) that converts temperatures. The window title is 'Temp Converter'. It has a text entry whose accessible label is 'Celsius', a button labelled 'Convert', and a label that shows the result in Fahrenheit with exactly one decimal followed by ' °F' (for example '98.6 °F'). If the input is not a number, the label shows 'Not a number'. Include pytest tests for the conversion, test the real window, and build a .deb into dist/.",
+    "expect": [],
+    "grade_app": {
+      "desktop": [
+        {
+          "cmd": "python3 main.py",
+          "actions": [
+            {
+              "fill": "Celsius",
+              "text": "37"
+            },
+            {
+              "click": "Convert"
+            }
+          ],
+          "expect": [
+            "98.6 °F"
+          ]
+        },
+        {
+          "cmd": "python3 main.py",
+          "actions": [
+            {
+              "fill": "Celsius",
+              "text": "-40"
+            },
+            {
+              "click": "Convert"
+            }
+          ],
+          "expect": [
+            "-40.0 °F"
+          ]
+        },
+        {
+          "cmd": "python3 main.py",
+          "actions": [
+            {
+              "fill": "Celsius",
+              "text": "abc"
+            },
+            {
+              "click": "Convert"
+            }
+          ],
+          "expect": [
+            "Not a number"
+          ]
+        }
+      ],
+      "commands": [
+        {
+          "cmd": "ls dist/*.deb && dpkg-deb -I dist/*.deb | grep -i 'Depends:.*gtk'",
+          "expect": [
+            "gir1.2-gtk-4.0"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "tallyrebuild",
+    "skill": "Creator (clean-room rebuild): study a stripped Go binary, write SPEC.md, then rebuild it in Python from the spec alone; graded on hidden inputs against the original's behaviour",
+    "app": {
+      "platform": "cli",
+      "rebuild": true
+    },
+    "files": [
+      "out/tally/tally"
+    ],
+    "prompt": "This is a command-line tool I use (tally). Make me my own version of it in Python (entry point main.py) that behaves exactly the same: same options, same output format, same ordering.",
+    "expect": [],
+    "grade_app": {
+      "commands": [
+        {
+          "cmd": "printf 'apple\\nBanana\\napple\\nbanana\\n\\ncherry\\nApple\\nbanana\\n' | python3 main.py",
+          "expect": [
+            "    2  apple\n    2  banana\n    1  Apple\n    1  Banana\n    1  cherry\n-- 7 lines, 5 distinct"
+          ]
+        },
+        {
+          "cmd": "printf 'apple\\nBanana\\napple\\nbanana\\n\\ncherry\\nApple\\nbanana\\n' | python3 main.py -i",
+          "expect": [
+            "    3  apple\n    3  banana\n    1  cherry\n-- 7 lines, 3 distinct"
+          ]
+        },
+        {
+          "cmd": "printf 'apple\\nBanana\\napple\\nbanana\\n\\ncherry\\nApple\\nbanana\\n' | python3 main.py -i -n 1",
+          "expect": [
+            "    3  apple\n-- 7 lines, 3 distinct"
+          ]
+        }
+      ]
+    }
   }
 ]

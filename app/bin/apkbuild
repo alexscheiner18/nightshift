@@ -1,0 +1,47 @@
+#!/bin/sh
+# Build an Android app (Java, framework only) into dist/app.apk without Gradle. Runs in the offline sandbox.
+# Layout: AndroidManifest.xml, res/, src/**/*.java (optional assets/). Signs with dist/debug.keystore (made once).
+set -eu
+SDK=${ANDROID_HOME:-/opt/android-sdk}
+BT=$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)
+JAR=$(ls -d "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)
+if [ -z "$BT" ] || [ -z "$JAR" ]; then
+  echo "The Android SDK is not installed in this RE Bench image (the image must be built with ANDROID_SDK=yes" \
+       "after the user accepts the Android SDK license). Nothing was built." >&2
+  exit 3
+fi
+MIN=${MIN_SDK:-26}
+TARGET=$(basename "$(dirname "$JAR")" | sed 's/android-//; s/[^0-9].*//')
+[ -f AndroidManifest.xml ] || { echo "AndroidManifest.xml is missing (it goes at the top of the app folder)" >&2; exit 2; }
+[ -d res ] || mkdir res
+B=$(mktemp -d)
+mkdir -p dist "$B/gen" "$B/classes" "$B/dex"
+echo "== resources (aapt2)"
+"$BT/aapt2" compile --dir res -o "$B/res.zip"
+LINK="--manifest AndroidManifest.xml -I $JAR -o $B/base.apk --java $B/gen --min-sdk-version $MIN --target-sdk-version $TARGET --auto-add-overlay"
+[ -d assets ] && LINK="$LINK -A assets"
+# shellcheck disable=SC2086
+"$BT/aapt2" link $LINK "$B/res.zip"
+echo "== java (javac)"
+find src "$B/gen" -name '*.java' > "$B/sources.txt"
+[ -s "$B/sources.txt" ] || { echo "no .java files under src/" >&2; exit 2; }
+javac --release 17 -nowarn -encoding UTF-8 -classpath "$JAR" -d "$B/classes" @"$B/sources.txt"
+echo "== dex (d8)"
+find "$B/classes" -name '*.class' > "$B/classes.txt"
+"$BT/d8" --release --min-api "$MIN" --lib "$JAR" --output "$B/dex" @"$B/classes.txt"
+cp "$B/base.apk" "$B/unsigned.apk"
+(cd "$B/dex" && zip -q -j "$B/unsigned.apk" classes*.dex)
+"$BT/zipalign" -f -p 4 "$B/unsigned.apk" "$B/aligned.apk"
+echo "== sign"
+if [ ! -f dist/debug.keystore ]; then
+  keytool -genkeypair -keystore dist/debug.keystore -storepass android -keypass android -alias debug \
+    -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=RE Bench debug key" >/dev/null 2>&1
+  echo "made a new debug signing key (dist/debug.keystore); later builds reuse it so updates install cleanly"
+fi
+"$BT/apksigner" sign --ks dist/debug.keystore --ks-pass pass:android --key-pass pass:android \
+  --out dist/app.apk "$B/aligned.apk"
+"$BT/apksigner" verify dist/app.apk
+rm -f dist/app.apk.idsig
+echo "== result: dist/app.apk ($(wc -c < dist/app.apk) bytes, min API $MIN, target API $TARGET)"
+"$BT/aapt2" dump badging dist/app.apk | grep -E "^(package|launchable-activity|uses-permission|sdkVersion|targetSdkVersion|application-label):" || true
+rm -rf "$B"

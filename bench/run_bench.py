@@ -110,7 +110,7 @@ def grade_app(base, pid, spec, image):
 def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
     body = {"name": f"bench {case['id']} · {model}", "model": model, "num_ctx": ctx}
     if case.get("app"):
-        body.update(kind="app", platform=case["app"]["platform"])
+        body.update(kind="app", platform=case["app"]["platform"], rebuild=bool(case["app"].get("rebuild")))
     p = call(base, "POST", "/api/projects", body)
     pid = p["id"]
     if gpu is not None:
@@ -130,6 +130,7 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
     rid = call(base, "POST", f"/api/projects/{pid}/runs", {"prompt": case["prompt"]})["id"]
     t0 = time.time()
     approvals = {}
+    first = None   # the spec run of a clean-room rebuild (the build run follows it)
     while True:
         r = call(base, "GET", f"/api/runs/{rid}")
         for s in r["steps"]:  # play the user: approve (or deny) what the model asks for
@@ -139,6 +140,11 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
                 call(base, "POST", f"/api/approvals/{aid}", {"decision": d, "scope": "once"})
                 approvals[aid] = f"{s['tool']}: {d}"
         if r["status"] not in ("queued", "running"):
+            nxt = next((s["meta"]["next_run"] for s in r["steps"] if (s.get("meta") or {}).get("next_run")), None)
+            if nxt and r["status"] == "done":   # clean-room rebuild: the build run follows the spec run
+                first = r
+                rid = nxt
+                continue
             break
         if time.time() - t0 > timeout:
             call(base, "POST", f"/api/runs/{rid}/cancel")
@@ -158,13 +164,13 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
         graded = grade_app(base, pid, case["grade_app"], image)
         if not graded.get("pass"):
             missing.append("app failed hidden tests")
-    steps = r["steps"]
+    steps = (first["steps"] if first else []) + r["steps"]
     tools = [s["tool"] for s in steps if s["kind"] == "tool_call"]
     tps = [s["meta"]["gen_tps"] for s in steps if s.get("meta") and s["meta"].get("gen_tps")]
     return {
         "case": case["id"], "project": pid, "run": rid, "status": r["status"], "error": r.get("error"),
         "pass": r["status"] == "done" and not missing, "missing": missing,
-        "seconds": round((r.get("finished") or time.time()) - (r.get("started") or t0)),
+        "seconds": round((r.get("finished") or time.time()) - ((first or r).get("started") or t0)),
         "tool_calls": len(tools), "tool_errors": sum(1 for s in steps if s["kind"] == "tool_error"),
         "tools_used": sorted(set(tools)),
         "verified_by_running": bool({"run", "gdb", "app_test", "browser_test"} & set(tools)),

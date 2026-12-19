@@ -6,6 +6,7 @@ saved before the next one starts."""
 import asyncio
 import json
 import os
+import re
 import time
 
 import httpx
@@ -291,6 +292,32 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
 
 # ---------------------------------------------------------------- the run
 
+VISION: dict[str, bool] = {}
+
+
+async def has_vision(model: str) -> bool:
+    """Whether the model can look at images (Ollama reports a 'vision' capability)."""
+    if model not in VISION:
+        try:
+            r = await client.post("/api/show", json={"model": model})
+            VISION[model] = "vision" in (r.json().get("capabilities") or [])
+        except Exception:
+            return False
+    return VISION[model]
+
+
+def images_in(pid: int, out: str) -> list[str]:
+    """[image: path] markers in a tool result -> base64 PNGs (project files only, at most 4 MB each)."""
+    import base64
+    base = db.project_dir(pid).resolve()
+    pics = []
+    for m in re.finditer(r"\[image: ([^\]\n]+\.png)\]", out):
+        p = (base / m.group(1)).resolve()
+        if base in p.parents and p.is_file() and p.stat().st_size < 4 << 20:
+            pics.append(base64.b64encode(p.read_bytes()).decode())
+    return pics
+
+
 async def run_agent(run_id: int):
     run = db.one("SELECT * FROM runs WHERE id=?", run_id)
     if not run or run["status"] != "queued":
@@ -305,6 +332,10 @@ async def run_agent(run_id: int):
     status, error, answer = "done", None, None
     try:
         await ensure_loaded(run_id, model, num_ctx)
+        if creator.is_app(pid) and creator.begin(pid) == "spec":
+            db.add_step(run_id, "status", "Clean-room step 1 of 2: studying the original app and writing SPEC.md "
+                                          "(a description of what it does, no code). The build step follows.")
+        vision = await has_vision(model)
         messages = [{"role": "system", "content": system_prompt(pid, run["prompt"])},
                     {"role": "user", "content": run["prompt"]}]
         cats = registry.start(run_id, pid, run["prompt"], tools.SCHEMAS)
@@ -354,6 +385,7 @@ async def run_agent(run_id: int):
             if res["content"].strip():
                 db.add_step(run_id, "assistant", res["content"].strip(), meta=res["stats"])
             messages.append({"role": "assistant", "content": res["content"], "tool_calls": calls})
+            pics = []
             for call in calls:
                 check_cancel(run_id)
                 fn = call.get("function", {})
@@ -410,6 +442,12 @@ async def run_agent(run_id: int):
                     shown += (f"\n[truncated: {len(out)} chars total. Call get_output(step_id={sid}, "
                               f"offset={tools.MODEL_CAP}) for more, or use a narrower command.]")
                 messages.append({"role": "tool", "tool_name": name, "content": f"[step {sid}]\n{shown}"})
+                pics += images_in(pid, out) if vision else []
+            if pics:   # screenshots go to the model as images; only the newest are kept in the context
+                for m in messages:
+                    m.pop("images", None)
+                messages.append({"role": "user", "content": "[system] Screenshot(s) from the tool results above:",
+                                 "images": pics[-2:]})
             hint = registry.loop_hint(run_id)
             if hint:
                 messages.append({"role": "user", "content": hint})
@@ -438,6 +476,15 @@ async def run_agent(run_id: int):
                     db.add_step(run_id, "status", f"Saved this state of the app as version {n}.", meta={"version": n})
             except Exception as e:
                 db.add_step(run_id, "status", f"Could not save a version: {type(e).__name__}: {e}")
+        if creator.is_app(pid):
+            try:
+                nxt = creator.after_run(pid, run_id, status, run["prompt"])
+                if nxt:
+                    QUEUE.put_nowait(nxt)
+                    db.add_step(run_id, "status", f"SPEC.md is written. Clean-room step 2 of 2 (building the app from "
+                                                  f"the spec) is queued as run {nxt}.", meta={"next_run": nxt})
+            except Exception as e:
+                db.add_step(run_id, "status", f"Could not queue the build step: {type(e).__name__}: {e}")
         if status in ("done", "failed"):
             try:
                 memory.index_run(run_id)
