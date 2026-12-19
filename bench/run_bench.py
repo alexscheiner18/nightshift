@@ -72,8 +72,46 @@ def grade_html(base, pid, spec, image):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def grade_app(base, pid, spec, image):
+    """For Creator cases: unpack the app the model built and run hidden tests on it (no network)."""
+    import io
+    import zipfile
+    d = tempfile.mkdtemp(prefix="gradeapp-")
+    try:
+        with urllib.request.urlopen(f"{base}/api/projects/{pid}/app.zip") as r:
+            z = zipfile.ZipFile(io.BytesIO(r.read()))
+        top = os.path.join(d, "w")
+        z.extractall(top)
+        inner = [x for x in os.listdir(top)]
+        app = os.path.join(top, inner[0]) if len(inner) == 1 else top
+        Path(d, "spec.json").write_text(json.dumps(spec))
+        shutil.copy(HERE / "grade_app.py", Path(d, "grade_app.py"))
+        for root, dirs, files in os.walk(d):
+            for x in dirs:
+                os.chmod(os.path.join(root, x), 0o777)
+            for x in files:
+                os.chmod(os.path.join(root, x), 0o666)
+        os.chmod(d, 0o777)
+        rel = os.path.relpath(app, d)
+        r = subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{d}:/t",
+                            "-e", "PLAYWRIGHT_BROWSERS_PATH=/opt/pw", "--entrypoint", "/venv/bin/python",
+                            image, "/t/grade_app.py", f"/t/{rel}", "/t/spec.json"],
+                           capture_output=True, text=True, timeout=600)
+        try:
+            return json.loads(r.stdout.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            return {"pass": False, "why": "grader crashed: " + (r.stderr or r.stdout)[-500:]}
+    except Exception as e:
+        return {"pass": False, "why": f"could not fetch the app: {e}"}
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
-    p = call(base, "POST", "/api/projects", {"name": f"bench {case['id']} · {model}", "model": model, "num_ctx": ctx})
+    body = {"name": f"bench {case['id']} · {model}", "model": model, "num_ctx": ctx}
+    if case.get("app"):
+        body.update(kind="app", platform=case["app"]["platform"])
+    p = call(base, "POST", "/api/projects", body)
     pid = p["id"]
     if gpu is not None:
         call(base, "PATCH", f"/api/projects/{pid}", {"num_gpu": gpu})
@@ -116,6 +154,10 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
     graded = grade_html(base, pid, case["grade_html"], image) if case.get("grade_html") else None
     if graded is not None and not graded.get("pass"):
         missing.append("html tool failed hidden tests")
+    if case.get("grade_app"):
+        graded = grade_app(base, pid, case["grade_app"], image)
+        if not graded.get("pass"):
+            missing.append("app failed hidden tests")
     steps = r["steps"]
     tools = [s["tool"] for s in steps if s["kind"] == "tool_call"]
     tps = [s["meta"]["gen_tps"] for s in steps if s.get("meta") and s["meta"].get("gen_tps")]
@@ -124,10 +166,11 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
         "pass": r["status"] == "done" and not missing, "missing": missing,
         "seconds": round((r.get("finished") or time.time()) - (r.get("started") or t0)),
         "tool_calls": len(tools), "tool_errors": sum(1 for s in steps if s["kind"] == "tool_error"),
-        "tools_used": sorted(set(tools)), "verified_by_running": "run" in tools or "gdb" in tools,
+        "tools_used": sorted(set(tools)),
+        "verified_by_running": bool({"run", "gdb", "app_test", "browser_test"} & set(tools)),
         "findings": len(findings), "gen_tokens": r.get("gen_tokens"), "ctx_used": r.get("ctx_used"),
         "avg_tps": round(sum(tps) / len(tps), 1) if tps else None,
-        **({"html_grade": graded} if graded is not None else {}),
+        **({"grade": graded} if graded is not None else {}),
         **({"approvals": list(approvals.values())} if approvals else {}),
     }
 

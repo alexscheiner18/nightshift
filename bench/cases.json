@@ -225,5 +225,98 @@
       "LMN-2291-X",
       "harbor-lantern-7731"
     ]
+  },
+  {
+    "id": "binscan",
+    "skill": "Creator (command line, Python): build, test and document a string scanner; graded by hidden tests on the built app",
+    "app": {
+      "platform": "cli"
+    },
+    "files": [],
+    "prompt": "Build a command-line tool in Python called binscan. Usage: python3 main.py FILE [--min-len N] [--json]. It scans FILE (any binary) for runs of printable ASCII characters (0x20-0x7E) at least N long (default 4) and prints one line per string: the offset as 0x followed by 8 lowercase hex digits, two spaces, then the string. With --json it prints a JSON list of objects {\"offset\": <int>, \"string\": <str>} instead. Missing file: a clear error message and exit code 2. Include pytest tests and a README.",
+    "expect": [],
+    "grade_app": {
+      "commands": [
+        {
+          "cmd": "python3 -c \"open('/tmp/t.bin','wb').write(b'\\x00\\x01HELLOWORLD\\x00ab\\x00\\xffSECRET-42\\x00')\" && python3 main.py /tmp/t.bin",
+          "expect": [
+            "0x00000002  HELLOWORLD",
+            "0x00000011  SECRET-42"
+          ]
+        },
+        {
+          "cmd": "python3 -c \"open('/tmp/t.bin','wb').write(b'\\x00\\x01HELLOWORLD\\x00ab\\x00\\xffSECRET-42\\x00')\" && python3 main.py /tmp/t.bin --min-len 2 --json | python3 -c \"import json,sys;d=json.load(sys.stdin);print('JSONOK' if any(x.get('offset')==17 and x.get('string')=='SECRET-42' for x in d) and any(x.get('string')=='ab' for x in d) else 'JSONBAD')\"",
+          "expect": [
+            "JSONOK"
+          ]
+        },
+        {
+          "cmd": "python3 -c \"open('/tmp/t.bin','wb').write(b'\\x00\\x01HELLOWORLD\\x00ab\\x00\\xffSECRET-42\\x00')\" && python3 main.py /tmp/t.bin --json | python3 -c \"import json,sys;d=json.load(sys.stdin);print('JSONOK' if any(x.get('offset')==17 and x.get('string')=='SECRET-42' for x in d) and not any(x.get('string')=='ab' for x in d) else 'JSONBAD')\"",
+          "expect": [
+            "JSONOK"
+          ]
+        },
+        {
+          "cmd": "python3 main.py /tmp/does-not-exist.bin; echo EXIT=$?",
+          "expect": [
+            "EXIT=2"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "crc32go",
+    "skill": "Creator (command line, Go): single static binary from scratch with go.mod and tests; graded by building it",
+    "app": {
+      "platform": "cli"
+    },
+    "files": [],
+    "prompt": "Build a command-line tool in Go (standard library only) called crc32sum. For each file given as an argument it prints the CRC-32 (IEEE) checksum as 8 lowercase hex digits, two spaces, then the file name, one line per file, like sha256sum. With no arguments it reads standard input and prints the checksum followed by two spaces and '-'. Include go tests and a README, and build the binary into dist/.",
+    "expect": [],
+    "grade_app": {
+      "commands": [
+        {
+          "cmd": "go build -o /tmp/c . && printf 'hello' > /tmp/h && printf '' > /tmp/e && /tmp/c /tmp/h /tmp/e",
+          "expect": [
+            "3610a686  /tmp/h",
+            "00000000  /tmp/e"
+          ]
+        },
+        {
+          "cmd": "go build -o /tmp/c . && printf 'The quick brown fox jumps over the lazy dog' | /tmp/c",
+          "expect": [
+            "414fa339  -"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "framepage",
+    "skill": "Creator (web app): offline single-page decoder with exact element ids; graded in a real browser on hidden input",
+    "app": {
+      "platform": "web"
+    },
+    "files": [],
+    "prompt": "Build a web app (index.html, runs offline in the browser) that decodes serial frames I paste as hex. Format: each frame is 0x7E, a length byte N, N payload bytes, then a checksum byte = sum of the payload bytes & 0xFF. Input: a textarea with id 'in' (hex bytes, any spacing, upper or lower case). A button with id 'decode'. Output: a table inside an element with id 'out', one row per frame: frame number, payload as ASCII (non-printable bytes as '.'), payload as hex, and status 'OK' or 'BAD' (checksum mismatch). Bytes that are not part of a frame are skipped. Include self-tests and a README.",
+    "expect": [],
+    "grade_app": {
+      "web": {
+        "page": "index.html",
+        "fill": {
+          "#in": "00 7e 03 41 42 43 c6 ff 7E 02 48 49 91 7e 02 5a 5a 00"
+        },
+        "click": "#decode",
+        "read": "#out",
+        "expect": [
+          "ABC",
+          "HI",
+          "ZZ",
+          "OK",
+          "BAD"
+        ]
+      }
+    }
   }
 ]
