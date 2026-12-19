@@ -2911,7 +2911,7 @@ SELFTEST = {
     "app_test": [["go", "version"], ["node", "--version"], ["/venv/bin/python", "-m", "pytest", "--version"]],
     "app_gui": [["/usr/bin/python3", "-c", "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Atspi', "
                  "'2.0'); from gi.repository import Gtk, Atspi; print('GTK', Gtk.get_major_version(), "
-                 "Gtk.get_minor_version())"], ["Xvfb", "-help"], ["xdotool", "version"]],
+                 "Gtk.get_minor_version())"], ["sh", "-c", "command -v Xvfb xdotool scrot dbus-run-session"]],
     "svd": [["sh", "-c", "n=$(ls /opt/svd/*.svd.xz | wc -l); [ $n -ge 30 ] && echo $n chip register maps"],
             [_PY, "-c", "import lzma, defusedxml.ElementTree as E; r=E.fromstring(lzma.decompress(open('/opt/svd/STM32F103xx.svd.xz','rb').read())); "
                         "assert any(p.findtext('name')=='RCC' for p in r.iter('peripheral')); print('STM32F103 SVD parses')"]],
