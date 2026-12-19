@@ -149,8 +149,9 @@ def prompt_block(pid: int, task: str) -> str:
     if not enabled():
         return ""
     proj, gen = for_run(pid, task)
-    L = ["Your notes from earlier runs (your own memory; the user can edit them). Use them, but verify a note "
-         "before relying on it for a conclusion; if one turns out wrong, say so in your answer."]
+    L = ["Your notes from earlier runs (your own memory; the user can edit them). They can be WRONG: an earlier "
+         "run may have misread something. Use them as starting points, verify any note your conclusion depends on "
+         "with your tools, and if one turns out wrong, say so in your answer (it will then be corrected)."]
     if proj:
         L.append("About this project:")
         L += [f"- (note {r['id']}) {r['text']}" for r in proj]
@@ -188,20 +189,35 @@ def backfill():
         index_run(r["id"])
 
 
-def search(query: str, exclude_run: int | None = None, limit: int = 6) -> list[dict]:
+def _bench_twins(pid: int) -> set[int]:
+    """Benchmark isolation: a bench project ('bench <case> · <model>') must not find earlier runs of the SAME
+    case, or the benchmark measures looking up the answer instead of solving. Real projects are not affected."""
+    p = db.one("SELECT name FROM projects WHERE id=?", pid)
+    if not p or not p["name"].startswith("bench "):
+        return set()
+    case = p["name"].split(" · ")[0]
+    return {r["id"] for r in db.q("SELECT id FROM projects WHERE name LIKE ? AND id<>?", case + " · %", pid)}
+
+
+def search(query: str, exclude_run: int | None = None, limit: int = 6,
+           exclude_projects: set[int] | None = None) -> list[dict]:
     q = _match(query)
     if not q:
         return []
+    skip = exclude_projects or set()
     out = []
     for r in db.q("SELECT kind, ref, project_id, title, snippet(past_fts, 4, '>>', '<<', ' ... ', 40) AS snip "
                   "FROM past_fts WHERE past_fts MATCH ? ORDER BY bm25(past_fts, 0, 0, 0, 2.0, 1.0) LIMIT ?",
-                  q, limit + 2):
-        if r["kind"] == "run" and r["ref"] == exclude_run:
+                  q, limit + 2 + 4 * len(skip)):
+        if (r["kind"] == "run" and r["ref"] == exclude_run) or int(r["project_id"] or 0) in skip:
             continue
         out.append(r)
+    out = out[:limit + 2]
     for r in db.q("SELECT m.rowid AS id, x.project_id, snippet(memory_fts, 0, '>>', '<<', ' ... ', 40) AS snip "
                   "FROM memory_fts m JOIN memories x ON x.id=m.rowid WHERE memory_fts MATCH ? "
                   "ORDER BY bm25(memory_fts) LIMIT 4", q):
+        if int(r["project_id"] or 0) in skip:
+            continue
         out.append({"kind": "note", "ref": r["id"], "project_id": r["project_id"], "title": "", "snip": r["snip"]})
     return out[:limit + 4]
 
@@ -211,7 +227,7 @@ def search(query: str, exclude_run: int | None = None, limit: int = 6) -> list[d
 def t_recall(pid, run_id, query, **_):
     if not enabled():
         return "Memory is switched off by the user."
-    hits = search(query, exclude_run=run_id)
+    hits = search(query, exclude_run=run_id, exclude_projects=_bench_twins(pid))
     if not hits:
         return f"nothing in earlier runs, findings or notes matches '{query}'. Try other words (chip, tool, error text)."
     names = {p["id"]: p["name"] for p in db.q("SELECT id, name FROM projects")}
@@ -225,7 +241,11 @@ def t_recall(pid, run_id, query, **_):
         else:
             L.append(f"- note {h['ref']} ({where}): {h['snip']}")
     return ("Earlier work matching your query (>>matched<< words). These are past results, possibly from other "
-            "targets: use them as leads and verify here.\n" + "\n".join(L))
+            "targets and possibly wrong: use them as LEADS, never as proof.\n" + "\n".join(L) + "\n"
+            "If one of these seems to answer THIS task, re-derive it here with your tools (the same method is "
+            "fine). If you cannot reproduce it after 3 attempts, stop trying: in your answer give your own result "
+            "(or none), and say that an earlier run reported the other value but you could not re-verify it, and "
+            "why. Do not record an unverified earlier result as a finding.")
 
 
 def t_remember(pid, run_id, text, scope="project", **_):
@@ -249,7 +269,11 @@ task, what works, quirks and failure modes.
 - "general": a reusable technique or a mistake to avoid on ANY target, only if this run showed it (a tool error \
 you got past and how, an approach that wasted many steps, a formula you got wrong).
 Rules: only things this run actually showed; one or two concrete sentences each; never the final answer of a \
-puzzle-like task as a general note; skip anything the existing notes already say. If an existing note is wrong \
+puzzle-like task as a general note; skip anything the existing notes already say. A general note that states a \
+FACT (an encoding, a formula, a table value, how a chip or format works) is only allowed if this run PROVED it \
+with a tool (ran the program, checked the reference data, got the expected output). Your own reasoning or an \
+unverified answer is not proof: being wrong in a note is worse than having no note. Tool-usage lessons (an error \
+and how you got past it) are fine. If an existing note is wrong \
 according to this run, put its id in "fixes" and the corrected text. At most 4 notes; an empty list is fine.
 Reply with JSON only: {"notes": [{"scope": "project" or "general", "text": "...", "fixes": null or note id}]}"""
 
