@@ -55,7 +55,12 @@ def project_or_404(pid: int) -> dict:
 
 @app.get("/api/host")
 async def host():
-    return await agent.host_status()
+    st = await agent.host_status()
+    # hardware questions waiting for the user, shown on every page (they expire after 30 minutes)
+    st["approvals"] = db.q("SELECT a.id, a.run_id, a.project_id, a.op, a.device, a.risk, a.created, p.name AS project "
+                           "FROM approvals a JOIN runs r ON r.id=a.run_id JOIN projects p ON p.id=a.project_id "
+                           "WHERE a.status='pending' AND r.status='running' ORDER BY a.id")
+    return st
 
 
 _health: dict = {"results": None, "checked": None, "error": None}

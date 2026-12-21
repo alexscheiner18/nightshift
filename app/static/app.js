@@ -123,33 +123,87 @@ async function showStep(sid) {
   catch (e) { $("#modal-body").textContent = "Error: " + e.message; }
 }
 
-// ------------------------------------------------------------------ host bar
+// ------------------------------------------------------------------ host bar, alerts, browser tab title
+let watching = new Map();  // run id -> what was running at the last poll
+let finished = "";         // shown in the browser tab until the user looks at the page
+const looking = () => document.visibilityState === "visible" && document.hasFocus();
+
+function drawTitle(busy, approvals) {
+  document.title = (approvals.length ? "✋ Needs approval · " : finished ? finished + " · "
+    : busy.length ? "⏳ Running · " : "") + "RE Bench";
+}
+
+async function noteFinished(busy) {
+  const now = new Map(busy.map((b) => [b.run_id, b]));
+  for (const [id, b] of watching) {
+    // a clean-room rebuild goes straight on to its second run: not finished yet
+    if (now.has(id) || busy.some((x) => x.project_id === b.project_id)) continue;
+    let st = "";
+    try { st = (await api("GET", `/api/runs/${id}`)).status; } catch {}
+    if (looking()) continue;
+    if (st === "done") finished = "✓ Done: " + (b.project || "run " + id);
+    else if (st === "failed") finished = "✖ Failed: " + (b.project || "run " + id);
+  }
+  watching = now;
+}
+
+function drawAlerts(approvals) {
+  $("#alerts").replaceChildren(...approvals.map((a) => {
+    const left = Math.max(0, Math.round((a.created + 1800 - Date.now() / 1000) / 60));
+    const href = `#/p/${a.project_id}/r/${a.run_id}`;
+    return el("a", { class: "alert", href, onclick: () => {
+      jumpToApproval = true;
+      if (location.hash === href) { showApproval(); }
+    } }, el("span", { text: "✋" }),
+      el("span", { class: "grow" }, el("b", { text: a.project }), ` needs your OK: ${a.op} on ${a.device}`),
+      el("span", { class: "small", text: `${left} min left` }), el("b", { text: "Review" }));
+  }));
+}
+
+let jumpToApproval = false;
+function showApproval() {
+  const all = document.querySelectorAll(".approval");
+  if (!all.length) return;
+  jumpToApproval = false;
+  all[all.length - 1].scrollIntoView({ block: "center" });
+}
+
+let polling = false;
 async function pollHost() {
+  if (polling) return;
+  polling = true;
   const bar = $("#hostbar");
   try {
     const h = await api("GET", "/api/host");
+    const busy = h.busy || [], approvals = h.approvals || [];
     bar.replaceChildren(...[
-      el("div", {}, "RAM free ", el("b", { text: gb(h.mem_available) }), " / " + gb(h.mem_total)),
+      el("div", { class: "extra" }, "RAM free ", el("b", { text: gb(h.mem_available) }), " / " + gb(h.mem_total)),
       h.ollama
-        ? el("div", {}, h.loaded.length
+        ? el("div", { class: "extra" }, h.loaded.length
             ? ["loaded: ", el("b", { text: h.loaded.map((m) => m.name).join(", ") })]
             : "no model loaded")
         : el("div", { class: "bad", text: "Ollama unreachable" }),
       h.sandbox ? null : el("div", { class: "bad", text: "sandbox down" }),
-      ...(h.busy || []).map((b) => el("a", { class: "busy", href: `#/p/${b.project_id}/r/${b.run_id}`,
+      ...busy.map((b) => el("a", { class: "busy", href: `#/p/${b.project_id}/r/${b.run_id}`,
         title: "Open the run in progress" }, el("span", { class: "dot" }),
         `${b.project || "run " + b.run_id} · ${b.phase || "working"}`))].filter(Boolean));
+    drawAlerts(approvals);
+    await noteFinished(busy);
+    if (looking()) finished = "";
+    drawTitle(busy, approvals);
   } catch { bar.replaceChildren(el("span", { class: "bad", text: "server unreachable" })); }
+  polling = false;
 }
 pollHost();
 setInterval(pollHost, 5000);
+window.addEventListener("focus", pollHost);
 
 // ------------------------------------------------------------------ router
 let cleanup = [];
 function route() {
   cleanup.forEach((f) => f()); cleanup = [];
-  const m = location.hash.match(/^#\/p\/(\d+)(?:\/r\/(\d+))?/);
-  if (m) renderProject(+m[1], m[2] ? +m[2] : null);
+  const m = location.hash.match(/^#\/p\/(\d+)(?:\/r\/(\d+))?(?:\/([a-z]+))?$/);
+  if (m) renderProject(+m[1], m[2] ? +m[2] : null, m[3] || null);
   else if (location.hash === "#/creator") renderCreator();
   else if (location.hash === "#/tools") renderTools();
   else if (location.hash === "#/hardware") renderHardware();
@@ -196,69 +250,100 @@ async function renderHome() {
     projectList(projects.filter((p) => p.kind !== "app"), busy));
 }
 
+const isBench = (p) => p.name.startsWith("bench ");
+const SORTS = {
+  new: ["Newest first", (a, b) => b.id - a.id],
+  old: ["Oldest first", (a, b) => a.id - b.id],
+  name: ["Name", (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })],
+};
+// What each list was last showing, kept while the browser tab is open.
+function listState(key) {
+  try { return { show: "mine", sort: "new", find: "", ...JSON.parse(sessionStorage.getItem(key) || "{}") }; }
+  catch { return { show: "mine", sort: "new", find: "" }; }
+}
+
 function projectList(projects, busy, apps = false) {
   const card = el("div", { class: "card" });
   const picked = new Set();
   const active = new Set(busy.map((b) => b.project_id));
   const bar = el("div", { class: "row plistbar" });
-  const msg = el("span", { class: "small" });
+  const msg = el("div", { class: "small" });
+  const list = el("div", { class: "plist" });
+  const key = apps ? "list-apps" : "list-projects";
+  const st = listState(key);
+  if (!SORTS[st.sort]) st.sort = "new";
+
+  const matches = (p) => p.name.toLowerCase().includes(st.find.trim().toLowerCase());
+  const inFilter = (p, show) => show === "all" || isBench(p) === (show === "bench");
+  const shown = () => projects.filter((p) => inFilter(p, st.show) && matches(p)).sort(SORTS[st.sort][1]);
+
+  function changed() {
+    try { sessionStorage.setItem(key, JSON.stringify(st)); } catch {}
+    // never keep something selected that is no longer on screen: Delete acts on what you can see
+    const ids = new Set(shown().map((p) => p.id));
+    [...picked].forEach((id) => ids.has(id) || picked.delete(id));
+    draw();
+  }
+
+  const find = el("input", { type: "search", placeholder: apps ? "Search apps" : "Search projects", class: "grow",
+    value: st.find, "aria-label": "Search by name", oninput: () => { st.find = find.value; changed(); } });
+  const sort = el("select", { "aria-label": "Sort", onchange: () => { st.sort = sort.value; changed(); } },
+    Object.entries(SORTS).map(([k, [label]]) => el("option", { value: k, selected: k === st.sort, text: label })));
+  const filters = el("div", { class: "seg", role: "group", "aria-label": "Which to show" });
 
   async function remove(ids) {
     const names = projects.filter((p) => ids.includes(p.id)).map((p) => p.name);
-    const list = names.slice(0, 12).join("\n") + (names.length > 12 ? `\n… and ${names.length - 12} more` : "");
-    if (!confirm(`Delete ${ids.length} project${ids.length > 1 ? "s" : ""}?\n\n${list}\n\n` +
+    const text = names.slice(0, 12).join("\n") + (names.length > 12 ? `\n… and ${names.length - 12} more` : "");
+    if (!confirm(`Delete ${ids.length} project${ids.length > 1 ? "s" : ""}?\n\n${text}\n\n` +
         "Their files, runs, findings and project notes are deleted for good. This can't be undone.")) return;
-    let done = 0; const failed = [];
+    const gone = new Set(), failed = [];
     for (const id of ids) {
-      msg.textContent = `Deleting ${done + 1} of ${ids.length}…`;
-      try { await api("DELETE", `/api/projects/${id}`); done++; }
+      msg.textContent = `Deleting ${gone.size + 1} of ${ids.length}…`;
+      try { await api("DELETE", `/api/projects/${id}`); gone.add(id); }
       catch (e) { failed.push(`${projects.find((p) => p.id === id)?.name}: ${e.message}`); }
     }
-    projects = projects.filter((p) => !ids.includes(p.id) || failed.some((f) => f.startsWith(p.name + ":")));
+    projects = projects.filter((p) => !gone.has(p.id));
     ids.forEach((id) => picked.delete(id));
     draw();
-    msg.textContent = `Deleted ${done}.` + (failed.length ? ` Not deleted: ${failed.join("; ")}` : "");
-  }
-
-  function pickWhere(fn) {
-    picked.clear();
-    projects.filter((p) => fn(p) && !active.has(p.id)).forEach((p) => picked.add(p.id));
-    draw();
+    msg.textContent = `Deleted ${gone.size}.` + (failed.length ? ` Not deleted: ${failed.join("; ")}` : "");
   }
 
   function draw() {
-    const nBench = projects.filter((p) => p.name.startsWith("bench ")).length;
+    const rows = shown();
+    const free = rows.filter((p) => !active.has(p.id));
     bar.replaceChildren(
-      el("h2", { class: "grow", style: "margin:0", text: `${apps ? "Apps" : "Projects"} (${projects.length})` }),
+      el("h2", { class: "grow", text: `${apps ? "Apps" : "Projects"} (${rows.length})` }),
       picked.size
         ? el("span", { class: "row" },
             el("span", { class: "small", text: `${picked.size} selected` }),
             el("button", { class: "ghost", text: "Clear", onclick: () => { picked.clear(); draw(); } }),
             el("button", { class: "danger", text: `Delete ${picked.size}`, onclick: () => remove([...picked]) }))
-        : el("span", { class: "row" },
-            nBench ? el("button", { class: "ghost", text: `Select bench runs (${nBench})`,
-              onclick: () => pickWhere((p) => p.name.startsWith("bench ")) }) : "",
-            el("button", { class: "ghost", text: "Select all", onclick: () => pickWhere(() => true) })));
-    const rows = projects.map((p) => {
+        : free.length ? el("button", { class: "ghost", text: "Select all",
+            onclick: () => { free.forEach((p) => picked.add(p.id)); draw(); } }) : "");
+    filters.replaceChildren(...[["mine", "Mine"], ["bench", "Benchmarks"], ["all", "All"]].map(([k, label]) =>
+      el("button", { class: st.show === k ? "on" : "", "aria-pressed": String(st.show === k),
+        text: `${label} ${projects.filter((p) => inFilter(p, k)).length}`,
+        onclick: () => { st.show = k; changed(); } })));
+    list.replaceChildren(...(rows.length ? rows.map((p) => {
       const busyNow = active.has(p.id);
       const cb = el("input", { type: "checkbox", checked: picked.has(p.id), disabled: busyNow,
-        title: busyNow ? "running now" : "select", onchange: () => {
+        "aria-label": `Select ${p.name}`, onchange: () => {
           if (cb.checked) picked.add(p.id); else picked.delete(p.id); draw(); } });
       return el("div", { class: "prow" + (picked.has(p.id) ? " picked" : "") },
-        cb,
+        el("label", { class: "pick", title: busyNow ? "running now" : "select" }, cb),
         el("a", { class: "grow", href: `#/p/${p.id}` },
-          el("div", { class: "row" },
+          el("div", { class: "row nowrap" },
             el("strong", { class: "grow", text: p.name }),
             p.last_status && el("span", { class: "pill " + p.last_status, text: p.last_status })),
           el("div", { class: "dim small", text: apps
             ? `${PLATFORM_NAMES[p.platform] || p.platform} · ${p.n_versions ? "v" + p.n_versions : "not built yet"} · ${p.model || "no model"} · ${ago(p.created)}`
             : `${p.n_files} file(s) · ${p.n_findings} finding(s) · ${p.model || "no model"} · ${kctx(p.num_ctx)} · ${ago(p.created)}` })),
         el("button", { class: "icon", title: busyNow ? "running now: cancel the run first" : "Delete this project",
-          disabled: busyNow, text: "🗑", onclick: () => remove([p.id]) }));
-    });
-    card.replaceChildren(bar, msg,
-      projects.length ? el("div", { class: "plist" }, rows) : el("p", { class: "dim", text: apps ? "No apps yet." : "No projects yet." }));
+          "aria-label": `Delete ${p.name}`, disabled: busyNow, text: "🗑", onclick: () => remove([p.id]) }));
+    }) : [el("p", { class: "dim", text: st.find.trim() ? "Nothing matches that search."
+      : st.show === "bench" ? "No benchmark runs." : apps ? "No apps yet." : "No projects yet." })]));
   }
+  card.append(bar, el("div", { class: "row plisttools" }, filters, find, sort), msg, list);
   draw();
   return card;
 }
@@ -330,7 +415,67 @@ async function renderCreator() {
 }
 
 // ------------------------------------------------------------------ project
-async function renderProject(pid, runId) {
+// Tabs: only the chosen panel is on screen. The choice is kept in the address, so reload and links keep it.
+// defs: [{ id, label, nodes, hidden }]
+function tabStrip(defs, start, onPick) {
+  const strip = el("div", { class: "tabs", role: "tablist" });
+  const panels = [];
+  const by = new Map();
+  for (const d of defs) {
+    const count = el("span", { class: "count" });
+    const btn = el("button", { role: "tab", id: "tab-" + d.id, "aria-controls": "panel-" + d.id,
+      onclick: () => pick(d.id, true) }, d.label, count);
+    const panel = el("div", { role: "tabpanel", id: "panel-" + d.id, "aria-labelledby": "tab-" + d.id }, d.nodes);
+    btn.hidden = !!d.hidden;
+    by.set(d.id, { btn, panel, count });
+    strip.append(btn); panels.push(panel);
+  }
+  function pick(id, byUser) {
+    for (const [k, t] of by) {
+      const on = k === id;
+      t.btn.setAttribute("aria-selected", String(on)); t.btn.tabIndex = on ? 0 : -1; t.panel.hidden = !on;
+    }
+    if (byUser) onPick(id);
+  }
+  strip.addEventListener("keydown", (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    const ids = [...by.keys()].filter((k) => !by.get(k).btn.hidden);
+    const cur = ids.findIndex((k) => by.get(k).btn.getAttribute("aria-selected") === "true");
+    const next = ids[(cur + step + ids.length) % ids.length];
+    e.preventDefault(); pick(next, true); by.get(next).btn.focus();
+  });
+  pick(by.has(start) ? start : defs[0].id, false);
+  return { strip, panels,
+    count: (id, n) => { const t = by.get(id); if (t) t.count.textContent = n ? String(n) : ""; },
+    show: (id) => { const t = by.get(id); if (t) t.btn.hidden = false; } };
+}
+
+function projectTitle(p) {
+  const box = el("div", { class: "titlebox" });
+  function show() {
+    box.replaceChildren(el("h1", { class: "ptitle", text: p.name }),
+      el("button", { class: "ghost small", text: "Rename", onclick: edit }));
+  }
+  function edit() {
+    const inp = el("input", { type: "text", value: p.name, maxlength: 100, class: "grow", "aria-label": "Project name" });
+    const msg = el("span", { class: "err small" });
+    const save = async () => {
+      const name = inp.value.trim();
+      if (!name) { msg.textContent = "Give it a name."; return; }
+      try { p.name = (await api("PATCH", `/api/projects/${p.id}`, { name })).name; show(); }
+      catch (e) { msg.textContent = e.message; }
+    };
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); if (e.key === "Escape") show(); });
+    box.replaceChildren(inp, el("button", { text: "Save", onclick: save }),
+      el("button", { class: "ghost", text: "Cancel", onclick: show }), msg);
+    inp.focus(); inp.select();
+  }
+  show();
+  return box;
+}
+
+async function renderProject(pid, runId, tab) {
   view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
   let p, mdl;
   try { [p, mdl] = await Promise.all([api("GET", `/api/projects/${pid}`), models()]); }
@@ -352,7 +497,7 @@ async function renderProject(pid, runId) {
       el("span", { class: "grow" }),
       isApp ? el("span", { class: "pill", text: PLATFORM_NAMES[p.platform] || p.platform })
         : el("a", { href: `/api/projects/${pid}/report.md`, text: "Export report" })),
-    el("h1", { class: "ptitle", text: p.name }),
+    projectTitle(p),
     el("details", { class: "settings" },
       el("summary", { class: "dim small", text: `${p.model || "no model"} · ${kctx(p.num_ctx)} context · settings` }),
     el("div", { class: "row", style: "margin-top:8px" }, modelSel, ctxSel,
@@ -381,6 +526,7 @@ async function renderProject(pid, runId) {
     try { t = await api("GET", `/api/projects/${pid}/tree`); }
     catch (e) { fileList.replaceChildren(el("p", { class: "err", text: e.message })); return; }
     if (!t.length) {
+      tabs.count("files", 0);
       fileList.replaceChildren(el("p", { class: "dim", text: isApp
         ? "Optional: upload sample inputs or a spec for the model to use."
         : "No files yet. Upload a binary, firmware image, capture or APK." }));
@@ -388,6 +534,7 @@ async function renderProject(pid, runId) {
       return;
     }
     const uploads = t.filter((f) => f.upload_id);
+    tabs.count("files", isApp ? t.filter((f) => !f.upload_id && f.path.startsWith("out/")).length : uploads.length);
     const outs = t.filter((f) => !f.upload_id && f.path.startsWith("out/"));
     const made = t.filter((f) => !f.upload_id && !f.path.startsWith("out/"));
     const isHtml = (f) => /\.html?$/i.test(f.path);
@@ -416,7 +563,6 @@ async function renderProject(pid, runId) {
         el("summary", { class: "dim small", text: `${made.length} extracted / generated file(s)` }),
         made.slice(0, 500).map(row)) : "");
   }
-  drawFiles();
   const upMsg = el("span", { class: "dim small" });
   const upInput = el("input", { type: "file", multiple: true, onchange: async () => {
     for (const f of upInput.files) {
@@ -454,6 +600,7 @@ async function renderProject(pid, runId) {
   const histCard = el("div", { class: "card" });
 
   function drawFindings(fs) {
+    tabs.count("findings", fs.length);
     findCard.replaceChildren(el("h2", { text: `Findings (${fs.length})` }),
       ...(fs.length ? fs.map((f) => el("div", { class: "finding" },
         el("div", { class: "row" }, el("strong", { class: "grow", text: `#${f.id} ${f.title}` }),
@@ -469,6 +616,7 @@ async function renderProject(pid, runId) {
   }
 
   function drawHistory(runs, sel) {
+    tabs.count("history", runs.length);
     histCard.replaceChildren(el("h2", { text: isApp ? "Requests" : "Questions" }), ...[
       runs.length ? el("div", { class: "runs" }, runs.map((r) =>
         el("a", { href: `#/p/${pid}/r/${r.id}`, class: r.id === sel ? "sel" : null },
@@ -481,6 +629,7 @@ async function renderProject(pid, runId) {
   const verCard = el("div", { class: "card" });
   const prevCard = el("div", { class: "card" });
   function drawVersions(vs) {
+    tabs.count("versions", vs.length);
     verCard.replaceChildren(el("h2", { text: `Versions (${vs.length})` }),
       ...(vs.length ? vs.map((v, i) => el("div", { class: "file" },
         el("strong", { text: `v${v.n}` }),
@@ -496,10 +645,11 @@ async function renderProject(pid, runId) {
   }
   function drawPreview(vs) {
     if (p.platform !== "web") {
-      prevCard.replaceChildren(el("h2", { text: "Use it" }),
+      prevCard.replaceChildren(el("div", { class: "row" }, el("h2", { class: "grow", text: "Use it" }),
+          vs.length ? el("a", { class: "btn small", href: `/api/projects/${pid}/app.zip`, text: "Download .zip" }) : ""),
         el("p", { class: "dim small", text: vs.length
           ? "Download the .zip and see its README.md for how to run it. Test results are in the run below."
-          : "After the first build, the README and the files appear here." }));
+          : "After the first build you can download the app here. Its files are under Files." }));
       return;
     }
     const src = `/api/projects/${pid}/app/index.html?v=${vs.length ? vs[0].n : 0}`;
@@ -519,23 +669,32 @@ async function renderProject(pid, runId) {
   }
 
   const selected = runId || (p.runs[0] && p.runs[0].id) || null;
+  const hwCard = el("div", { class: "card", hidden: true });
+  if (isApp) filesCard.querySelector("h2").textContent = "Uploads";
+  // The Hardware tab appears once a bridge is set up (Android apps only: a phone to install the APK on).
+  const hwTab = { id: "hardware", label: "Hardware", nodes: [hwCard], hidden: true };
+  const defs = isApp
+    ? [{ id: "app", label: "App", nodes: [prevCard, runCard] },
+       { id: "files", label: "Files", nodes: [outCard, filesCard] },
+       { id: "versions", label: "Versions", nodes: [verCard] },
+       ...(p.platform === "android" ? [hwTab] : []),
+       { id: "history", label: "History", nodes: [histCard] }]
+    : [{ id: "answer", label: "Answer", nodes: [runCard, outCard] },
+       { id: "findings", label: "Findings", nodes: [findCard] },
+       { id: "files", label: "Files", nodes: [filesCard] },
+       hwTab,
+       { id: "history", label: "History", nodes: [histCard] }];
+  // a new analysis project starts on Files, because uploading something is the first thing to do
+  const first = !isApp && !p.runs.length && !p.files.length ? "files" : defs[0].id;
+  const tabs = tabStrip(defs, tab || first, (id) => {
+    history.replaceState(null, "", `#/p/${pid}${runId ? "/r/" + runId : ""}/${id}`);
+  });
+  drawFiles();
   drawHistory(p.runs, selected);
-  if (isApp) {
-    drawVersions(p.versions || []); drawPreview(p.versions || []);
-    filesCard.querySelector("h2").textContent = "Uploads";
-    const extra = [];
-    if (p.platform === "android") {   // a phone on the hardware bridge to install and try the APK on
-      const hwCard = el("div", { class: "card", hidden: true });
-      drawHardwareCard(hwCard, pid);
-      extra.push(hwCard);
-    }
-    view.replaceChildren(settings, askCard, prevCard, runCard, outCard, verCard, histCard, filesCard, ...extra);
-  } else {
-    drawFindings(p.findings);
-    const hwCard = el("div", { class: "card", hidden: true });
-    drawHardwareCard(hwCard, pid);
-    view.replaceChildren(settings, askCard, runCard, outCard, findCard, filesCard, hwCard, histCard);
-  }
+  if (isApp) { drawVersions(p.versions || []); drawPreview(p.versions || []); }
+  else drawFindings(p.findings);
+  if (!isApp || p.platform === "android") drawHardwareCard(hwCard, pid, (n) => { tabs.show("hardware"); tabs.count("hardware", n); });
+  view.replaceChildren(settings, askCard, tabs.strip, ...tabs.panels);
   if (selected) showRun(runCard, selected, refresh);
   else runCard.replaceChildren(el("h2", { text: "Run" }), el("p", { class: "dim", text: isApp ? "Describe the app to start." : "Ask a question to start." }));
 }
@@ -545,7 +704,26 @@ function argText(tool, a) {
   if (!a) return "";
   if (tool === "r2") return `${a.path}: ${a.command}`;
   if (tool === "record_finding") return a.title || "";
-  return Object.entries(a).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" ");
+  if (typeof a.path === "string" && (tool === "write_file" || tool === "edit_file")) return a.path;
+  return Object.entries(a).map(([k, v]) => `${k}=${brief(argValue(v))}`).join(" ");
+}
+const argValue = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 1));
+const isLong = (t) => t.length > 120 || t.trim().includes("\n");
+// One line for the step list: the first line that says something, cut at 100 characters.
+function brief(t) {
+  if (!isLong(t)) return t.trim();
+  const line = (t.split("\n").find((x) => x.trim()) || "").trim();
+  return line.slice(0, 100).trimEnd() + "…";
+}
+// The arguments the one-line summary had to cut (code, file contents...), in full.
+function longArgs(s) {
+  if (!s.args || s.tool === "record_finding") return [];
+  const cut = Object.entries(s.args).map(([k, v]) => [k, argValue(v)])
+    .filter(([k, t]) => isLong(t) || (s.tool === "edit_file" && k !== "path"));
+  const names = { content: "file contents", old: "old text", new: "new text" };
+  return cut.map(([k, t]) => el("details", { class: "arg", open: s.kind !== "tool_error" },
+    el("summary", { class: "dim small", text: `${names[k] || k} (${t.split("\n").length} line${t.includes("\n") ? "s" : ""})` }),
+    el("pre", { text: t })));
 }
 
 function stepEl(s) {
@@ -570,6 +748,7 @@ function stepEl(s) {
       el("summary", { class: "tool" }, k === "tool_error" ? "✖ " : "▸ ",
         el("span", { class: "name", text: s.tool }), " ", argText(s.tool, s.args), " ",
         el("span", { class: "sid", text: `[step ${s.id}] ${m.ms ?? "?"}ms · ${m.chars ?? 0} chars` })),
+      ...longArgs(s),
       el("pre", { text: s.content || "" }),
       ...[...(s.content || "").matchAll(/\[image: ([^\]\n]+\.png)\]/g)].map((m) => el("img", { class: "shot", loading: "lazy",
         alt: "screenshot", src: `/api/projects/${(location.hash.match(/#\/p\/(\d+)/) || [])[1]}/image?path=${encodeURIComponent(m[1])}` })),
@@ -669,6 +848,7 @@ async function showRun(card, rid, onEnd) {
     head, usage, liveBox, answerBox, el("div", { class: "row" }, el("span", { class: "grow" }), thinkToggle), stepsBox);
   run.steps.forEach(add);
   drawHead(); drawAnswer();
+  if (jumpToApproval) showApproval();
   if (run.error && !(run.steps || []).some((s) => s.kind === "error"))
     timeline.append(el("div", { class: "step error", text: "✖ " + run.error }));
 
@@ -733,13 +913,16 @@ function approvalEl(s) {
   return box;
 }
 
-async function drawHardwareCard(card, pid) {
+async function drawHardwareCard(card, pid, onCount) {
   let hw, al;
   try { [hw, al] = await Promise.all([api("GET", "/api/hardware"), api("GET", `/api/projects/${pid}/hardware`)]); }
   catch { return; }
   if (!hw.configured) return;
   card.hidden = false;
   const allowed = new Map(al.allowed.map((d) => [d.id, d]));
+  const title = el("h2");
+  function drawCount() { title.textContent = `Hardware (${allowed.size} enabled)`; onCount(allowed.size); }
+  drawCount();
   const devs = new Map((hw.devices || []).map((d) => [d.id, d]));
   for (const [id, d] of allowed) if (!devs.has(id)) devs.set(id, { ...d, missing: true });
   const note = el("span", { class: "dim small" });
@@ -762,7 +945,7 @@ async function drawHardwareCard(card, pid) {
   async function save() {
     try {
       await api("PUT", `/api/projects/${pid}/hardware`, { devices: [...allowed.values()] });
-      note.textContent = `saved · ${allowed.size} enabled`;
+      note.textContent = `saved · ${allowed.size} enabled`; drawCount();
     } catch (e) { note.textContent = e.message; }
   }
   const rows = [...devs.values()].map((d) => {
@@ -776,16 +959,14 @@ async function drawHardwareCard(card, pid) {
       d.protected ? el("span", { class: "dim small", title: d.why_protected || "",
         text: d.kind === "block" ? "in use: health only" : "protected" }) : "");
   });
-  card.replaceChildren(el("details", { open: allowed.size > 0 },
-    el("summary", {}, el("h2", { style: "display:inline", text: `Hardware (${allowed.size} enabled)` })),
+  card.replaceChildren(title,
     el("p", { class: "dim small", text: "Tick the devices this project's runs may use. Reading is automatic; " +
       "anything that changes or disturbs a device asks you first. " +
       "Bridges: " + hw.bridges.map((b) => b.error ? `${b.name} (offline)`
         : `${b.name}${b.health.test_mode ? " (TEST MODE)" : ""}`).join(", ") }),
     ...(rows.length ? rows : [el("p", { class: "dim small", text: "No devices on the bridge." })]),
     swRow,
-    el("div", { class: "row" }, note)));
-  if (al.auto_approve) card.querySelector("details").open = true;
+    el("div", { class: "row" }, note));
 }
 
 async function renderHardware() {
