@@ -73,6 +73,28 @@ _health_lock = asyncio.Lock()
 
 
 # The program(s) behind each tool, shown on the Tools page.
+# Tools page only. Keep help text out of the model's tool schemas.
+ENGINE_HELP = {
+    "extract": {
+        "unblob": "Unpacks nested firmware and archives. Try it when binwalk misses files.",
+        "vmlinux-to-elf": "Converts a Linux kernel image to ELF and recovers names from embedded kernel symbols.",
+    },
+    "python": {
+        "NumPy": "Works with arrays of samples and numeric data.",
+        "SciPy": "Filters signals and finds peaks in recorded samples.",
+        "Pillow": "Reads, converts and saves images.",
+        "Scapy": "Parses packets from saved network captures.",
+        "cantools": "Decodes CAN bus messages using a vehicle's database file.",
+        "ARM64 GCC/G++": "Compiles C and C++ programs for ARM64 Linux.",
+        "Volatility 3": "Examines processes and system information in memory dumps. Supply matching symbols offline.",
+        "cve-bin-tool": "Checks software versions against a vulnerability database you supply offline.",
+    },
+    "run": {
+        "QEMU user mode": "Runs a single program built for another CPU.",
+        "QEMU full-system": "Boots a compatible Linux kernel on a virtual ARM, ARM64, MIPS or x86-64 board and shows the serial log.",
+    },
+}
+
 ENGINES = {
     "list_files": "RE Bench", "get_output": "RE Bench", "record_finding": "RE Bench",
     "recall": "RE Bench memory (SQLite FTS5)", "remember": "RE Bench memory",
@@ -81,10 +103,12 @@ ENGINES = {
     "entropy": "Python", "find_crypto": "Python (signature tables)", "r2": "radare2",
     "decompile": "Ghidra", "decompile_managed": "jadx (Java/Android), ILSpy (.NET), pycdc (Python), jsbeautifier, wabt (WebAssembly)",
     "read_symbol": "radare2", "diff": "radiff2, difflib", "yara": "YARA", "binwalk_scan": "binwalk",
-    "extract": "7-Zip, unsquashfs, ubi_reader, jefferson, apktool, UPX, dtc (+ device-tree summary), dumpimage, binwalk, pyinstxtractor-ng, pefile, UEFIExtract, iasl",
+    "extract": "7-Zip, unsquashfs, ubi_reader, jefferson, apktool, UPX, dtc (+ device-tree summary), dumpimage, "
+               "binwalk, pyinstxtractor-ng, pefile, UEFIExtract, iasl",
     "pcap": "tshark (Wireshark), capinfos", "sigrok": "sigrok-cli",
     "python": "Python + capstone, unicorn, pycryptodome, pyelftools, LIEF, z3",
-    "run": "native, QEMU user mode, Wine, dotnet, java, strace", "gdb": "gdb-multiarch (+ QEMU gdb stub for ARM/MIPS/RISC-V)",
+    "run": "native, Wine, dotnet, Java, strace",
+    "gdb": "gdb-multiarch (+ QEMU gdb stub for ARM/MIPS/RISC-V)",
     "xrefs": "Ghidra", "annotate": "Ghidra (saved project)", "svd": "CMSIS-SVD (38 bundled chip maps)",
     "disk": "The Sleuth Kit, foremost, PhotoRec, libewf", "metadata": "ExifTool", "tool_catalog": "RE Bench", "load_tools": "RE Bench",
     "browser_test": "Chromium (Playwright)", "capa": "Mandiant capa", "floss": "Mandiant FLOSS",
@@ -96,6 +120,9 @@ ENGINES = {
     "app_test": "sh + Python 3.14/pytest, Go, Node.js (offline)", "deps_fetch": "pip download (PyPI, wheels only)",
 }
 
+
+for _tool, _engines in ENGINE_HELP.items():
+    ENGINES[_tool] += ", " + ", ".join(_engines)
 
 _BASE = {s["function"]["name"] for s in tools.SCHEMAS}
 
@@ -114,6 +141,7 @@ def _tool_list() -> list[dict]:
         out.append({"name": f["name"], "summary": short, "description": desc,
                     "where": "app" if f["name"] in tools.LOCAL else "sandbox",
                     "engine": ENGINES.get(f["name"], ""),
+                    "engine_help": ENGINE_HELP.get(f["name"], {}),
                     "params": sorted(f["parameters"].get("properties", {}))})
     return out
 
