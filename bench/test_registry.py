@@ -31,6 +31,7 @@ expected = {
     "captures": {"pcap", "sigrok"},
     "firmware": set("binwalk_scan entropy extract find_crypto decompile xrefs r2 read_symbol run gdb svd".split()),
     "forensics": {"disk", "metadata", "extract", "entropy"},
+    "text": {"read_file", "run"},
 }
 
 
@@ -66,6 +67,21 @@ with tempfile.TemporaryDirectory() as tmp:
     sample = pathlib.Path(tmp) / "sample.elf"
     sample.write_bytes(b"\x7fELF")
     pid = check_selection(sample, sample.name, ("native",))
+    # Words are read, data written out as text still gets the tools for data.
+    dump = "".join(f"{i:08x}  " + " ".join(f"{(i * 7 + j) % 256:02x}" for j in range(16)) + "  |................|\n" for i in range(0, 1600, 16))
+    for name, text, want in (("setup.sh", "#!/bin/sh\nset -e\necho hi\n", ("text",)), ("fanctl", "#!/usr/bin/env python3\nprint('hi')\n", ("text",)),
+                             ("boot.log", "[    0.000000] Booting Linux on physical CPU 0x0\n" * 60, ("text",)), ("notes.md", "Prüfung der Anlage " * 300, ("text",)),
+                             ("app.hex", ":10010000214601360121470136007EFE09D2190140\n" * 30, ("captures", "firmware")), ("mem.txt", dump, ("captures", "firmware")),
+                             ("blob.txt", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo" * 40, ("captures", "firmware")), ("page.html", "<!doctype html><title>x</title>", ("build",))):
+        f = pathlib.Path(tmp) / name
+        f.write_text(text)
+        expected.setdefault("build", set("write_file edit_file browser_test read_file".split()))
+        check_selection(f, name, want)
+
+empty = db.ex("INSERT INTO projects(name,created) VALUES('t',0)")
+for text, want in (("Go through it and tell me the number", False), ("Where does the data go?", False), ("Please go ahead and decrypt it", False), ("What happens if I go over 30?", False),
+                   ("Is this Go binary safe?", True), ("It is written in Go.", True), ("compiled with go 1.22", True), ("a golang agent", True), ("Which Go version built it?", True)):
+    check(f"the language, not the verb: {text}", ("go" in registry.initial_tools(empty, text, S)[1]) == want)
 
 names, cats = registry.initial_tools(pid, "Build me a standalone HTML tool that decodes this", S)
 check("build prompt adds build tools", "build" in cats and "browser_test" in names, str(cats))

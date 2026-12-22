@@ -169,6 +169,8 @@ class Helper(http.server.BaseHTTPRequestHandler):
                 if not (b.fail.get("won't stop") and not body.get("force")):
                     b.on, b.net = False, "open"
             elif op == "net":
+                if not b.on:
+                    raise No("Requested operation is not valid: domain is not running", 409)
                 b.net = body["net"]
             elif op == "save":
                 name = f"{len(b.saved)}-{time.time()}"
@@ -419,6 +421,14 @@ def test_answers():
     check("other machines can be used while a question waits", ok and got == ["on"], got)
 
 
+def box_loses_states():
+    box.saved.clear()
+
+
+def box_goes_off():
+    box.on, box.net = False, "open"
+
+
 def test_on_already():
     fresh(on=True)
     pid = project()
@@ -435,6 +445,18 @@ def test_on_already():
     vm.let_go(pid)
     wait(lambda: last_use()["state"] == "done")
     check("put back: still on, its network and files as they were", box.on and box.net == "open" and box.path("/home/me/letter.txt").read_text() == "dear" and box.saved == [], (box.state(), box.log))
+    # it was on, and something happened to it meanwhile
+    for after, what, meanwhile, want in (("back", "its saved state was deleted: its network comes back all the same", box_loses_states, (True, "open")), ("keep", "it turned itself off: nothing is stuck", box_goes_off, (False, "open"))):
+        fresh(on=True)
+        vm.save_settings(pid, "box", after=after)
+        rid = run(pid)
+        with Answer("approve"):
+            ok, t = use(pid, rid, "vm_run", command="id")
+        cut = box.net
+        meanwhile()
+        over(rid), vm._finished(), vm._end_ready("1")
+        check(what, ok and cut == "off" and (box.on, box.net) == want and last_use()["state"] == "done", (t, box.state(), last_use()))
+    vm.save_settings(pid, "box", after="back")
     # on, but nothing can be run in it: found out before anything is saved
     fresh(on=True)
     box.has_agent = False
@@ -635,13 +657,20 @@ def test_commands():
     say = lambda tool, **a: (story.say(tool, a, True), story.now("running tool", {"tool": tool, "args": a}, True))
     check("the story in plain words", say("vm_run", command="apt install nano") == ("Ran apt install nano in the virtual machine", "Running apt install nano in the virtual machine")
           and say("vm_copy", to_vm=["out/dist/a.deb"])[0] == "Copied a.deb into the virtual machine" and say("vm_copy", from_vm=["/a/b", "c"])[0] == "Copied 2 files out of the virtual machine"
-          and say("vm_screen")[0] == "Looked at the virtual machine’s screen" and say("vm_screen", actions=[1])[0] == "Used the virtual machine’s mouse and keyboard"
+          and say("vm_screen")[0] == "Looked at the virtual machine’s screen"
           and say("vm_reset") == ("Put the virtual machine back to its start", "Putting the virtual machine back to its start"), [say("vm_run", command="apt install nano"), say("vm_copy", to_vm=["out/dist/a.deb"]), say("vm_screen"), say("vm_reset")])
+    for actions, want in (([{"click": [1, 2]}, {"wait": 1}], "Clicked in the virtual machine"), ([{"click": [1, 2]}, {"double_click": [3, 4]}, {"key": "Return"}], "Clicked 2 times in the virtual machine"),
+                          ([{"click": [1, 2]}, {"type": "North 3"}, {"key": "Return"}], "Typed “North 3” in the virtual machine"), ([{"key": "ctrl+s"}, {"key": "Return"}], "Pressed ctrl+s, Enter in the virtual machine"),
+                          ([{"scroll": [1, 2, 5]}], "Scrolled in the virtual machine"), ([{"wait": 5}], "Looked at the virtual machine’s screen"), ([1, None, "x", {}], "Looked at the virtual machine’s screen"),
+                          ([{"action": "type", "text": "ls"}], "Typed “ls” in the virtual machine"), ([{"action": "left_click", "coordinate": [1, 2]}], "Clicked in the virtual machine"),
+                          ([{"type": "click", "x": 1, "y": 2}], "Clicked in the virtual machine"), ([{"x": 1, "y": 2}], "Clicked in the virtual machine"), ({"type": " "}, "Looked at the virtual machine’s screen")):
+        check(f"in words: {actions}", say("vm_screen", actions=actions)[0] == want, say("vm_screen", actions=actions))
     note = "(box is ready: 2 CPUs, 1 GB of memory, without a network. Its state was saved and comes back after this run.)\n"
     lines = [story.line("vm_run", note + "exit code: 0 (0.2 s)\n--- stdout ---\nLinux box 7.0", True), story.line("vm_run", "exit code: 2 (0.1 s)\n--- stderr ---\nls: cannot access 'x'", True),
              story.line("vm_run", "exit code: 1 (0.1 s)\n(no output)", True), story.line("vm_run", "exit code: 0 (0.1 s)\n(no output)", True),
-             story.line("vm_copy", note + "copied out/a.deb to /srv/rebench/a.deb (12 bytes)", True), story.line("vm_screen", "did 2 actions\nthe screen of box, 1280 x 800 pixels\n[image: screens/a.png]", True)]
-    check("... and its results in one line", lines == ["Linux box 7.0", "ls: cannot access 'x'", "exit code: 1 (0.1 s)", "No output", "Copied out/a.deb to /srv/rebench/a.deb (12 bytes)", "The screen of box, 1280 x 800 pixels"], lines)
+             story.line("vm_copy", note + "copied out/a.deb to /srv/rebench/a.deb (12 bytes)", True), story.line("vm_screen", "did 2 actions\nthe screen of box, 1280 x 800 pixels\n[image: screens/a.png]", True),
+             story.line("vm_screen", "did 1 action\nNOT typed, a US keyboard doesn't have these: é\nthe screen of box, 1280 x 800 pixels\n[image: screens/a.png]", True)]
+    check("... and its results in one line", lines == ["Linux box 7.0", "ls: cannot access 'x'", "exit code: 1 (0.1 s)", "No output", "Copied out/a.deb to /srv/rebench/a.deb (12 bytes)", "Picture of its screen", "Couldn’t type é"], lines)
 
 
 def test_copy():

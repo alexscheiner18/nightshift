@@ -71,7 +71,7 @@ ARM64 compilation and execution, QEMU serial output, and Python add-on loading w
 | Code | `decompile` (Ghidra 12.2 headless, cached per file; finds `main` in stripped binaries via the entry point on x86 and ARM, recovers functions analysis missed, decompiles any code address on demand; each function ends with the bytes of the globals it uses), `read_symbol`, `r2` (radare2 with a read/analysis allowlist; arch/bits/base for raw firmware), `diff` (radiff2: bytes or changed functions), `yara`, `xrefs` (who uses what, call trees), `annotate` (keeps the names it worked out), `capa` (what a program does), `decompile_managed` (Java, Android, .NET, Python), `goresym`, `demangle` |
 | Firmware | `binwalk_scan`, `extract` (auto: 7z archives, SquashFS, UBI, JFFS2, UPX, APK via apktool, device trees, uImage, recursive binwalk). Explicit methods include `unblob` and `vmlinux-to-elf`. `svd` (names a chip's registers), `disk` (disk images, deleted files) |
 | Captures | `pcap` (tshark: summary, conversations, filters, fields, stream follow), `sigrok` (UART/I2C/SPI/CAN/100+ decoders; raw dumps read directly; `uart_auto` detects the baud rate and returns the text) |
-| Compute + run | `python` (exact byte math; capstone, unicorn, pycryptodome, pyelftools, lief; files in `out/` are saved), `run` (execute ELF natively or under QEMU for ARM/MIPS/PPC/RISC-V, optional syscall trace), `gdb` (batch, x86-64; `$base` = PIE load address, so breakpoints survive ASLR) |
+| Compute + run | `python` (exact byte math; capstone, unicorn, pycryptodome, pyelftools, lief; files in `out/` are saved), `run` (ELF natively or under QEMU for ARM/MIPS/PPC/RISC-V, Windows programs, .NET, Java, scripts; optional syscall trace), `gdb` (batch, x86-64; `$base` = PIE load address, so breakpoints survive ASLR) |
 | Write + build | `write_file`, `edit_file`, `manage_file`; for apps also `app_test`, `browser_test`, `app_gui`, `deps_fetch` ([below](#building-apps)) |
 | Hardware | `hw_devices`, `hw_read`, `hw_write`, `hw_job` ([the bridge](docs/hardware-bridge.md)) |
 | Virtual machine | `vm_run`, `vm_copy`, `vm_screen`, `vm_reset` ([virtual machines](docs/virtual-machines.md)) |
@@ -116,7 +116,8 @@ everything correctly, then got two letters' case wrong doing XOR in its head.
   second step that only sees the description, not the original.
 - Every finished change is kept as a **version**. *What changed* shows the lines, and you can go back to any version.
 - It tests what it makes: `app_test` runs the tests, `browser_test` opens a page (at phone size too), clicks and types,
-  `app_gui` does the same with a window. With a virtual machine switched on it can also install and try the finished app there.
+  `app_gui` does the same with a window. The pictures of the last test show on the app's page. With a virtual machine
+  switched on it can also install and try the finished app there.
 - Libraries come from PyPI, npm and the Go module server through `deps_fetch`, by exact name. The sandbox itself stays offline.
 
 Checks: `bench/test_creator.py`.

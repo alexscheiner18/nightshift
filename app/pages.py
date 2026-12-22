@@ -14,6 +14,7 @@ APPROVAL_SECONDS = 30 * 60
 STEP_CAP = 300_000        # characters of one step's output sent to the page; "Download" gives the rest
 MINE = "p.trashed IS NULL AND p.name NOT LIKE 'bench %'"
 DONE = "('tool_result','tool_error')"
+PICTURE = re.compile(r"\[image: ([^\]\n]+\.png)\]")
 
 headline = lru_cache(maxsize=2000)(story.headline)     # answers never change once written
 _proofs: dict[tuple, dict | None] = {}                 # findings neither
@@ -127,9 +128,18 @@ def project(p: dict) -> dict:
     text = " ".join([r["answer"] or "" for r in p["runs"]] + [f["detail"] for f in p["findings"]])
     ids = {int(x) for x in re.findall(r"\d{1,12}", text)} | {a["step"] for f in p["findings"] for a in f["also"]}
     p["refs"] = {i: num[i] for i in ids if i in num}
+    if p["kind"] == "app" and p["platform"] != "web":         # a web app is shown itself
+        p["looks"] = looks(p["id"])
     p["made"] = any(x.is_file() for x in (db.project_dir(p["id"]) / "out").rglob("*"))      # is there something to download?
     p["unseen"] = bool(db.one("SELECT 1 AS x FROM runs WHERE project_id=? AND seen=0 AND status IN ('done','failed') LIMIT 1", p["id"]))
     return p
+
+
+def looks(pid: int) -> list[str]:
+    """The pictures of the last test that saw the app's page or window."""
+    s = db.one("SELECT s.content FROM steps s JOIN runs r ON r.id=s.run_id WHERE r.project_id=? AND s.kind='tool_result' AND s.tool IN ('browser_test','app_gui') "
+               "AND s.content LIKE '%[image: %' ORDER BY s.id DESC LIMIT 1", pid)
+    return [x for x in dict.fromkeys(PICTURE.findall(s["content"])) if (db.project_dir(pid) / x).is_file()][:4] if s else []
 
 
 def step(sid: int) -> dict | None:
@@ -153,7 +163,7 @@ def step(sid: int) -> dict | None:
     return {"id": sid, "run_id": s["run_id"], "project_id": s["project_id"], "tool": s["tool"], "args": args, "ok": ok,
             "ms": meta.get("ms"), "say": story.say(s["tool"], args, ok), "text": text[:STEP_CAP], "size": len(text),
             "more": len(text) > STEP_CAP, "marks": marks, "thinking": before.get("thinking"), "wrote": before.get("assistant"),
-            "images": list(dict.fromkeys(re.findall(r"\[image: ([^\]\n]+\.png)\]", text)))}
+            "images": list(dict.fromkeys(PICTURE.findall(text)))}
 
 
 # ---------------------------------------------------------------- Home and the project list

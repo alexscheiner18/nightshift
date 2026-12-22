@@ -64,6 +64,21 @@ result = call("run", path="out/hello", args=["hello ARM64"])
 assert "hello ARM64" in result and "exit code: 0" in result, result
 print("PASS Python libraries, offline CLI startup, isolation, ARM64 build and user-mode run")
 
+# Scripts run where they lie, find the files beside them, and get arguments and input.
+(project / "setup").mkdir()
+for name, text in {"common.sh": "GREETING=hello\n", "a.sh": '#!/bin/sh -e\n. "$(dirname "$0")/common.sh"\nread who\necho "$GREETING $who $1"\n', "b": "#!/usr/bin/env bash\narr=(one two)\necho ${arr[1]}\nexit 3\n",
+                   "helper.py": "value = 42\n", "c.py": "import helper, sys\nprint(helper.value, sys.argv[1:])\n", "d.pl": "#!/usr/bin/perl\nprint 6*7, qq(\\n);\n", "e.js": "console.log([1,2].length)\n"}.items():
+    (project / "setup" / name).write_text(text)
+for name, options, want in (("a.sh", {"args": ["there"], "stdin": "you\n"}, ["runner: sh", "hello you there", "exit code: 0"]), ("b", {}, ["runner: bash", "two", "exit code: 3"]),
+                            ("c.py", {"args": ["x"]}, ["runner: python3", "42 ['x']"]), ("d.pl", {}, ["42"]), ("e.js", {}, ["runner: node", "2"]), ("a.sh", {"trace": True, "stdin": "me\n"}, ["+ syscall trace", "--- strace ---", "common.sh"])):
+    result = call("run", path="setup/" + name, **options)
+    assert all(w in result for w in want), (name, result[:800])
+try:
+    raise SystemExit("ran a zip: " + call("run", path="tiny.zip"))
+except tools.ToolError as e:
+    assert "scripts (sh, bash, Python, Perl, Node)" in str(e), e
+print("PASS scripts")
+
 # A tiny ARM64 test image writes OK to the virt board's serial port, then waits.
 result = call("python", code=r'''
 from pathlib import Path

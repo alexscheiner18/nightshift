@@ -311,6 +311,11 @@ pre.cmd{display:block;font-size:14.5px;max-height:190px}
 .blank .starters{padding:20px 0 0}
 .blank.side{padding:10px 0}
 .blank.side .soft{margin:6px 0 18px}
+.blank.side .seen{margin:34px 0 0}
+.looks{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
+.looks a{flex:3 1 320px;min-width:0}
+.looks a.narrow{flex:1 1 120px;max-width:240px}
+.looks .shot{max-height:none}
 
 /* the story, drawn as a board trace */
 .story{margin-top:26px;border-top:1px solid var(--line);padding-top:22px}

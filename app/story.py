@@ -173,13 +173,38 @@ def _hw(tool: str, a: dict) -> tuple[str, str]:
     return ("read", " from the device") if tool == "hw_read" else ("change", " the device")
 
 
+def _screen(actions) -> tuple[str, str]:
+    """What it did with the machine's mouse and keyboard. The text it typed says most, then the clicks, then the keys."""
+    clicks, texts, keys, scrolled = 0, [], [], False
+    for x in actions if isinstance(actions, list) else [actions]:
+        x = _dict(x)
+        kind = str(x.get("action") or ((x.get("type") or "click") if {"x", "y"} <= set(x) else next(iter(x), "")))
+        v = x[kind] if kind in x else x.get("text") or x.get("key") or ""
+        if kind in ("type", "text"):
+            texts.append(str(v).strip())
+        elif kind in ("key", "keys", "press"):
+            keys.append("Enter" if str(v).lower() in ("return", "enter") else str(v))
+        elif kind == "scroll":
+            scrolled = True
+        elif kind not in ("wait", "sleep", ""):
+            clicks += 1
+    said, where = " ".join(t for t in texts if t), " in the virtual machine"
+    if said:
+        return "type", f" {_q(said)}{where}"
+    if clicks:
+        return "click", (f" {clicks} times" if clicks > 1 else "") + where
+    if keys:
+        return "press", f" {cut(', '.join(keys), 30)}{where}"
+    return ("scroll", where) if scrolled else ("look", " at the virtual machine’s screen")
+
+
 def _vm(tool: str, a: dict) -> tuple[str, str]:
     if tool == "vm_copy":
         v = a.get("to_vm") or a.get("from_vm")
         names = [_base(x) for x in (v if isinstance(v, list) else [v]) if x]
         return "copy", f" {names[0] if len(names) == 1 else f'{len(names)} files' if names else 'files'} {'into' if a.get('to_vm') else 'out of'} the virtual machine"
     if tool == "vm_screen":
-        return ("use", " the virtual machine’s mouse and keyboard") if a.get("actions") else ("look", " at the virtual machine’s screen")
+        return _screen(a.get("actions"))
     if tool == "vm_reset":
         return "put", " the virtual machine back to its start"
     return "run", f" {cut(a.get('command') or 'a command', 44)} in the virtual machine"
@@ -369,7 +394,10 @@ def line(tool: str, text: str | None, ok: bool = True) -> str:
     if tool == "vm_run":            # what it printed, or else how it ended
         said = [x for x in rows if x and not NOISE.match(x)]
         return cut(next((x for x in said if not x.startswith("exit code:")), said[0] if said else "No output"), 180)
-    if tool in ("vm_screen", "vm_copy"):
+    if tool == "vm_screen":         # the picture itself is in the step
+        left = next((x.split(": ", 1)[-1] for x in rows if x.startswith("NOT typed")), None)
+        return f"Couldn’t type {cut(left, 60)}" if left else "Picture of its screen"
+    if tool == "vm_copy":
         best = next((x for x in reversed(rows) if x and not x.startswith(("[image", "("))), None)
         return cut(_cap(best or "Done"), 180)
     if tool == "file_info":

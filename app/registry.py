@@ -31,6 +31,7 @@ CATEGORIES = {
                  ["binwalk_scan", "entropy", "extract", "find_crypto", "decompile", "xrefs", "r2", "read_symbol", "run", "gdb",
                   "svd"]),
     "captures": ("Network captures (pcap) and logic-analyzer dumps (UART, I2C, SPI...)", ["pcap", "sigrok"]),
+    "text": ("Scripts, source code, configs and logs: read them with line numbers, run a script", ["read_file", "run"]),
     "build": ("Build deliverables: write files for the user and test HTML tools in a browser",
               ["write_file", "edit_file", "browser_test", "read_file"]),
     "compare": ("Compare files or versions, match byte patterns", ["diff", "yara"]),
@@ -115,7 +116,23 @@ def _sniff(p: Path) -> str:
         return "logic"
     if n.endswith((".html", ".htm", ".js")):
         return "web"
-    return "blob"
+    return "text" if _words(h, n) else "blob"
+
+
+def _words(h: bytes, name: str) -> bool:
+    """A script, source code, a config or a log, not data written out as text (Intel HEX, S-records, hexdumps, Base64)."""
+    if not h or b"\0" in h or name.endswith((".hex", ".ihex", ".srec", ".s19", ".mot")):
+        return False
+    try:
+        t = h.decode()
+    except UnicodeDecodeError as e:
+        if e.start < len(h) - 3:            # not just a letter cut in half at the end
+            return False
+        t = h[:e.start].decode()
+    if sum(c.isprintable() or c in "\t\r\n\x1b" for c in t) < 0.97 * len(t) or re.match(r":[0-9A-Fa-f]{10}|S[0-9][0-9A-Fa-f]{8}", t):
+        return False
+    pairs = 3 * len(re.findall(r"(?<!\S)(?:0x)?[0-9A-Fa-f]{2},?(?!\S)", t))
+    return pairs < 0.4 * len(t) and max((len(w) for w in t.split()), default=0) < max(200, 0.5 * len(t))
 
 
 def _go_tail(p: Path) -> bool:
@@ -146,7 +163,8 @@ PROMPT_HINTS = [
     (r"logic|uart|i2c|spi|serial|baud|debug header|sigrok", "captures"),
     (r"\bapk\b|android|\.dex|\bjar\b|java|\.net|\bc#|dotnet|assembly|python|pyinstaller|\.pyc|electron|asar|"
      r"javascript|\bjs\b|wasm|webassembly", "managed"),
-    (r"\bgo\b|golang", "go"),
+    # the language, not the verb ("go through it")
+    (r"golang|\bgo[ -](binar|program|module|executable|source|code|app\b|build|version|package|runtime)|\b(in|with|using) go\b(?=\s*([.,;:!?)]|$|1\.))|\bgo ?1\.\d", "go"),
     (r"compare|diff|version|patch(ed)?\b|changed", "compare"),
     (r"disk image|\bimage of|forensic|deleted|recover|partition|usb stick|hard drive|\bssd\b|sd card|e01|timeline|"
      r"exif|gps|metadata|photo", "forensics"),
@@ -190,7 +208,7 @@ def _re_tools(pid: int, prompt: str, schemas, p=None) -> tuple[set, list[str]]:
         cats |= {"elf": {"native"}, "pe": {"native"}, "macho": {"native"}, "go": {"go", "native"},
                  "managed": {"managed"}, "java": {"managed"}, "pcap": {"captures"}, "logic": {"captures"},
                  "archive": {"firmware"}, "web": {"build"}, "blob": {"firmware", "captures"},
-                 "disk": {"forensics"}, "media": {"forensics"}}.get(kind, set())
+                 "disk": {"forensics"}, "media": {"forensics"}, "text": {"text"}}.get(kind, set())
     for rx, c in PROMPT_HINTS:
         if re.search(rx, prompt or "", re.I):
             cats.add(c)
@@ -339,8 +357,8 @@ def seen(run_id: int, name: str, args: dict):
 
 # Pure lookups in these tools read files that never change. The rest may write files, after which an earlier look at
 # out/ or at the whole project is out of date.
-READS_ONLY = IDEMPOTENT | {"list_files", "read_file", "tool_catalog", "load_tools", "record_finding",
-                                                   "recall", "remember", "web_search", "browser_test", "hw_devices"}
+READS_ONLY = IDEMPOTENT | {"list_files", "read_file", "tool_catalog", "load_tools", "record_finding", "recall", "remember",
+                           "web_search", "browser_test", "hw_devices"}
 
 
 def _may_have_changed(key: str) -> bool:

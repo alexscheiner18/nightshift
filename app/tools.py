@@ -156,7 +156,7 @@ SCHEMAS = [
         "in the same job. Files written to ./out/ are saved to the project. Print your results.",
         {"code": S, "timeout": I}, ["code"]),
     _fn("run", "Execute a program in an isolated sandbox (no network) and capture stdout/stderr/exit code: ELF binaries, "
-        ".NET assemblies (.dll/.exe, run with dotnet), .jar files, and Windows PE programs (.exe, under Wine: "
+        "scripts (sh, bash, Python, Perl, Node), .NET assemblies (.dll/.exe, run with dotnet), .jar files, and Windows PE programs (.exe, under Wine: "
         "console programs; trace=true shows DLL loads, file and registry access). "
         "Non-x86-64 binaries (ARM, MIPS, PPC, RISC-V...) run under QEMU; give sysroot (an extracted firmware "
         "root folder) for dynamically linked ones. trace=true logs syscalls. Use it to verify conclusions, "
@@ -292,8 +292,7 @@ SCHEMAS = [
     _fn("tool_catalog", "List the tool categories, which tools each has and which are loaded. Give objective "
         "(e.g. 'Go binary', 'router firmware', 'build an HTML decoder') to get a suggestion. Only call it when "
         "you need a kind of tool you do not have.", {"objective": S}),
-    _fn("load_tools", "Load a tool category so its tools become available: native, go, managed, firmware, "
-        "captures, build, compare.", {"category": {"type": "string", "enum": list(registry.CATEGORIES)}},
+    _fn("load_tools", "Load a tool category so its tools become available: " + ", ".join(registry.CATEGORIES) + ".", {"category": {"type": "string", "enum": list(registry.CATEGORIES)}},
         ["category"]),
     # ---- bookkeeping
     _fn("get_output", "Read more of an earlier tool result that was truncated.",

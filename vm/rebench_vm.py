@@ -197,8 +197,10 @@ def set_network(dom, mode: str):
     """off: the cable is out. internet: without the home network. open: as the machine is set up. Until it is turned off."""
     if mode not in ("off", "internet", "open"):
         raise Refused("network is off, internet or open", 400)
-    tree, asset = xml(dom), {n.find("mac").get("address"): n for n in xml(dom, libvirt.VIR_DOMAIN_XML_INACTIVE).findall("devices/interface")}
-    for nic in tree.findall("devices/interface"):
+    nics, asset = xml(dom).findall("devices/interface"), {n.find("mac").get("address"): n for n in xml(dom, libvirt.VIR_DOMAIN_XML_INACTIVE).findall("devices/interface")}
+    if not nics and mode == "internet":
+        raise Refused("this machine has no network card, so there is no internet in it")
+    for nic in nics:
         for tag in ("link", "filterref"):
             for x in nic.findall(tag):
                 nic.remove(x)
@@ -220,7 +222,7 @@ def set_network(dom, mode: str):
             if nic.find("link") is None:
                 ET.SubElement(nic, "link", state="up")
         dom.updateDeviceFlags(ET.tostring(nic, encoding="unicode"), LIVE)
-    if network(xml(dom)) != mode and not (mode == "open" and tree.findall("devices/interface")):
+    if nics and mode != "open" and network(xml(dom)) != mode:
         raise Refused(f"the machine's network could not be set to '{mode}'")
 
 
@@ -232,13 +234,10 @@ def start(dom, net=None):
         if net:
             set_network(dom, net)
         return
-    if st == "paused":
+    if st in ("paused", "asleep"):
         if net:
             set_network(dom, net)
-        dom.resume()
-        return
-    if st == "asleep":
-        dom.pMWakeup()
+        dom.resume() if st == "paused" else dom.pMWakeup()
         return
     if st not in ("off", "crashed"):
         raise Refused(f"the machine is {st}; try again in a moment")

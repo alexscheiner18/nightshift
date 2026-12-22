@@ -228,7 +228,8 @@ binary with it (or python to re-implement the check) and confirm the expected ou
 the step ids that prove it (include the verification step). Never record guesses as findings and never record \
 the same fact twice; to correct an earlier finding use replaces=<id>.
 7. When the question is answered, stop calling tools and write the final answer: first a short, direct \
-answer, then the key evidence (addresses, offsets, strings, values) with the step ids.
+answer, then the key evidence (addresses, offsets, strings, values) with the step ids. Its first sentence is shown \
+as the headline, so let it say what you found, not what you did.
 8. If you are asked to BUILD something (an HTML tool, decoder, script): write it with write_file (it lands in \
 out/ for the user to download) and keep it self-contained: no external scripts, fonts or network. Then TEST it \
 for real: browser_test for HTML (load the real input file with upload, read the result with script), run or \

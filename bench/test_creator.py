@@ -209,6 +209,13 @@ def test_own_code():
     check("programs stay programs", (creator.app_dir(pid) / "run.sh").stat().st_mode & 0o111)
     creator.restore(pid, 1)
     check("every version can be restored", files(pid) == ["lib/a.py", "main.py"])
+    for i, (asked, said) in enumerate((("Add a menu.\nNo dark mode, please.", "**The app has a menu now.**\n\nMore."), ("Make it blue", ""))):
+        rid = db.ex("INSERT INTO runs(project_id,prompt,model,num_ctx,status,created) VALUES(?,?,'m',1,'done',0)", pid, asked)
+        (creator.app_dir(pid) / "main.py").write_text(f"print({i + 10})\n")
+        creator.snapshot(pid, rid, creator.summary(said, asked))
+    text = creator.prompt(pid, "x", "", "")
+    check("the model knows what was asked for before, not only what it did", 'asked: "Add a menu. No dark mode, please." Result: The app has a menu now.' in text and ": Request: Make it blue" in text
+          and "v1: The code you brought" in text, text[text.index("Change history"):][:600])
     check("no temporary folders are left", not [p for p in db.project_dir(pid).iterdir() if p.name.startswith(".")])
     creator.STAGE.clear()
 
@@ -314,6 +321,13 @@ def test_pages():
     pics = sorted((db.project_dir(pid) / "screens").glob("*.png"))
     check("both sizes, both pictures", ok and "== desktop (1280 px wide)" in t and "== phone (390 px wide)" in t and t.count('script result: "count') == 2 and t.count("fits the screen") == 2 and len(pics) == 2 and t.count("[image: screens/") == 2, t)
     check("the picture has the page in it", bool(pics) and pics[0].read_bytes()[:4] == b"\x89PNG" and pics[0].stat().st_size > 3000)
+    import pages
+    rid = db.ex("INSERT INTO runs(project_id,prompt,model,num_ctx,status,created) VALUES(?,'x','m',1,'done',0)", pid)
+    for text in (t, "== desktop (1280 px wide)\nno picture this time"):
+        db.ex("INSERT INTO steps(run_id,kind,tool,content,created) VALUES(?,'tool_result','browser_test',?,0)", rid, text)
+    seen = pages.looks(pid)
+    pics[0].unlink()
+    check("the pictures of the last test, for the app's own page", [x.split("-")[-1] for x in seen] == ["desktop.png", "phone.png"] and len(pages.looks(pid)) == 1 and pages.looks(project(platform="server")) == [], seen)
     use(pid, "write_file", path="bad.html", content="""<!doctype html><title>Bad</title><script>alert('hi')</script><table class="wide"><tr><td style="min-width:1700px">x</td></tr></table><button id="tiny" style="width:12px;height:12px;padding:0"></button>
 <script>const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['a;b\\n1;2']));a.download='export.csv';document.body.append(a);a.click();fetch('https://example.org/x').catch(()=>{});nothere()</script>""")
     ok, t, _ = sandboxed(pid, "browser_test", path="out/bad.html", size="both")
@@ -342,6 +356,9 @@ http.server.ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', 8000))), 
     check("says when the server stopped by itself", ok and "STOPPED BY ITSELF, exit code 3" in t, t)
     ok, t, _ = sandboxed(pid, "browser_test", path="http://127.0.0.1:8000/", start="python3 -c 'print(1/0)'")
     check("a server that doesn't start: shows why", not ok and "ZeroDivisionError" in t and "exit code 1" in t, t)
+    ok, t, _ = sandboxed(pid, "browser_test", path="out/server.py", start="python3 server.py", script="return p.textContent")
+    ok2, t2, _ = sandboxed(pid, "browser_test", path="api", start="python3 server.py")
+    check("the program's file instead of an address: its front page", ok and "(opened http://127.0.0.1:8000/)" in t and '"from the server"' in t and ok2 and "(opened http://127.0.0.1:8000/api)" in t2, (t, t2))
     ok, t, _ = sandboxed(pid, "browser_test", path="http://example.org/", start="python3 server.py")
     check("only the app itself can be opened", not ok, t)
     left = [p for p in Path("/proc").glob("[0-9]*/cmdline") if b"server.py" in p.read_bytes()]

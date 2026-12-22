@@ -316,6 +316,8 @@ def _put_back(name: str, u: dict) -> str:
             raise
         if not u["was_on"]:             # it was never saved, or someone deleted it
             _off(name)
+        elif state(name)["state"] == "on":
+            call("POST", name, "net", json={"net": "open"})
         return "its saved state is gone, so it was not put back"
     call("POST", name, "forget", json={"name": u["snapshot"]}, timeout=300)
     return "put back as it was"
@@ -326,7 +328,8 @@ def _keep(name: str, u: dict) -> str:
     if u["was_on"]:
         if st["agent"] == "connected":
             call("POST", name, "end")
-        call("POST", name, "net", json={"net": "open"})
+        if st["state"] == "on":
+            call("POST", name, "net", json={"net": "open"})
     elif st["state"] != "off":
         _off(name)
     for old in [x["name"] for x in st["saved"] if re.fullmatch(r"rebench-\d+", x["name"])][KEEP_STATES:]:

@@ -212,6 +212,18 @@ def power():
     ok("only its own states are deleted", C.post(f"/vm/{N}/forget", json={"name": "mine"}).status_code == 409)
     print(f"       up again in {up('internet')} s")
     ok("starts with internet only", state()["net"] == "internet")
+    run("(sleep 1; echo mem > /sys/power/state) >/dev/null 2>&1 &")
+    t = time.time()
+    while state()["state"] == "on" and time.time() - t < 20:
+        time.sleep(0.3)
+    ok("it can fall asleep", state()["state"] == "asleep", state())
+    s = post("start", net="off")
+    t = time.time()
+    while state()["state"] != "on" and time.time() - t < 20:
+        time.sleep(0.3)
+    ok("woken up with the network it was asked for", s["net"] == "off" and state()["state"] == "on" and state()["net"] == "off", (s, state()))
+    post("stop", force=True)            # this small system's agent doesn't outlive a sleep
+    up("internet")
 
 
 def desktop():

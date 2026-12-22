@@ -24,7 +24,7 @@ async function renderProject(pid, runId, tab) {
   const working = () => runs().find((r) => r.status === "running") || runs().find(active);
   const current = () => p.runs.find((r) => r.id === runId) || working() || runs().pop() || null;
   const getStory = async (rid) => { const s = await api("GET", `/api/runs/${rid}/story`); stories.set(rid, s); return s; };
-  const story = async (rid) => stories.get(rid) || getStory(rid);
+  const story = async (rid) => { const s = stories.get(rid); return s && !active(s.run) ? s : getStory(rid); };      // one from while it still worked is out of date
 
   // ---------------------------------------------------------------- top line
   const title = el("h1", { class: "cut", text: p.name, title: p.name });
@@ -524,7 +524,9 @@ async function renderProject(pid, runId, tab) {
     if (n === shownVersion) return;      // keep a preview that is in use
     shownVersion = n;
     if (!v) return fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: "Nothing built yet" }), el("p", { class: "soft", text: "The first version shows up here when it’s finished." })));
-    const ready = (title, text) => fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: title }), el("p", { class: "soft", text }), el("a", { class: "btn main", href: `${at}/app.zip` }, ic("down", "s"), "Download it")));
+    const ready = (title, text) => fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: title }), el("p", { class: "soft", text }), el("a", { class: "btn main", href: `${at}/app.zip` }, ic("down", "s"), "Download it"),
+      (p.looks || []).length > 0 && [el("h3", { class: "h2 seen", text: "How it looked in the last test" }), el("div", { class: "looks" }, p.looks.map((x) => { const src = `${at}/image?path=${encodeURIComponent(x)}`;
+        return el("a", { href: src, target: "_blank", rel: "noopener", class: /-phone\.png$/.test(x) ? "narrow" : null, "aria-label": "Open this picture on its own" }, el("img", { class: "shot", loading: "lazy", alt: "The app in its last test", src })); }))]));
     const has = async (re, then) => { const t = await api("GET", `${at}/tree`).catch(() => null); if (t && alive && shownVersion === n) then(t.some((f) => re.test(f.path))); };
     if (p.platform === "web") {
       has(/^out\/index\.html$/, (yes) => yes || ready("Nothing to show yet", "This code has no index.html at its top, so it can’t open here as a page. Ask for one, or download the files."));

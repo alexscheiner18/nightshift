@@ -631,7 +631,9 @@ def prompt(pid: int, task: str, web_txt: str, memory_block: str) -> str:
     files = [f"- {x.relative_to(app_dir(pid)).as_posix()} ({x.stat().st_size} bytes)"
              for x in sorted(app_dir(pid).rglob("*")) if x.is_file()][:200]
     hist = versions(pid)[:8]
-    hist_txt = "\n".join(f"- v{v['n']}: {v['summary']}" for v in reversed(hist)) or "- (nothing built yet)"
+    asked = {r["id"]: " ".join(r["prompt"].split())[:240] for r in db.q("SELECT id, prompt FROM runs WHERE project_id=?", pid)}
+    hist_txt = "\n".join(f"- v{v['n']}: " + (f"asked: \"{asked[v['run_id']]}\" Result: " if v["run_id"] in asked and not v["summary"].startswith("Request: ") else "")
+                         + v["summary"] for v in reversed(hist)) or "- (nothing built yet)"
     wheels = sorted(_pin(w.name) for w in wheels_dir(pid).glob("*.whl")) if wheels_dir(pid).is_dir() else []
     own = db.one("SELECT source FROM projects WHERE id=?", pid)
     own_txt = ("\nTHIS APP ALREADY EXISTED: the user brought its code (the first version is what they brought). Read it before "
@@ -659,8 +661,9 @@ command there, e.g. 'python3 -m pytest -q', 'python3 main.py --help', 'go test .
 dist/ is kept). Web apps: browser_test on 'out/index.html'. Read failures carefully, fix, and test again.
 4. It is NOT done until the tests pass and you have run the program/page the way the user would. Never \
 claim something works that you did not run. Bound every loop in self-tests so they always finish.
-5. Finish with a short answer: what you built or changed (files), how to run or use it, and the test \
-results (counts). If something could not be done, say exactly what and why.
+5. Finish with a short answer about the whole request, not just your last fix: what you built or changed (files), \
+how to run or use it, and the test results (counts). Its first sentence is shown as the headline. If something \
+could not be done, say exactly what and why.
 
 The sandbox has no network: only libraries fetched with deps_fetch can be used. Secrets, credentials or personal \
 data never go into the code.

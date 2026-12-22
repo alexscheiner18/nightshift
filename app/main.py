@@ -120,7 +120,7 @@ ENGINES = {
                "binwalk, pyinstxtractor-ng, pefile, UEFIExtract, iasl",
     "pcap": "tshark (Wireshark), capinfos", "sigrok": "sigrok-cli",
     "python": "Python + capstone, unicorn, pycryptodome, pyelftools, LIEF, z3",
-    "run": "native, Wine, dotnet, Java, strace",
+    "run": "native, scripts, Wine, dotnet, Java, strace",
     "gdb": "gdb-multiarch (+ QEMU gdb stub for ARM/MIPS/RISC-V)",
     "xrefs": "Ghidra", "annotate": "Ghidra (saved project)", "svd": "CMSIS-SVD (38 bundled chip maps)",
     "disk": "The Sleuth Kit, foremost, PhotoRec, libewf", "metadata": "ExifTool", "tool_catalog": "RE Bench", "load_tools": "RE Bench",

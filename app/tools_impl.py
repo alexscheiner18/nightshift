@@ -2439,6 +2439,21 @@ def _boot_kernel(pid, a, work):
     return f"QEMU {arch} {machine}: {status}. Check serial output for boot progress.\n{serial}"
 
 
+SCRIPTS = {"sh": "sh", "dash": "sh", "ash": "sh", "bash": "bash", "python": "python3", "perl": "perl", "node": "node", "nodejs": "node"}
+
+
+def _script(p: Path) -> str | None:
+    """The program that runs a script: the one its first line names (#!), else known by the file's ending."""
+    with open(p, "rb") as f:
+        first = f.readline(300)
+    if first.startswith(b"#!"):
+        words = [w.rsplit("/", 1)[-1] for w in first[2:].decode("latin-1").split()]
+        name = next((w for w in words if w != "env" and w[:1] != "-" and "=" not in w), "")
+    else:
+        name = {".sh": "sh", ".bash": "bash", ".py": "python", ".pl": "perl", ".js": "node", ".mjs": "node"}.get(p.suffix.lower(), "")
+    return SCRIPTS.get(re.sub(r"[\d.]+$", "", name))
+
+
 def t_run(pid, a, out, work):
     if a.get("system"):
         return _boot_kernel(pid, a, work)
@@ -2446,7 +2461,7 @@ def t_run(pid, a, out, work):
         raise ToolError("boot options require system")
     p = resolve(pid, a["path"])
     ft = filetype(p)
-    managed = None
+    managed = script = None
     if "Mono/.Net assembly" in ft:
         managed = "dotnet"
     elif p.suffix.lower() == ".jar" or "Java archive" in ft:
@@ -2454,8 +2469,10 @@ def t_run(pid, a, out, work):
     elif "PE32" in ft and "MS Windows" in ft:
         return _run_wine(pid, p, a, work)
     elif "ELF" not in ft:
-        raise ToolError(f"can run ELF executables, Windows PE (Wine), .NET assemblies and .jar files; this is: {ft}")
-    q = None if managed else runner_for(ft)
+        script = _script(p)
+        if not script:
+            raise ToolError(f"can run ELF executables, scripts (sh, bash, Python, Perl, Node), Windows PE (Wine), .NET assemblies and .jar files; this is: {ft}")
+    q = None if managed or script else runner_for(ft)
     exe = work / p.name
     shutil.copy(p, exe)
     exe.chmod(0o755)
@@ -2474,10 +2491,12 @@ def t_run(pid, a, out, work):
     if q:
         cmd = [q] + (["-L", sysroot] if sysroot else []) + (["-strace"] if trace else []) + [str(exe)] + args
     else:
-        launch = {"dotnet": ["dotnet", str(exe)], "java": ["java", "-jar", str(exe)]}.get(managed, [str(exe)])
+        launch = [script, str(p)] if script else {"dotnet": ["dotnet", str(exe)], "java": ["java", "-jar", str(exe)]}.get(managed, [str(exe)])
         cmd = (["strace", "-f", "-s", "200", "-o", str(work / "trace.txt")] if trace else []) + launch + args
     stdin = (a.get("stdin") or "").encode()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+    if script:      # started where it lies, so it finds the files beside it; it can't write there
+        env.update({"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "PYTHONDONTWRITEBYTECODE": "1"})
     if managed == "dotnet":
         env.update({"DOTNET_ROOT": "/usr/lib/dotnet", "DOTNET_ROLL_FORWARD": "Major", "DOTNET_NOLOGO": "1",
                     "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_CLI_HOME": str(work)})
@@ -2487,7 +2506,7 @@ def t_run(pid, a, out, work):
         rc, o, e = run(cmd, timeout=t, cwd=str(work), stdin=stdin, env=env, allow_fail=True)
     except ToolError as err:
         return f"{err}"
-    res = [f"runner: {managed or q or 'native'}{' + syscall trace' if trace else ''}", f"exit code: {rc}",
+    res = [f"runner: {managed or script or q or 'native'}{' + syscall trace' if trace else ''}", f"exit code: {rc}",
            "--- stdout ---", o[-20000:] or "(empty)"]
     if e.strip():
         res += ["--- stderr ---", e[-20000:]]
@@ -3189,6 +3208,9 @@ def t_browser_test(pid, a, out, work):
             raise ToolError("path must be an .html file in the project (write it with write_file first), or give start= "
                             "(the command that starts the app's own server) and path='http://127.0.0.1:8000/'")
         return _browse({**args, "url": page.as_uri()}, out, work)
+    named = "://" not in path and not path.startswith("/")
+    if named:       # the program's file instead of an address: its front page; anything else is a page of the app
+        path = "/" if any((proj(pid) / d / path).exists() for d in ("", "out")) else f"/{path}"
     m = re.match(r"(?:https?://(?:127\.0\.0\.1|localhost)(?::(\d{2,5}))?)?(/.*)?$", path)
     if not m:
         raise ToolError("with start, path is the address of the page, e.g. 'http://127.0.0.1:8000/' (only the app itself can be reached)")
@@ -3197,6 +3219,8 @@ def t_browser_test(pid, a, out, work):
         app, env, notes, _ = _app_prepare(pid, a, work)
     except _DepsFailed as e:
         return str(e)
+    if named:
+        notes.append(f"(opened http://127.0.0.1:{port}{path})")
     env.setdefault("PORT", str(port))
     with _AppServer(start, port, app, env, work) as srv:
         res = _browse({**args, "url": f"http://127.0.0.1:{port}{m[2] or '/'}",
