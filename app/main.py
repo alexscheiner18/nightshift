@@ -205,8 +205,9 @@ def create_project(body: NewProject):
 def get_project(pid: int):
     p = project_or_404(pid)
     p["files"] = db.q("SELECT * FROM files WHERE project_id=? ORDER BY id", pid)
-    p["runs"] = db.q("SELECT id,prompt,model,num_ctx,status,error,created,started,finished,ctx_used,"
-                     "gen_tokens FROM runs WHERE project_id=? ORDER BY id DESC", pid)
+    p["runs"] = db.q("SELECT id,prompt,model,num_ctx,status,error,answer,created,started,finished,ctx_used,gen_tokens,"
+                     "(SELECT count(*) FROM steps s WHERE s.run_id=runs.id AND s.kind IN ('tool_result','tool_error')) "
+                     "AS n_steps FROM runs WHERE project_id=? ORDER BY id DESC", pid)
     p["findings"] = findings(pid)
     if p.get("kind") == "app":
         p["versions"] = creator.versions(pid)
