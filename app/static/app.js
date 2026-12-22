@@ -1660,6 +1660,100 @@ async function renderAlerts() {
 }
 
 // ------------------------------------------------------------------ tools
+const ADD_KINDS = {
+  pip: { label: "Python package", ph: "e.g. numpy", hint: "A package from pypi.org. The AI can import it in the scripts it writes, and if it comes with its own command, that becomes a tool too." },
+  apt: { label: "Linux program", ph: "e.g. ssdeep", hint: "An Ubuntu package. Its programs become a tool the AI can run." },
+  file: { label: "Upload a file", ph: "", hint: "A Linux program, a script, or a .zip/.tar of one. It becomes a tool the AI can run. Only add files you trust." },
+};
+const ADD_WHEN = { any: "Any project", native: "Programs (native)", managed: "Apps (Android, Java, .NET, Python)", firmware: "Firmware",
+  captures: "Network and signal captures", forensics: "Disks and forensics", hardware: "Connected hardware" };
+
+/* "Added by you" on the Tools page: the form and the list. Installing goes on if you leave the page. */
+function addedTools() {
+  const box = el("div", { class: "addtools" }), list = el("div"), msg = el("div", { class: "small", role: "status" });
+  let rows = [], kind = "pip", timer = null, checks = {};
+  const pkg = el("input", { autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
+  const file = el("input", { type: "file" });
+  const about = el("input", { maxlength: 400, placeholder: "e.g. Compares files by similarity, to spot near-copies" });
+  const whenSel = (v) => { const s = el("select", {}, Object.entries(ADD_WHEN).map(([k, t]) => el("option", { value: k, text: t }))); s.value = v; return s; };
+  const when = whenSel("any");
+  const hint = el("p", { class: "dim small" });
+  const seg = el("div", { class: "seg", role: "group", "aria-label": "Kind of tool" }, Object.entries(ADD_KINDS).map(([k, v]) =>
+    el("button", { type: "button", "data-k": k, text: v.label, onclick: () => { kind = k; pick(); } })));
+  const label = (t, inp) => el("label", {}, el("span", { class: "dim small", text: t }), inp);
+  const pkgL = label("Name", pkg), fileL = label("File", file);
+  const go = el("button", { type: "submit", text: "Add tool" });
+  const form = el("form", { class: "addform", hidden: true, onsubmit: (e) => { e.preventDefault(); add(); } }, seg, hint,
+    el("div", { class: "addfields" }, pkgL, fileL, label("What is it for? (tells the AI when to use it)", about), label("Offer it for", when)),
+    el("div", { class: "row" }, go, el("button", { type: "button", class: "ghost", text: "Close", onclick: () => show(false) })));
+  const opener = el("button", { text: "+ Add a tool", onclick: () => show(true) });
+  function show(on) { form.hidden = !on; opener.hidden = on; if (on) { pick(); if (kind !== "file") pkg.focus(); } else msg.textContent = ""; }
+  function pick() {
+    for (const b of seg.children) { b.classList.toggle("on", b.dataset.k === kind); b.setAttribute("aria-pressed", String(b.dataset.k === kind)); }
+    pkgL.hidden = kind === "file"; fileL.hidden = kind !== "file";
+    pkg.placeholder = ADD_KINDS[kind].ph; hint.textContent = ADD_KINDS[kind].hint;
+  }
+  const fail = (e) => { msg.className = "small err"; msg.textContent = e.message; };
+  async function add() {
+    if (kind === "file" ? !file.files.length : !pkg.value.trim()) return fail({ message: kind === "file" ? "Choose a file first." : "Type the package's name first." });
+    go.disabled = true; msg.className = "small dim"; msg.textContent = kind === "file" ? "Uploading…" : "";
+    try {
+      if (kind === "file") {
+        const fd = new FormData(); fd.append("file", file.files[0]); fd.append("about", about.value); fd.append("when", when.value);
+        rows = await api("POST", "/api/addons/file", fd, true);
+      } else rows = await api("POST", "/api/addons", { kind, package: pkg.value, about: about.value, when: when.value });
+      pkg.value = about.value = file.value = ""; msg.textContent = ""; draw();
+    } catch (e) { fail(e); }
+    go.disabled = false;
+  }
+  async function change(r, body) {
+    try { rows = await api("PATCH", `/api/addons/${r.id}`, body); msg.textContent = ""; draw(); } catch (e) { fail(e); draw(); }
+  }
+  async function remove(r) {
+    if (!confirm(`Remove ${r.package}? The AI can no longer use it. You can add it again later.`)) return;
+    try { rows = await api("DELETE", `/api/addons/${r.id}`); msg.textContent = ""; draw(); } catch (e) { fail(e); }
+  }
+  function row(r) {
+    const busy = r.status === "installing", bad = r.status === "failed", c = r.enabled && checks["addon-" + r.id], broken = c && !c.ok;
+    const how = [r.tool && `tool: ${r.tool}`, r.modules.length && `import ${r.modules[0]}`].filter(Boolean).join(" · ");
+    const state = busy ? r.detail + "…" : bad ? "Couldn't be added" : r.enabled ? how : "Off · " + how;
+    const head = [el("span", { class: "sdot " + (busy ? "busy" : bad || broken ? "bad" : r.enabled ? "ok" : "") }),
+      el("div", { class: "grow" }, el("b", { text: r.package }), r.version ? el("span", { class: "dim small", text: " " + r.version }) : "",
+        el("div", { class: "dim small", text: state }))];
+    if (busy) return el("div", { class: "addrow row nowrap" }, head);
+    if (bad) return el("div", { class: "addrow" }, el("div", { class: "row nowrap" }, head,
+      el("button", { class: "ghost small", text: "Dismiss", onclick: async () => { try { rows = await api("DELETE", `/api/addons/${r.id}`); draw(); } catch (e) { fail(e); } } })),
+      el("div", { class: "err small", text: r.detail }));
+    const ab = el("input", { value: r.about, maxlength: 400 }), wh = whenSel(r.use_when);
+    const edit = el("div", { hidden: true, class: "hwedit" },
+      el("div", { class: "addfields" }, label("What is it for?", ab), label("Offer it for", wh)),
+      el("p", { class: "dim small", text: `Test: ${r.detail}` + (r.programs.length > 1 ? ` · programs: ${r.programs.slice(0, 12).join(", ")}${r.programs.length > 12 ? "…" : ""}` : "") + ` · ${r.size > 1e9 ? (r.size / 1e9).toFixed(1) + " GB" : Math.max(1, Math.round(r.size / 1e6)) + " MB"}` }),
+      el("div", { class: "row" }, el("button", { text: "Save", onclick: () => change(r, { about: ab.value, when: wh.value }) }),
+        el("button", { class: "ghost", text: r.enabled ? "Turn off" : "Turn on", onclick: () => change(r, { enabled: !r.enabled }) }),
+        el("button", { class: "danger", text: "Remove", onclick: () => remove(r) })));
+    return el("div", { class: "addrow" }, el("div", { class: "row nowrap" }, head,
+      el("button", { class: "ghost small", text: "Edit", "aria-expanded": "false", onclick: (e) => {
+        edit.hidden = !edit.hidden; e.target.setAttribute("aria-expanded", String(!edit.hidden)); } })),
+      broken ? el("div", { class: "err small", text: "Not working: " + c.detail }) : "",
+      el("div", { class: "dim small addabout", text: r.about }), edit);
+  }
+  function draw() {
+    list.replaceChildren(...(rows.length ? rows.map(row) : [el("p", { class: "dim small", text: "Nothing added yet." })]));
+    clearTimeout(timer);
+    if (rows.some((r) => r.status === "installing")) timer = setTimeout(async () => {
+      if (!box.isConnected) return;
+      const editing = list.querySelector(".hwedit:not([hidden])");
+      try { rows = await api("GET", "/api/addons"); } catch { /* try again below */ }
+      if (editing) { timer = setTimeout(draw, 3000); return; }
+      draw();
+    }, 1500);
+  }
+  api("GET", "/api/addons").then((r) => { rows = r; draw(); }, fail);
+  box.setChecks = (res) => { checks = res; if (rows.length) draw(); };
+  box.append(el("div", { class: "row" }, el("h2", { class: "grow", text: "Added by you" }), opener), form, msg, list);
+  return box;
+}
+
 async function renderTools() {
   view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
   let t;
@@ -1667,9 +1761,10 @@ async function renderTools() {
   catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
   const status = el("div", { class: "dim small" });
   const btn = el("button", { text: "Run check", onclick: () => check() });
-  const list = el("div", { class: "tools" });
+  const list = el("div", { class: "tools" }), added = addedTools();
   function draw() {
     const res = t.results || {};
+    added.setChecks(res);
     const bad = Object.values(res).filter((r) => !r.ok).length;
     status.replaceChildren(t.checked
       ? (t.error ? el("span", { class: "err", text: "Check failed: " + t.error })
@@ -1698,8 +1793,9 @@ async function renderTools() {
   }
   view.replaceChildren(el("div", { class: "card" },
     el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" })),
-    el("h1", { style: "font-size:20px;margin:10px 0", text: `Tools (${t.tools.length})` }),
-    el("p", { class: "dim small", text: "Every run gets all of these; the model picks what it needs. The check runs each tool's programs in the sandbox (version flags and tiny real runs)." }),
+    el("h1", { style: "font-size:20px;margin:10px 0", text: "Tools" }),
+    el("p", { class: "dim small", text: "Each run starts with the tools that fit its files and question, and the AI can load the others. All of them work offline in the sandbox, except the few marked app." }),
+    added, el("h2", { class: "builtin", text: "Built in" }),
     el("div", { class: "row" }, status, el("span", { class: "grow" }), btn), list));
   draw();
   if (!t.checked) check();

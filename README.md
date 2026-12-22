@@ -38,6 +38,9 @@ Linux kernel conversion, unblob, full-system QEMU, Python libraries, memory dump
 | Compute + run | `python` (exact byte math; capstone, unicorn, pycryptodome, pyelftools, lief; files in `out/` are saved), `run` (execute ELF natively or under QEMU for ARM/MIPS/PPC/RISC-V, optional syscall trace), `gdb` (batch, x86-64; `$base` = PIE load address, so breakpoints survive ASLR) |
 | Report | `record_finding` (must cite real tool-result steps; can replace an earlier finding), `get_output` |
 
+**Add your own** under More > Tools: a Python package, an Ubuntu program or an uploaded file. No rebuild or restart.
+They are kept in the data volume (`app/addons.py`) and run only in the offline sandbox. Python packages need a ready-made wheel.
+
 The system prompt requires the model to use `python` for any byte math and to **verify** recovered
 passwords/keys by running the binary before recording them. The first test showed why: the model found
 everything correctly, then got two letters' case wrong doing XOR in its head.
@@ -112,6 +115,7 @@ app/agent.py       agent loop, Ollama client, pre-flight memory check
 app/tools.py       tool schemas the model sees + dispatch
 app/sandbox.py     app-side job client for the sandbox
 app/runner.py      sandbox entry point (job loop)
+app/addons.py      tools the user adds on the Tools page
 app/tools_impl.py  tool implementations (run only in the sandbox)
 app/db.py          SQLite schema
 ghidra_scripts/    headless Ghidra decompile-all script

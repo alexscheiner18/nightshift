@@ -245,7 +245,7 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
     payload = {"model": model, "messages": messages, "stream": True, "think": True,
                "keep_alive": KEEP_ALIVE, "options": options(run_id, num_ctx)}
     if use_tools:
-        payload["tools"] = registry.schemas_for(run_id, tools.SCHEMAS)
+        payload["tools"] = registry.schemas_for(run_id, tools.schemas(run_id))
     thinking, content, calls, final = "", "", [], {}
     t0, first, n = time.time(), None, 0
     live(run_id, phase="reading context", detail="", thinking="", text="", tps=None)
@@ -338,9 +338,9 @@ async def run_agent(run_id: int):
         vision = await has_vision(model)
         messages = [{"role": "system", "content": system_prompt(pid, run["prompt"])},
                     {"role": "user", "content": run["prompt"]}]
-        cats = registry.start(run_id, pid, run["prompt"], tools.SCHEMAS)
+        cats = registry.start(run_id, pid, run["prompt"], tools.schemas(run_id))
         db.add_step(run_id, "status", f"Tools: core + {', '.join(cats)} "
-                                      f"({len(registry.RUN_TOOLS[run_id])} of {len(tools.SCHEMAS)}; the model can load more)")
+                                      f"({len(registry.RUN_TOOLS[run_id])} of {len(tools.schemas(run_id))}; the model can load more)")
         wrap_up_sent, empty_nudges, gen_total, glitches = False, 0, 0, 0
         for turn in range(MAX_TURNS):
             check_cancel(run_id)
@@ -400,7 +400,7 @@ async def run_agent(run_id: int):
                 t0 = time.time()
                 note, ok, out, prior = "", False, "", None
                 try:
-                    if name not in registry.all_tool_names(tools.SCHEMAS):
+                    if name not in registry.all_tool_names(tools.schemas(run_id)):
                         raise tools.ToolError(
                             f"there is no tool named '{name}'. Loaded tools: "
                             f"{', '.join(sorted(registry.RUN_TOOLS.get(run_id, [])))}. "
@@ -409,10 +409,10 @@ async def run_agent(run_id: int):
                         raise tools.ToolError("your arguments were not valid JSON; send a JSON object")
                     if name not in registry.RUN_TOOLS.get(run_id, set()):
                         cat = (registry.category_of(name) or ["?"])[0]
-                        registry.load(run_id, cat, tools.SCHEMAS)
+                        registry.load(run_id, cat, tools.schemas(run_id))
                         note += f"(loaded the '{cat}' category for {name})\n"
                     try:
-                        args = registry.validate(name, args, tools.SCHEMAS)
+                        args = registry.validate(name, args, tools.schemas(run_id))
                     except ValueError as e:
                         raise tools.ToolError(f"{name}: {e}")
                     ignored = args.pop("__ignored__", None)

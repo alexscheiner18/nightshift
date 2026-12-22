@@ -1933,7 +1933,13 @@ def t_python(pid, a, out, work):
            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
            "PYTHONIOENCODING": "utf-8"}
     t = clamp(a.get("timeout"), 1, 300, 60)
-    rc, o, e = run(["/venv/bin/python", "-I", "main.py"], timeout=t, cwd=str(work), env=env,
+    start = "main.py"
+    if a.get("_site"):    # packages the user added: found after the built-in ones
+        start = "_start.py"
+        (work / start).write_text("import sys\n" f"sys.path += {[str(s) for s in a['_site']]!r}\n"
+                                  "__file__ = 'main.py'\nsys.argv = [__file__]\n"
+                                  "exec(compile(open(__file__, encoding='utf-8').read(), __file__, 'exec'))\n")
+    rc, o, e = run(["/venv/bin/python", "-I", start], timeout=t, cwd=str(work), env=env,
                    allow_fail=True, limit_mem=2 << 30)
     produced = [x for x in (work / "out").rglob("*") if x.is_file()]
     if produced:
@@ -1947,6 +1953,129 @@ def t_python(pid, a, out, work):
         res += "\n[saved to project: " + ", ".join("out/" + x.relative_to(work / "out").as_posix()
                                                      for x in produced[:30]) + "]"
     return res.strip() or "(no output; use print())"
+
+
+# ---------------------------------------------------------------- tools the user added (see addons.py)
+
+ADDONS = Path("/data/addons")
+OUT_CAP = 2 << 20
+
+
+def _addon_env(root: Path, work: Path) -> dict:
+    dirs = [root / x for x in ("usr/bin", "usr/sbin", "usr/games", "usr/local/bin", "bin", "sbin")]
+    libs = [root / x for x in ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib", "lib", "usr/local/lib")]
+    env = {"PATH": ":".join([str(d) for d in dirs if d.is_dir()] + ["/venv/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
+           "HOME": str(work), "TMPDIR": str(work), "LC_ALL": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1",
+           "OPENBLAS_NUM_THREADS": "2", "PYTHONDONTWRITEBYTECODE": "1",
+           "PYTHONPATH": f"{root}:{root}/usr/lib/python3/dist-packages", "PERL5LIB": f"{root}/usr/share/perl5"}
+    if any(d.is_dir() for d in libs):
+        env["LD_LIBRARY_PATH"] = ":".join(str(d) for d in libs if d.is_dir())
+    return env
+
+
+def _addon_binds(root: Path) -> list[str]:
+    """proot options that show the tool's own files where it expects them (/usr/share/x, /etc/x...)."""
+    out = []
+
+    def walk(rel: str, depth: int):
+        for c in sorted((root / rel).iterdir()):
+            r = f"{rel}/{c.name}".lstrip("/")
+            if r in ("usr/share/doc", "usr/share/man", "usr/share/lintian", "usr/share/locale"):
+                continue
+            host = Path("/") / r
+            if not host.exists():
+                out.extend(["-b", f"{c}:/{r}"])
+            elif c.is_dir() and not c.is_symlink() and depth < 6:
+                walk(r, depth + 1)
+    walk("", 0)
+    return out[:1200]
+
+
+def _addon_run(ad: dict, program: str | None, argv: list[str], work: Path, cwd: Path, timeout: int):
+    root, progs = ADDONS / str(int(ad["id"])), ad["spec"].get("programs") or {}
+    program = program or next(iter(progs))
+    if program not in progs:
+        raise ToolError(f"no program '{program}'; there is: {', '.join(progs)}")
+    where = progs[program]
+    exe = where if where.startswith("/") else str(root / where)
+    env = _addon_env(root, work)
+    pre = ["/venv/bin/python"] if ad["kind"] == "pip" or exe.endswith(".py") else ["sh"] if exe.endswith(".sh") else []
+    rc, o, e = run([*pre, exe, *argv], timeout=timeout, cwd=str(cwd), env=env, allow_fail=True, stdin=b"")
+    if rc != 0 and ad["spec"].get("data") and shutil.which("proot"):
+        # it may look for its own files at fixed paths: once more with those paths in place
+        env2 = {**env, "PROOT_NO_SECCOMP": "1", "PROOT_TMP_DIR": str(work)}
+        rc2, o2, e2 = run(["proot", *_addon_binds(root), *pre, exe, *argv], timeout=timeout, cwd=str(cwd), env=env2,
+                          allow_fail=True, stdin=b"")
+        if rc2 == 0 or len(o2) > len(o):
+            rc, o, e = rc2, o2, e2
+    return rc, o, e
+
+
+def t_addon(pid, a, out, work):
+    try:
+        argv = shlex.split(str(a.get("args") or ""))
+    except ValueError as e:
+        raise ToolError(f"could not read args: {e}")
+    keep = work / "keep"
+    keep.mkdir()
+    argv = [x.replace("{out}", str(keep)) for x in argv]
+    cwd = proj(pid) if proj(pid).is_dir() else work
+    rc, o, e = _addon_run(a["_addon"], a.get("program"), argv, work, cwd, clamp(a.get("timeout"), 1, 900, 120))
+    made = [x for x in keep.rglob("*") if x.is_file() and not x.is_symlink()]
+    for x in made:
+        t = out / "out" / x.relative_to(keep)
+        t.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(x, t)
+    res = o[:OUT_CAP].rstrip()
+    if e.strip():
+        res += ("\n--- stderr ---\n" if res else "") + e.strip()[-6000:]
+    if rc != 0:
+        res += f"\n[exit code {rc}]"
+    if "Read-only file system" in e:
+        res += "\n[the project folder is read-only: write output files to {out}/name]"
+    if made:
+        res += "\n[saved to project: " + ", ".join("out/" + x.relative_to(keep).as_posix() for x in made[:30]) + "]"
+    return res.strip() or "(no output)"
+
+
+_BROKEN = re.compile(r"error while loading shared libraries|cannot execute|Exec format error|ModuleNotFoundError|ImportError|"
+                     r"Can't locate |required file not found|No such file or directory: '/|GLIBC_|bad interpreter", re.I)
+
+
+def t_addon_check(pid, a, out, work):
+    """Does an added tool start here? Imports its modules, asks its first program for its version or help."""
+    ad = a["_addon"]
+    ok, detail = True, []
+    mods = ad["spec"].get("modules") or []
+    if mods:
+        code = f"import importlib\nfor m in {mods[:1]!r}:\n    x = importlib.import_module(m)\nprint('imports fine')"
+        r = t_python(0, {"code": code, "timeout": 120, "_site": [str(ADDONS / str(int(ad["id"])))]}, out, work)
+        ok = "imports fine" in r
+        detail.append(f"import {mods[0]} works" if ok else r.strip().splitlines()[-2 if "[exit" in r else -1][:300])
+    if ok and ad["spec"].get("programs"):
+        last, start = "", ""
+        for flag in ("--version", "--help", "-h", "-V", ""):
+            try:
+                rc, o, e = _addon_run(ad, None, [flag] if flag else [], work, work, 40)
+            except ToolError as x:
+                last = str(x)
+                continue
+            text = (o.strip() or e.strip())
+            last = text or f"exit code {rc}, no output"
+            if text and not _BROKEN.search(o + e) and rc not in (126, 127) and rc >= 0:
+                line = next((ln for ln in text.splitlines() if re.search(r"[A-Za-z0-9]{2}", ln)), text).strip()[:120]
+                if not re.search(r"(invalid|unrecogni[sz]ed|unknown|illegal|bad) (option|argument|switch)|No such file", text, re.I):
+                    start = line
+                    break
+                start = start or "it starts"    # runs, but doesn't know this option: try the next one
+        if start:
+            detail.append(start)
+        else:
+            ok = False
+            m = _BROKEN.search(last)
+            line = next((ln for ln in last.splitlines() if m and m.group(0) in ln), last.strip().splitlines()[-1])
+            detail.append(line.strip()[:300])
+    return json.dumps({"ok": ok, "detail": " · ".join(detail)})
 
 
 def _tail(t: str, n: int) -> str:
@@ -3061,7 +3190,7 @@ def t_selftest(pid, a, out, work):
 
 
 IMPL = {
-    "selftest": t_selftest,
+    "selftest": t_selftest, "addon": t_addon, "addon_check": t_addon_check,
     "decompile_managed": t_decompile_managed,
     "file_info": t_file_info, "strings": t_strings, "hexdump": t_hexdump, "search": t_search,
     "entropy": t_entropy, "find_crypto": t_find_crypto, "r2": t_r2, "decompile": t_decompile,

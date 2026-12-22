@@ -126,6 +126,10 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw
 RUN /venv/bin/playwright install --with-deps --only-shell chromium && chmod -R a+rX /opt/pw \
  && rm -rf /var/lib/apt/lists/*
 
+# Tools added from the Tools page that look for their files at fixed paths run through proot.
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends proot \
+ && rm -rf /var/lib/apt/lists/*
+
 # Keep this late so changes do not invalidate the Ghidra and browser layers.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
