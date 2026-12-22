@@ -343,7 +343,7 @@ async function renderProject(pid, runId, tab) {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.ctrlKey || e.metaKey || mouse.matches)) { e.preventDefault(); if (!go.disabled) send(); }
     } });
     const go = el("button", { type: "button", class: "btn main small", onclick: () => send() }), sugs = el("div", { class: "sugs" });
-    const fit = () => { q.style.height = "auto"; q.style.overflowY = q.scrollHeight > 200 ? "auto" : "hidden"; q.style.height = Math.min(q.scrollHeight, 200) + "px"; go.disabled = !q.value.trim(); };
+    const fit = () => { q.style.height = "auto"; q.style.overflowY = q.scrollHeight > 200 ? "auto" : "hidden"; q.style.height = q.scrollHeight ? Math.min(q.scrollHeight, 200) + "px" : ""; go.disabled = !q.value.trim(); };
     async function send() {
       const text = q.value.trim(), w = working();
       go.disabled = true;
@@ -357,11 +357,11 @@ async function renderProject(pid, runId, tab) {
         poll();
       } catch (e) { toast(e.message); fit(); }
     }
-    return { node: el("div", { class: "ask" }, el("div", { class: "askw" }, upMsg, sugs, el("div", { class: "askb" }, iconb("clip", "Add files", () => picker.click()), q, go), picker, codePicker)), fit,
+    return { node: el("div", { class: "ask" }, el("div", { class: "askw" }, upMsg, sugs, el("div", { class: "askb" }, iconb("clip", "Add files", () => picker.click()), q, go), picker, app && codePicker)), fit,
       put: (t) => { toTab("main"); q.value = t; fit(); q.focus(); q.setSelectionRange(t.length, t.length); },
       hints: (list, busy) => {
         fill(sugs, list.map(([t, full]) => el("button", { type: "button", class: "pill", text: t, onclick: () => ask.put(full) })));
-        q.placeholder = app ? (p.runs.length ? "What should change?" : "Describe the app") : busy ? "Queue a follow-up" : p.runs.length ? "Ask a follow-up" : "Ask a question";
+        q.placeholder = app ? (p.runs.length || (p.versions || []).length ? "What should change?" : "Describe the app") : busy ? "Queue a follow-up" : p.runs.length ? "Ask a follow-up" : "Ask a question";
         go.textContent = app ? "Build" : busy ? "Queue" : "Ask"; go.disabled = !q.value.trim();
       } };
   })();
@@ -369,7 +369,7 @@ async function renderProject(pid, runId, tab) {
   // ---------------------------------------------------------------- side panel; on a phone its tabs sit at the top and steps slide up
   const sideTabs = app ? { prev: p.platform === "web" ? "Preview" : "Use it", files: "Files", hw: "Hardware" } : { finds: "Findings", files: "Files", hw: "Hardware" };
   const wanted = { findings: "finds", files: "files", hardware: "hw", app: "prev", versions: "main", chat: "main" }[tab];
-  let sideTab = sideTabs[wanted] ? wanted : !app && !p.runs.length && p.files.length ? "files" : Object.keys(sideTabs)[0], picked = null, hwOn = false;
+  let sideTab = sideTabs[wanted] ? wanted : !app && !p.runs.length && p.files.length ? "files" : Object.keys(sideTabs)[0], picked = null, hwOn = false, plugged = false, vmLook = null;
   let phoneTab = wanted && (wanted === "main" || sideTabs[wanted]) ? wanted : app && (p.versions || []).length && !working() ? "prev" : "main";
   const phead = el("div", { class: "phead" }), pbody = el("div", { class: "pbody" }), ptabs = el("div", { class: "ptabs" });
   const panel = el("aside", { class: "panel", "aria-label": app ? "Preview and files" : "Findings, files and hardware" }, phead, pbody), cols = el("div", { class: "cols" + (app ? " appc" : "") });
@@ -379,7 +379,7 @@ async function renderProject(pid, runId, tab) {
   function drawTabs() {
     const names = Object.entries(sideTabs).filter(([k]) => k !== "hw" || hwOn), t = (k, text, on, go) => el("button", { type: "button", class: "ptab" + (on ? " on" : ""), "aria-pressed": String(on), onclick: go }, text, count(k) ? el("span", { class: "n", text: count(k) }) : null);
     fill(phead, names.map(([k, text]) => t(k, text, sideTab === k && !picked, () => openSide(k))), el("span", { class: "grow" }),
-      app && p.platform === "web" && sideTab === "prev" && (p.versions || []).length ? el("a", { class: "btn small quiet", href: `${at}/app/index.html?v=${p.versions[0].n}`, target: "_blank", rel: "noopener noreferrer" }, ic("ext", "s"), "Open in its own tab") : null,
+      app && p.platform === "web" && sideTab === "prev" && (p.versions || []).length ? el("a", { class: "btn small quiet", href: `${at}/app/index.html?v=${p.versions[0].n}`, target: "_blank", rel: "noopener noreferrer", title: "Open in its own tab", "aria-label": "Open in its own tab" }, ic("ext", "s"), el("span", { class: "wide", text: "Open in its own tab" })) : null,
       !app && btn("Hide", () => { sideShut(true); picked = null; drawSide(); }, { cls: "small quiet" }));
     const w = working(), main = app ? "Versions" : w && current() && current().id === w.id ? "Now" : "Answer", mainTab = t("main", main, phoneTab === "main", () => toTab("main"));
     const rest = names.map(([k, text]) => t(k, k === "prev" && p.platform === "web" ? "App" : text, phoneTab === k, () => toTab(k)));
@@ -486,23 +486,28 @@ async function renderProject(pid, runId, tab) {
       el("a", { class: "iconb", href: raw(f), "aria-label": `Download ${name}`, title: "Download" }, ic("down")),
       f.upload_id && iconb("trash", `Remove ${name}`, () => { n.hidden = true; undoable(`${name} removed.`, () => { n.hidden = false; }, async () => { await api("DELETE", `${at}/files/${f.upload_id}`); files.list = null; if (alive) refresh(); }); })); return n; };
     const part = (name, list, extra, cut_ = 0) => (list.length || extra ? [el("div", { class: "sect" }, el("h2", { class: "h2", text: name }), extra), list.slice(0, 200).map((f) => row(f, f.path.slice(cut_))), list.length > 200 && el("p", { class: "fine", text: `And ${list.length - 200} more.` })] : null);
-    const ups = t.filter((f) => f.upload_id), out = t.filter((f) => !f.upload_id && f.path.startsWith("out/")), dev = t.filter((f) => !f.upload_id && f.path.startsWith("hardware/")), rest = t.filter((f) => !f.upload_id && !/^(out|hardware)\//.test(f.path));
+    const ups = t.filter((f) => f.upload_id), from = (dir) => t.filter((f) => !f.upload_id && f.path.startsWith(dir + "/")), out = from("out"), dev = from("hardware"), pics = from("screens"), rest = t.filter((f) => !f.upload_id && !/^(out|hardware|vm|screens)\//.test(f.path));
+    const more = (list, what) => list.length > 0 && el("details", { class: "det" }, el("summary", {}, ic("chev", "s"), `${plural(list.length, what[0])} ${what[1]}`), list.slice(0, 500).map((f) => row(f)));
     const zip = out.length > 1 || (app && out.length) ? el("a", { class: "btn small quiet", href: `${at}/app.zip` }, ic("down", "s"), "All as .zip") : null, addB = btn("Add files", () => picker.click(), { cls: "small", icon: "plus" });
     const added = [part(app ? "Files you gave it" : "You added", ups, addB), ups.length ? null : el("p", { class: "soft", text: app ? "Sample files or a description can help." : "No files yet." })];
     const mine = app && !p.rebuild && el("p", { class: "fine" }, out.length ? "Changed the code yourself? " : "Have code already? ", link(out.length ? "Put your version in" : "Put your code in", () => codePicker.click()), ". One zip takes the place of the whole app, single files go next to what’s there.");
-    fill(at_, app ? [part("The app", out, zip, 4), mine, added] : [added, part("It made", out, zip, 4)], part("Copied from hardware", dev, null, 9),
-      rest.length ? el("details", { class: "det" }, el("summary", {}, ic("chev", "s"), plural(rest.length, "file") + (app ? " it works with" : " it unpacked")), rest.slice(0, 500).map((f) => row(f))) : null);
+    fill(at_, app ? [part("The app", out, zip, 4), mine, added] : [added, part("It made", out, zip, 4)], part("Copied from hardware", dev, null, 9), part("Copied from the virtual machine", from("vm"), null, 3),
+      more(rest, ["file", app ? "it works with" : "it unpacked"]), more(pics, ["picture", "of what was on a screen"]));
   }
 
   // ---- hardware
   async function drawHardware() {
-    let hw, al;
-    try { [hw, al] = await Promise.all([hardware(), api("GET", `${at}/hardware`)]); } catch { return; }
-    if (!alive || !(hw.configured || al.allowed.length)) return;
-    hwOn = true;
+    let hw, al, vm, vs;
+    try { [hw, al, vm, vs] = await Promise.all([hardware(), api("GET", `${at}/hardware`), machines(), api("GET", `${at}/vm`)]); } catch { return; }
+    const own = hw.configured || al.allowed.length > 0, vmOn = vm.vms.length > 0 || !!vs.vm;
+    if (!alive || !(own || vmOn)) return;
+    hwOn = true; plugged = own;
     const allowed = new Map(al.allowed.map((d) => [d.id, d]));
     const save = async () => { try { await api("PUT", `${at}/hardware`, { devices: [...allowed.values()] }); } catch (e) { toast(e.message); } };
-    fill(bodies.hw, el("h2", { class: "h2", text: "Hardware it can use" }), el("p", { class: "fine lead", text: "Reading never needs your OK. Anything that changes a device does." }), devicePicker(hw, allowed, save), autoSwitch(al.auto_approve));
+    const box = vmOn && vmBox(vm, vs, at, pid);
+    vmLook = box && box.look;
+    fill(bodies.hw, own && [el("h2", { class: "h2", text: "Hardware it can use" }), el("p", { class: "fine lead", text: "Reading never needs your OK. Anything that changes a device does." }), devicePicker(hw, allowed, save), autoSwitch(al.auto_approve)],
+      box && box.node);
     drawTabs();
   }
   const autoSwitch = (on) => setrow("Change hardware without asking", "Off means it asks before every change.", sw(on, "Change hardware without asking", async (v) => {
@@ -518,10 +523,16 @@ async function renderProject(pid, runId, tab) {
     const v = (p.versions || [])[0], n = v ? v.n : 0;
     if (n === shownVersion) return;      // keep a preview that is in use
     shownVersion = n;
-    if (!v) return fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: "Nothing built yet" }), el("p", { class: "soft", text: "The first version shows up here when its tests pass." })));
-    if (p.platform === "web") return fill(bodies.prev, el("iframe", { class: "frame", src: `${at}/app/index.html?v=${n}`, sandbox: "allow-scripts allow-modals allow-downloads allow-forms", referrerpolicy: "no-referrer", title: "The app, sealed off and offline" }));
-    const how = { cli: "It runs in a terminal. README.md in the download says how.", server: "It runs on your server with Docker. Unpack the download there and start it with “docker compose up -d”. README.md has the details.", desktop: "It’s a program with its own window, for Linux. The download has a .deb package and a README.md.", android: "The download has an .apk file. You can also have it installed on a phone that is plugged in, under Hardware." }[p.platform];
-    fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: `Version ${n} is ready` }), el("p", { class: "soft", text: how }), el("a", { class: "btn main", href: `${at}/app.zip` }, ic("down", "s"), "Download it")));
+    if (!v) return fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: "Nothing built yet" }), el("p", { class: "soft", text: "The first version shows up here when it’s finished." })));
+    const ready = (title, text) => fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: title }), el("p", { class: "soft", text }), el("a", { class: "btn main", href: `${at}/app.zip` }, ic("down", "s"), "Download it")));
+    const has = async (re, then) => { const t = await api("GET", `${at}/tree`).catch(() => null); if (t && alive && shownVersion === n) then(t.some((f) => re.test(f.path))); };
+    if (p.platform === "web") {
+      has(/^out\/index\.html$/, (yes) => yes || ready("Nothing to show yet", "This code has no index.html at its top, so it can’t open here as a page. Ask for one, or download the files."));
+      return fill(bodies.prev, el("iframe", { class: "frame", src: `${at}/app/index.html?v=${n}`, sandbox: "allow-scripts allow-modals allow-downloads allow-forms", referrerpolicy: "no-referrer", title: "The app, sealed off and offline" }));
+    }
+    const how = { cli: "It runs in a terminal. README.md in the download says how.", server: "It runs on your server. README.md in the download says how.", desktop: "It’s a program with its own window, for Linux. The download has a .deb package and a README.md.", android: "The download has an .apk file. You can also have it installed on a phone that is plugged in, under Hardware." }[p.platform];
+    ready(`Version ${n} is ready`, how);
+    if (p.platform === "server") has(/^out\/(docker-)?compose\.ya?ml$/, (yes) => yes && ready(`Version ${n} is ready`, "It runs on your server with Docker. Unpack the download there and start it with “docker compose up -d”. README.md has the details."));
   }
 
   // ---------------------------------------------------------------- settings of this project
@@ -537,7 +548,7 @@ async function renderProject(pid, runId, tab) {
     const drawMcp = (m) => fill(mcp, m.servers.map((s) => setrow(s.name, !s.enabled ? "Turned off in Setup." : s.error ? "It isn’t working right now." : s.on ? `${plural(s.on, "extra tool")}. What it sends there leaves RE Bench.` : "No tools ticked yet, see Setup.",
       sw(m.allowed.includes(s.id), `Use ${s.name}`, async (v) => { drawMcp(await api("PUT", `${at}/mcp`, { servers: v ? [...m.allowed, s.id] : m.allowed.filter((x) => x !== s.id) })); }))));
     api("GET", `${at}/mcp`).then(drawMcp, () => {});
-    if (hwOn) api("GET", `${at}/hardware`).then((al) => fill(hwRow, autoSwitch(al.auto_approve)), () => {});
+    if (plugged) api("GET", `${at}/hardware`).then((al) => fill(hwRow, autoSwitch(al.auto_approve)), () => {});
     const d = openDialog("drawer", "Project settings", el("div", { class: "cardhead" }, el("h2", { class: "h2 grow", text: app ? "This app" : "This project" }), closeX()), el("div", { class: "drawbody" },
       el("form", { class: "nameform", onsubmit: async (e) => { e.preventDefault(); const n = name.value.trim(); if (!n) return; try { setName((await api("PATCH", at, { name: n })).name); save.hidden = true; toast("Renamed."); } catch (err) { toast(err.message); } } },
         el("label", {}, el("b", { text: "Name" })), el("div", { class: "nameline" }, name, save), link("Name it for me", () => { const o = options(); if (!o.length) return toast("Add a file or ask something first, then it can pick a name."); name.value = o[0]; name.dispatchEvent(new Event("input")); })),
@@ -568,7 +579,7 @@ async function renderProject(pid, runId, tab) {
     if (again) { again = false; refresh(); }
   }
   const seen = () => api("POST", `${at}/seen`).catch(() => {});
-  onBench = (h) => { const mine = h.busy.some((b) => b.project_id === pid); if (mine !== p.runs.some((r) => r.status === "running")) refresh(); };
+  onBench = (h) => { if (vmLook) vmLook(); const mine = h.busy.some((b) => b.project_id === pid); if (mine !== p.runs.some((r) => r.status === "running")) refresh(); };
   const esc = (e) => { if (e.key === "Escape" && picked && !$("dialog[open]")) { picked = null; drawSide(); } };
   addEventListener("keydown", esc);
   const resized = () => { const d = $("dialog.sheet"); if (d) d.close(); drawSide(); };

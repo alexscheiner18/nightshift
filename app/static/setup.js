@@ -11,6 +11,7 @@ const TOOLS = [
     disk: "Searches disk images, deleted files too", svd: "Names a chip’s registers", yara: "Checks files against rules" }],
   ["Signals and network", "read recordings", { pcap: "Reads network captures", sigrok: "Decodes logic analyzer recordings" }],
   ["Hardware", "use what’s plugged in", { hw_devices: "Lists what’s plugged in", hw_read: "Reads from a device", hw_write: "Changes a device, after your OK", hw_job: "Follows long copies" }],
+  ["Virtual machine", "try things in a complete computer", { vm_run: "Runs commands in it, after your OK", vm_copy: "Copies files in and out", vm_screen: "Looks at its screen, clicks and types", vm_reset: "Puts it back to its start" }],
   ["Building and running", "write code and test it", { python: "Runs Python scripts it writes", run: "Runs a program, sealed off", write_file: "Makes a file for you", edit_file: "Changes part of a file", manage_file: "Deletes, renames and copies files", deps_fetch: "Gets libraries for an app",
     app_test: "Runs an app’s tests", app_gui: "Tries a desktop app on a screen", browser_test: "Tries a web page, at phone size too" }],
   ["Web", "look things up", { web_search: "Searches the web", web_read: "Reads a page or PDF" }],

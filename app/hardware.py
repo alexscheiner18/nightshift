@@ -281,6 +281,7 @@ def wait_approval(run_id: int, pid: int, op: str, device: str, label: str, param
     db.add_step(run_id, "approval", summary, tool=op, args=params,
                 meta={"approval_id": aid, "risk": risk, "device": device, "run_scope_ok": run_scope_ok})
     _live(run_id, phase="waiting for your approval", detail=f"{op} on {label or device}")
+    what = f"the use of {label}" if risk == "vm" else f"{op} on {label or device}"
     deadline = time.time() + APPROVAL_TIMEOUT
     while True:
         a = db.one("SELECT status, scope FROM approvals WHERE id=?", aid)
@@ -293,10 +294,10 @@ def wait_approval(run_id: int, pid: int, op: str, device: str, label: str, param
         time.sleep(0.5)
     _live(run_id, phase="running tool", detail=f"{op} on {label or device}")
     if a["status"] == "approved":
-        db.add_step(run_id, "status", f"You approved {op} on {label or device}"
+        db.add_step(run_id, "status", f"You approved {what}"
                     + (" for the rest of this run." if a.get("scope") == "run" else "."))
         return
-    db.add_step(run_id, "status", f"{op} on {label or device} was {'denied' if a['status'] == 'denied' else 'not approved in time'}.")
+    db.add_step(run_id, "status", f"{what[0].upper() + what[1:] if risk == 'vm' else what} was {'denied' if a['status'] == 'denied' else 'not approved in time'}.")
     raise HwError(f"the user {'DENIED' if a['status'] == 'denied' else 'did not approve'} {op} on {device}. Do not "
                   "retry it; continue with other work or explain in your answer what you would need.")
 

@@ -20,6 +20,7 @@ services:
       - rebench-data:/data
       - rebench-secrets:/secrets   # the Discord link; never mounted in the sandbox
       - rebench-jobs:/jobs
+      - rebench-vm:/vm             # the virtual machine helper's socket, when there is one
     mem_limit: 1g
     cpus: 2
     cpu_shares: 256
@@ -74,7 +75,35 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # Optional: virtual machines of this server. Turned on by vm/setup.sh, which asks which machines RE Bench may use.
+  # The only container that can reach libvirt, and it has no network: RE Bench talks to it through the socket in rebench-vm.
+  rebench-vm:
+    build: ./vm
+    image: rebench-vm:latest
+    container_name: rebench-vm
+    profiles: ["vm"]
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    group_add:
+      - "${LIBVIRT_GID:-65534}"    # may talk to libvirt
+    environment:
+      VM_NAMES: ${VM_NAMES:-}
+      VM_SERVER_IPS: ${VM_SERVER_IPS:-}
+    volumes:
+      - rebench-vm:/vm
+      - /run/libvirt:/run/libvirt:ro
+    mem_limit: 256m
+    cpus: 1
+    cpu_shares: 256
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
 volumes:
   rebench-data:
   rebench-jobs:
   rebench-secrets:
+  rebench-vm:

@@ -15,7 +15,7 @@ IRREGULAR = {"run": ("ran", "running"), "read": ("read", "reading"), "find": ("f
              "keep": ("kept", "keeping"), "make": ("made", "making"), "copy": ("copied", "copying"),
              "try": ("tried", "trying"), "step": ("stepped", "stepping"), "map": ("mapped", "mapping"),
              "program": ("programmed", "programming"), "build": ("built", "building"),
-             "stop": ("stopped", "stopping")}
+             "stop": ("stopped", "stopping"), "put": ("put", "putting")}
 
 
 def _past(verb: str) -> str:
@@ -173,6 +173,18 @@ def _hw(tool: str, a: dict) -> tuple[str, str]:
     return ("read", " from the device") if tool == "hw_read" else ("change", " the device")
 
 
+def _vm(tool: str, a: dict) -> tuple[str, str]:
+    if tool == "vm_copy":
+        v = a.get("to_vm") or a.get("from_vm")
+        names = [_base(x) for x in (v if isinstance(v, list) else [v]) if x]
+        return "copy", f" {names[0] if len(names) == 1 else f'{len(names)} files' if names else 'files'} {'into' if a.get('to_vm') else 'out of'} the virtual machine"
+    if tool == "vm_screen":
+        return ("use", " the virtual machine’s mouse and keyboard") if a.get("actions") else ("look", " at the virtual machine’s screen")
+    if tool == "vm_reset":
+        return "put", " the virtual machine back to its start"
+    return "run", f" {cut(a.get('command') or 'a command', 44)} in the virtual machine"
+
+
 def _svd(a: dict) -> tuple[str, str]:
     mode = a.get("mode") or ("lookup" if a.get("addresses") else "peripherals")
     chip = cut(a.get("chip") or "the chip", 24)
@@ -208,6 +220,8 @@ def phrase(tool: str, args: dict | None) -> tuple[str, str]:
         return _sigrok(a, f)
     if tool == "app_test":
         return _app_test(a)
+    if str(tool).startswith("vm_"):
+        return _vm(tool, a)
     if tool == "svd":
         return _svd(a)
     if tool == "annotate":
@@ -310,6 +324,8 @@ def doing(tool: str, args: dict | None) -> str:
 
 PHASES = {"starting": "Getting ready", "loading model": "Loading the model", "queued": "Waiting its turn",
           "reading context": "Reading what it has so far", "writing": "Writing it up",
+          "saving vm": "Saving the virtual machine’s state", "starting vm": "Turning on the virtual machine",
+          "putting vm back": "Putting the virtual machine back",
           "waiting for your approval": "Waiting for your OK", "saving notes for next time": "Saving notes for next time"}
 
 
@@ -326,7 +342,7 @@ def now(phase: str | None, call: dict | None, any_steps: bool) -> str:
 
 # ---------------------------------------------------------------- the line that says most about a result
 
-NOISE = re.compile(r"""^\s*(?:$|[-=~*_#\s|+]{3,}$|---.*---$|\(no\ output\)|\((?:ran|decompiled|Ghidra|loaded)\b.*\)$|
+NOISE = re.compile(r"""^\s*(?:$|[-=~*_#\s|+]{3,}$|---.*---$|\(no\ output\)|\((?:ran|decompiled|Ghidra|loaded)\b.*\)$|\([\w.-]+\ (?:is\ ready|had\ been\ turned\ off)\b.*\)$|
     DECIMAL\s|runner:|exit\ code:?\s*0\b|Scan\ Time|Target\ File|MD5\ Checksum|Signatures:|method:|path:|
     //\s*(?:program|====)|/\*\ WARNING|\[\w{1,4}\]$|Bridge[: ]|Devices\ you\ may\ use|Earlier\ work\ matching|
     \[Thread\ debugging|Using\ host\ libthread|saved\ to\ the\ project|Units\ are\ in|Traceback)""", re.X)
@@ -350,6 +366,12 @@ def line(tool: str, text: str | None, ok: bool = True) -> str:
             return cut(errs or _cap(lay), 180)
         if "uncaught errors: none" in rows:
             return "No errors" + (", and it fits the screen" if "layout: fits the screen" in rows else "")
+    if tool == "vm_run":            # what it printed, or else how it ended
+        said = [x for x in rows if x and not NOISE.match(x)]
+        return cut(next((x for x in said if not x.startswith("exit code:")), said[0] if said else "No output"), 180)
+    if tool in ("vm_screen", "vm_copy"):
+        best = next((x for x in reversed(rows) if x and not x.startswith(("[image", "("))), None)
+        return cut(_cap(best or "Done"), 180)
     if tool == "file_info":
         best = next((x for x in rows if x.startswith("type:")), None)
         if best:
@@ -688,6 +710,15 @@ ASKS = {"i2c_scan": "It wants to check which I2C addresses answer. That can upse
         "apk_install": "It wants to install an app on the phone."}
 
 
+VM_NET = {"off": "It has no network while the run uses it.", "internet": "It can reach the internet, but not your home network.",
+          "open": "It uses its normal network, so it can reach the other devices in your home."}
+VM_WORDS = {      # (is it on now, do changes stay)
+    (False, False): "Its state is saved first. It is turned on, and put back as it was afterwards.",
+    (False, True): "Its state is saved first, so you can go back to it. It is turned on, and turned off again afterwards. What the run changes in it stays.",
+    (True, False): "{} is on right now. It is saved as it is and put back to that point afterwards, so anything you do in it meanwhile is lost. Finish your own work in it first.",
+    (True, True): "{} is on right now and stays on. Its state is saved first, so you can go back to it. What the run changes in it stays."}
+
+
 def device(label: str, full_id: str) -> str:
     """"usb-FTDI_FT232R_USB_UART_A5028-if00-port0" -> "FTDI FT232R USB UART". Same rule as deviceName() in core.js."""
     if "/serial:" in f"/{full_id}":
@@ -716,6 +747,12 @@ def ask(a: dict) -> dict:
         out["say"] = f"It wants to use {cut(a['op'], 60)} on {cut(a['device'], 40)}:"
         out["args"] = json.dumps(params, indent=1, ensure_ascii=False)[:4000] if params else "(nothing extra)"
         out["reason"] = ""
+        return out
+    if a["risk"] == "vm":
+        name = cut(a["device"], 60)
+        out.update(say=f"It wants to use your virtual machine {name}. First it would:", args=str(params.get("first") or "")[:4000], reason="", yes="Allow")
+        out["facts"] = [VM_WORDS[bool(params.get("on")), params.get("after") == "keep"].format(name), VM_NET.get(params.get("net"), ""),
+                        "Your OK covers this whole run and what you ask right after it."]
         return out
     label = device(re.sub(r"\s+\(\S+\)$", "", get("Device:")) or a["device"], a["device"])
     if a["op"] == "serial_send":

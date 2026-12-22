@@ -23,6 +23,7 @@ import memory
 import notify
 import pages
 import story
+import vm
 import web
 import sandbox
 import tools
@@ -44,7 +45,7 @@ async def lifespan(app):
           "WHERE status IN ('queued','running')", time.time())
     await asyncio.to_thread(addons.startup)
     await asyncio.to_thread(memory.backfill)  # index earlier runs for recall, once
-    tasks = [asyncio.create_task(agent.worker()), asyncio.create_task(notify.watch()), asyncio.create_task(empty_trash())]
+    tasks = [asyncio.create_task(f()) for f in (agent.worker, notify.watch, empty_trash, vm.watch)]
     yield
     for t in tasks:
         t.cancel()
@@ -70,6 +71,7 @@ async def host():
     st["approvals"] = db.q("SELECT a.id, a.run_id, a.project_id, a.op, a.device, a.risk, a.created, p.name AS project "
                            "FROM approvals a JOIN runs r ON r.id=a.run_id JOIN projects p ON p.id=a.project_id "
                            "WHERE a.status='pending' AND r.status='running' ORDER BY a.id")
+    st["vm"] = vm.in_use()
     return st
 
 
@@ -126,6 +128,7 @@ ENGINES = {
     "goresym": "Mandiant GoReSym", "demangle": "c++filt",
     "hw_devices": "RE Bench hardware bridge", "hw_read": "bridge: ddrescue, smartctl, pyserial, sigrok-cli, flashrom, i2c-tools",
     "hw_write": "bridge: pyserial, flashrom, OpenOCD, i2c-tools (your approval)", "hw_job": "RE Bench hardware bridge",
+    **{n: "your virtual machine, through libvirt and its guest agent" for n in vm.TOOLS},
     "web_search": "SearXNG (self-hosted)", "web_read": "httpx + HTML-to-text; PDFs via pdftotext in the sandbox",
     "pdf_text": "pdftotext (Poppler)", "read_file": "RE Bench",
     "app_test": "sh + Python 3.14/pytest, Go, Node.js (offline)", "deps_fetch": "pip (PyPI), Go module proxy, npm registry; nothing is run",
@@ -140,8 +143,8 @@ _BASE = {s["function"]["name"] for s in tools.SCHEMAS}
 
 def _tool_list() -> list[dict]:
     out = []
-    for s in tools.schemas():
-        if s["function"]["name"] not in _BASE:
+    for s in tools.schemas() + (vm.SCHEMAS if vm.set_up() else []):
+        if s["function"]["name"] not in _BASE and s not in vm.SCHEMAS:
             continue    # added by the user: listed separately
         f = s["function"]
         desc = f["description"]
@@ -157,9 +160,22 @@ def _tool_list() -> list[dict]:
     return out
 
 
+def _vm_health() -> dict:
+    """The virtual machine tools as they are right now: asking is quick, and the helper can come and go between checks."""
+    if not vm.set_up():
+        return {}
+    v = vm.status()
+    r = {"seconds": 0, "ok": any("error" not in x for x in v["vms"]),
+         "detail": v["error"] or "; ".join(f"{x['name']}: {x.get('error') or x['state']}" for x in v["vms"]) or "no machine is connected"}
+    return {name: {"tool": name, **r} for name in vm.TOOLS}
+
+
 @app.get("/api/tools")
 async def tool_list():
-    return {"tools": _tool_list(), "sandbox_alive": sandbox.alive(), **_health}
+    h = dict(_health)
+    if h["results"] is not None:
+        h["results"] = {**h["results"], **await asyncio.to_thread(_vm_health)}
+    return {"tools": _tool_list(), "sandbox_alive": sandbox.alive(), **h}
 
 
 @app.post("/api/tools/check")
@@ -400,6 +416,7 @@ def trash_project(pid: int):
     not_busy(pid)
     db.ex("UPDATE projects SET trashed=? WHERE id=? AND trashed IS NULL", time.time(), pid)
     memory.hide_project(pid)
+    vm.let_go(pid)
     return {"ok": True}
 
 
@@ -429,6 +446,7 @@ def delete_project(pid: int):
     db.ex("DELETE FROM notify_log WHERE kind='run' AND ref IN (SELECT id FROM runs WHERE project_id=?)", pid)
     memory.delete_project(pid)
     creator.delete_project(pid)
+    vm.forget_project(pid)
     for t in ("findings", "files", "hw_allowed", "mcp_projects"):
         db.ex(f"DELETE FROM {t} WHERE project_id=?", pid)
     db.ex("DELETE FROM steps WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", pid)
@@ -938,6 +956,57 @@ def hw_project_set(pid: int, body: AllowedDevices):
     if body.auto_approve is not None:
         hardware.set_auto_approve(pid, body.auto_approve)
     return hw_project(pid)
+
+
+# ---------------------------------------------------------------- virtual machines
+
+class VmProject(BaseModel):
+    vm: str | None = None        # None: this project may not use one
+    net: str | None = None       # off | internet | open
+    after: str | None = None     # back | keep
+    ask: bool | None = None
+
+
+class VmButton(BaseModel):
+    name: str | None = None      # of a saved state
+    title: str | None = None
+    force: bool = False
+    leave: bool = False
+
+
+def _vm(fn, *a):
+    try:
+        return fn(*a)
+    except vm.VmError as e:
+        raise HTTPException(e.status, str(e))
+
+
+@app.get("/api/vm")
+def vm_status():
+    return vm.status()
+
+
+@app.get("/api/vm/{name}/screen")
+def vm_screen(name: str):
+    return Response(_vm(vm.picture, name), media_type="image/png", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@app.post("/api/vm/{name}/{op}")
+def vm_button(name: str, op: str, body: VmButton):
+    return _vm(vm.by_hand, name, op, body.model_dump())
+
+
+@app.get("/api/projects/{pid}/vm")
+def vm_project(pid: int):
+    project_or_404(pid)
+    return vm.settings(pid)
+
+
+@app.put("/api/projects/{pid}/vm")
+def vm_project_set(pid: int, body: VmProject):
+    project_or_404(pid)
+    name = body.vm if "vm" in body.model_fields_set else vm.settings(pid)["vm"]
+    return _vm(vm.save_settings, pid, name, body.net, body.after, body.ask)
 
 
 class Decision(BaseModel):

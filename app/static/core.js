@@ -148,7 +148,7 @@ const minutesLeft = (until) => Math.max(1, Math.ceil((until - Date.now() / 1000)
 
 // A project without a name takes it from its first file, or else from the first question.
 const unnamed = (name) => /^untitled( app)?$/i.test(name.trim());
-const nameFromFile = (file) => capital(file.replace(/(\.[a-z0-9]{1,5}){1,2}$/i, "").replace(/[_\-.]+/g, " ").trim()).slice(0, 60);
+const nameFromFile = (file) => capital(file.replace(/(\.tar)?\.(?!\d+$)[a-z0-9]{1,8}$/i, "").replace(/[_\-]+|\.(?!\d)|(?<!\d)\./g, " ").trim()).slice(0, 60);
 function nameFromText(text) {
   const line = (text.split("\n").find((l) => l.trim()) || "").trim();
   let out = "";
@@ -413,6 +413,7 @@ function drawHostPop() {
     !h.loaded.length && !run && el("p", { class: "fine", text: "The model loads when a run starts, and makes room again when it has nothing to do." }),
     run && run.ctx_used ? el("p", { class: "fine", text: `This run has read and written ${kctx(run.ctx_used)} of the ${kctx(run.num_ctx)} it can keep in mind` + (run.tps ? `, at ${Math.round(run.tps)} tokens a second.` : ".") }) : null,
     el("p", { class: "fine" }, h.sandbox ? "The sandbox is up. " : el("b", { class: "bad", text: "The sandbox is down, so tools can’t run. " }), around),
+    (h.vm || []).map((u) => el("p", { class: "fine" + (u.state === "stuck" ? " bad" : "") }, el("a", { class: "link", href: "#/hardware", text: u.vm }), `: ${vmUse(u)}`)),
     run && el("a", { class: "btn small", href: `#/p/${run.project_id}/r/${run.run_id}`, text: "Open it" }));
 }
 popover($("#status"), $("#hostpop"), async () => {

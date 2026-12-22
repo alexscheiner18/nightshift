@@ -36,8 +36,9 @@ function computerDialog(b, changed) {
 async function renderHardware() {
   const seq = routeSeq, sub = el("div", { class: "soft psub" }), devs = el("div", { class: "devs" }), folds = el("div", { class: "folds" }), log = el("div"), adder = el("div", { class: "adder" });
   const again = btn("Look again", () => look(true), { cls: "small" });
+  const vm = vmPart(seq);
   let hw = null, using = new Map();
-  show(el("div", { class: "page mid" }, el("div", { class: "headrow" }, el("h1", { class: "ptitle grow", text: "What’s plugged in" }), again), sub, devs, folds, log, adder));
+  show(el("div", { class: "page mid" }, el("div", { class: "headrow" }, el("h1", { class: "ptitle grow", text: "What’s plugged in" }), again), sub, devs, folds, adder, vm.node, log));
 
   function card(d, b, several) {
     const [icon, can] = CAN[d.kind] || ["chip", ""], run = using.get(d.id), usable = d.ops.length > 0;
@@ -70,7 +71,7 @@ async function renderHardware() {
       if (!left(seq)) draw();
     } catch (e) { if (!left(seq)) fill(sub, el("span", { class: "bad", text: e.message })); }
     again.disabled = false;
-    if (fresh && !left(seq)) loadLog();
+    if (fresh && !left(seq)) { loadLog(); vm.look(); }
   }
 
   function addComputer() {
@@ -111,7 +112,8 @@ async function renderHardware() {
     fill(log, a.history.length ? [el("h2", { class: "h2 over", text: "What it has done" }), list] : null,
       own.length ? foldCard(null, "The log on the computer itself", "kept there, so the model can’t change it", el("div", { class: "rawlog mono", tabindex: 0 }, own.map((x) => el("p", { class: x.error ? "bad" : "", text: x.error ? `${x.bridge}: ${x.error}` : [x.bridge, x.time, x.event, x.op, x.device, x.status, x.job, (x.message || "").slice(0, 120)].filter(Boolean).join("  ") })))) : null);
   }
-  loadLog();
+  loadLog(); vm.look();
+  onBench = vm.look;       // every few seconds
   await look();
 }
 

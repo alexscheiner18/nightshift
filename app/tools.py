@@ -1,7 +1,8 @@
 """Tool definitions the model sees, and dispatch.
 
-Only list_files, get_output, record_finding, write_file and edit_file run in this (networked) app container.
-Every other tool is sent to the rebench-sandbox container (no network) via sandbox.py."""
+The tools in LOCAL run in this (networked) app container: they only touch the project's own files, or hand the work to the
+hardware bridge, the web or the virtual machine helper. Every other tool is sent to the rebench-sandbox container (no
+network) via sandbox.py."""
 import difflib
 import json
 import re
@@ -15,12 +16,13 @@ import memory
 import registry
 import creator
 import sandbox
+import vm
 import web
 
 MODEL_CAP = 6000  # chars of a tool result the model sees per call
 # More for these: a page get_output or web_read hands out (with its line on how to go on), a whole source file, test results.
-CAPS = {"get_output": MODEL_CAP + 300, "web_read": 12500, "read_file": 16000, "app_test": 12000, "app_gui": 9000}
-ENDS = {"app_test"}  # the result stands at the end: the middle is left out instead
+CAPS = {"get_output": MODEL_CAP + 300, "web_read": 12500, "read_file": 16000, "app_test": 12000, "app_gui": 9000, "vm_run": 9000}
+ENDS = {"app_test", "vm_run"}  # the result stands at the end: the middle is left out instead
 
 
 def shown(name: str, out: str, step_id: int) -> str:
@@ -377,7 +379,10 @@ def schemas(run_id: int | None = None) -> list[dict]:
         return registry.RUN_SCHEMAS[run_id]
     out = addons.schemas(SCHEMAS)
     r = db.one("SELECT project_id FROM runs WHERE id=?", run_id) if run_id else None
-    return out + mcp_client.schemas(r["project_id"], {s["function"]["name"] for s in out}) if r else out
+    if not r:
+        return out
+    out = out + vm.schemas(r["project_id"])
+    return out + mcp_client.schemas(r["project_id"], {s["function"]["name"] for s in out})
 
 # ---------------------------------------------------------------- local tools
 
@@ -562,7 +567,7 @@ LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding
          "hw_devices": hardware.t_hw_devices, "hw_read": hardware.t_hw_read, "hw_write": hardware.t_hw_write,
          "hw_job": hardware.t_hw_job, "recall": memory.t_recall, "remember": memory.t_remember,
          "web_search": web.t_web_search, "web_read": web.t_web_read,
-         "read_file": creator.t_read_file, "deps_fetch": creator.t_deps_fetch}
+         "read_file": creator.t_read_file, "deps_fetch": creator.t_deps_fetch, **vm.TOOLS}
 
 
 # Tools that look inside the original app; a clean-room build run may not use them.
@@ -584,7 +589,7 @@ def execute(pid: int, run_id: int, name: str, args: dict) -> str:
             return LOCAL[name](pid, run_id, **args)
         except TypeError as e:
             raise ToolError(f"bad arguments for {name}: {e}")
-        except (web.WebError, creator.AppError) as e:
+        except (web.WebError, creator.AppError, vm.VmError) as e:
             raise ToolError(str(e))
     if added:
         try:

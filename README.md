@@ -2,8 +2,8 @@
 
 A self-hosted reverse-engineering workbench for homeserver. Upload a binary, firmware
 image or blob, ask a question from your phone or PC, and watch a local model
-investigate it with radare2, strings, hexdump and binwalk. You get back **findings that
-each cite the tool output that proves them**.
+investigate it with Ghidra, radare2, binwalk and some fifty other tools. You get back **findings that
+each cite the tool output that proves them**. It also builds small apps.
 
 Open it at **http://10.0.0.62:8095** (LAN or Tailscale).
 
@@ -13,13 +13,14 @@ The same five pages on a PC (along the top) and on a phone (along the bottom). `
 
 - **Home** starts things. Drop a file or say what you want to know, pick hardware if you like, and press Start. Give the
   project a name in the box above the buttons, or leave it empty and it names itself. Below that: what runs now, what
-  waits for your OK, and what finished while you were away. **Build an app** makes an app instead.
+  waits for your OK, and what finished while you were away. **Build an app** makes an app instead, see [below](#building-apps).
 - **Projects** lists everything, with search and sorting. The pen renames a project, here (on a phone: ⋯)
   and beside its name once it is open. Deleted ones stay under *Recently deleted* for 14 days and can be put back.
   Empty and benchmark projects are tucked away.
 - **A project** opens with the answer in one line. *How it got there* tells the run as a short story; every step opens in
   full, and *Full log* has all of it. Findings, files and hardware are in the panel beside it (on a phone: tabs).
-- **Hardware** shows what is plugged in where, and what was done with it. See [the bridge](docs/hardware-bridge.md).
+- **Hardware** shows what is plugged in where, your virtual machines, and what was done with them. See
+  [the bridge](docs/hardware-bridge.md) and [virtual machines](docs/virtual-machines.md).
 - **Memory** holds the notes it keeps from run to run. See [memory](docs/memory.md).
 - **Setup** has the Discord alerts, the tools (check them, add your own) and connected MCP servers.
 
@@ -32,10 +33,13 @@ Check: `bench/test_story.py`.
 phone/PC ──► rebench (:8095)  ─────────────► Ollama on host (:11434) ──► RTX 2070 + P2000 + RAM
              FastAPI + UI + agent loop
              SQLite: projects, runs, steps, findings
-                 │  jobs via shared /jobs volume
-                 ▼
-             rebench-sandbox   NO network · read-only root fs · project files read-only
-             radare2 · Ghidra · binwalk · tshark · sigrok · yara · python · qemu-user · gdb
+                 │
+                 ├──► rebench-sandbox   NO network · read-only root fs · project files read-only
+                 │                      radare2 · Ghidra · binwalk · tshark · sigrok · yara · python · qemu-user · gdb
+                 │                      (jobs go through the shared /jobs volume)
+                 │
+                 └──► rebench-vm        NO network · works the virtual machines you chose, through libvirt
+                                        (only there once you connect one)
 ```
 
 - **Our own agent loop** (`app/agent.py`). It talks straight to Ollama's tool-calling API, with no agent framework in between.
@@ -62,19 +66,27 @@ ARM64 compilation and execution, QEMU serial output, and Python add-on loading w
 
 | Area | Tools |
 |---|---|
-| Orient | `list_files`, `file_info` (type, arch, protections, libraries, UPX detection) |
-| Bytes | `strings` (ascii/utf-16, grep, paging), `hexdump`, `search` (text/hex/regex across all files), `entropy` (finds packed/encrypted regions), `find_crypto` (AES/SHA/MD5/CRC32/TEA/Blowfish/ChaCha/DES constants, Base64, PEM/DER) |
-| Code | `decompile` (Ghidra 12.2 headless, cached per file; finds `main` in stripped binaries via the entry point on x86 and ARM, recovers functions analysis missed, decompiles any code address on demand; each function ends with the bytes of the globals it uses), `read_symbol`, `r2` (radare2 with a read/analysis allowlist; arch/bits/base for raw firmware), `diff` (radiff2: bytes or changed functions), `yara` |
-| Firmware | `binwalk_scan`, `extract` (auto: 7z archives, SquashFS, UBI, JFFS2, UPX, APK via apktool, device trees, uImage, recursive binwalk). Explicit methods include `unblob` and `vmlinux-to-elf`. |
+| Orient | `list_files`, `file_info` (type, arch, protections, libraries, UPX detection), `read_file`, `pdf_text`, `metadata` (ExifTool) |
+| Bytes | `strings` (ascii/utf-16, grep, paging), `hexdump`, `search` (text/hex/regex across all files), `entropy` (finds packed/encrypted regions), `find_crypto` (AES/SHA/MD5/CRC32/TEA/Blowfish/ChaCha/DES constants, Base64, PEM/DER), `floss` (strings a program decodes while it runs) |
+| Code | `decompile` (Ghidra 12.2 headless, cached per file; finds `main` in stripped binaries via the entry point on x86 and ARM, recovers functions analysis missed, decompiles any code address on demand; each function ends with the bytes of the globals it uses), `read_symbol`, `r2` (radare2 with a read/analysis allowlist; arch/bits/base for raw firmware), `diff` (radiff2: bytes or changed functions), `yara`, `xrefs` (who uses what, call trees), `annotate` (keeps the names it worked out), `capa` (what a program does), `decompile_managed` (Java, Android, .NET, Python), `goresym`, `demangle` |
+| Firmware | `binwalk_scan`, `extract` (auto: 7z archives, SquashFS, UBI, JFFS2, UPX, APK via apktool, device trees, uImage, recursive binwalk). Explicit methods include `unblob` and `vmlinux-to-elf`. `svd` (names a chip's registers), `disk` (disk images, deleted files) |
 | Captures | `pcap` (tshark: summary, conversations, filters, fields, stream follow), `sigrok` (UART/I2C/SPI/CAN/100+ decoders; raw dumps read directly; `uart_auto` detects the baud rate and returns the text) |
 | Compute + run | `python` (exact byte math; capstone, unicorn, pycryptodome, pyelftools, lief; files in `out/` are saved), `run` (execute ELF natively or under QEMU for ARM/MIPS/PPC/RISC-V, optional syscall trace), `gdb` (batch, x86-64; `$base` = PIE load address, so breakpoints survive ASLR) |
-| Report | `record_finding` (must cite real tool-result steps; can replace an earlier finding), `get_output` |
+| Write + build | `write_file`, `edit_file`, `manage_file`; for apps also `app_test`, `browser_test`, `app_gui`, `deps_fetch` ([below](#building-apps)) |
+| Hardware | `hw_devices`, `hw_read`, `hw_write`, `hw_job` ([the bridge](docs/hardware-bridge.md)) |
+| Virtual machine | `vm_run`, `vm_copy`, `vm_screen`, `vm_reset` ([virtual machines](docs/virtual-machines.md)) |
+| Web | `web_search`, `web_read`, when the project allows it |
+| Report + memory | `record_finding` (must cite real tool-result steps; can replace an earlier finding), `get_output`, `recall`, `remember` ([memory](docs/memory.md)) |
+| More tools | `tool_catalog`, `load_tools`: a run starts with the tools that fit its files and loads others when it needs them |
 
 **Add your own** under Setup > Add a tool: a Python package, an Ubuntu program or an uploaded file. No rebuild or restart.
 They are kept in the data volume (`app/addons.py`) and run only in the offline sandbox. Python packages need a ready-made wheel.
 
 **MCP servers** (Setup > Connected servers): connect servers that have a web address and tick the tools the model may use. Each project
 opts in; tools not marked read-only ask first. Addresses and tokens stay in the secrets volume (`app/mcp_client.py`).
+
+**Virtual machines**: a project can run things in one of the server's own virtual machines, after your OK. The machine's state is
+saved first and put back afterwards. See [virtual machines](docs/virtual-machines.md).
 
 The system prompt requires the model to use `python` for any byte math and to **verify** recovered
 passwords/keys by running the binary before recording them. The first test showed why: the model found
@@ -86,14 +98,38 @@ everything correctly, then got two letters' case wrong doing XOR in its head.
 - **Context-aware.** Tool output over 6,000 characters is stored in full, and the model pages through it with
   `get_output`. At 80% context, or near the step limit, the model is told to record findings and wrap up.
 
+## Building apps
+
+**Build an app** on Home. Say what it should do and pick what kind it is:
+
+| Kind | What you get |
+|---|---|
+| Web app | A page that opens by double-click and works offline. You try it right in the project |
+| Command line | A Python program, or one file made with Go that just runs, for Windows and ARM too |
+| For my server | A small web server (Python or Go) with a `compose.yaml`: unpack it on the server, then `docker compose up -d` |
+| Linux desktop | A program with its own window, as a `.deb` |
+| Android | An `.apk`. Needs Google's Android tools, which are off by default (`ANDROID_SDK` in the `Dockerfile`) |
+
+- **Start from my code**: add one zip or the files, then say what should change. In a project, **Put your version in**
+  (Files) takes the code back after you changed it yourself.
+- **Rebuild one I have**: it studies a program you own and writes your own version of it. It writes the new one in a
+  second step that only sees the description, not the original.
+- Every finished change is kept as a **version**. *What changed* shows the lines, and you can go back to any version.
+- It tests what it makes: `app_test` runs the tests, `browser_test` opens a page (at phone size too), clicks and types,
+  `app_gui` does the same with a window. With a virtual machine switched on it can also install and try the finished app there.
+- Libraries come from PyPI, npm and the Go module server through `deps_fetch`, by exact name. The sandbox itself stays offline.
+
+Checks: `bench/test_creator.py`.
+
 ## Models
 
-Pick the model per project in the UI.
+Pick the model per project, under Options when you start or later in Settings. Only one is loaded at a time.
 
 | Model | Size | Notes |
 |---|---|---|
-| `qwen3.5:35b-a3b-q4_K_M` | 22.1 GB | MoE with ~3B active parameters per token: fast on this hardware |
-| `qwen3.8:27b-q4_K_M` | 17.7 GB | Dense and newer. Measured 3.8 tok/s: Ollama put only 21/66 layers on the GPUs. Use the per-project **GPU layers** setting to push more |
+| `qwen4:35b-a3b-q4_K_M` | 36 GB | The default |
+| `qwen4-uncensored:35b-q4` | 39 GB | The uncensored one |
+| `qwen3.5:35b-a3b-q4_K_M` | 22 GB | Older and smaller, for when memory is short |
 
 Context can be set to 16K–256K per project. Bigger holds more, but every step re-reads it.
 
@@ -116,7 +152,7 @@ Omada, ambient, Plex and the other containers together use about 2.5 GB of RAM.
 ## Alerts
 
 Setup > Alerts sends a Discord message (private channel webhook) when a run is done or failed, or when the model
-waits for a hardware approval. Only the project name and what happened are sent. The webhook link is kept in the
+waits for your OK (hardware, a virtual machine or an MCP tool). Only the project name and what happened are sent. The webhook link is kept in the
 `rebench-secrets` volume, which the sandbox does not mount. Code: `app/notify.py`.
 
 ## Deploy / update
@@ -147,16 +183,25 @@ python3 bench/report.py                                     # bench/REPORT.md: l
 app/main.py        HTTP API, SSE live events, downloads, report export
 app/agent.py       agent loop, Ollama client, pre-flight memory check
 app/tools.py       tool schemas the model sees + dispatch
+app/registry.py    which tools a run starts with, and the rest on demand
 app/sandbox.py     app-side job client for the sandbox
 app/runner.py      sandbox entry point (job loop)
 app/lockdown.py    limits one project's tool calls to its own files
 app/addons.py      tools the user adds in Setup
 app/mcp_client.py  MCP servers: connection, safety rules, approvals
+app/creator.py     building apps: kinds, versions, libraries, clean-room rebuilds
+app/hardware.py    hardware bridges, approvals, the log
+app/vm.py          virtual machines, RE Bench's side
 app/tools_impl.py  tool implementations (run only in the sandbox)
+app/web.py         web search and page reading
+app/memory.py      notes kept from run to run, and the search over earlier work
+app/notify.py      Discord alerts
 app/story.py       a run in plain words: steps, story, headline, proof lines
 app/pages.py       what each page shows, put together from the database
 app/db.py          SQLite schema
 ghidra_scripts/    headless Ghidra decompile-all script
-app/static/      UI (plain HTML/CSS/JS, no build step): core.js is shared, home/projects/project/lab/setup.js are the pages
-host/            Ollama resource limits (systemd drop-in)
+app/static/        UI (plain HTML/CSS/JS, no build step): core.js is shared, home/projects/project/lab/vm/setup.js are the pages
+bridge/            runs on another computer and works its hardware
+vm/                virtual machine helper (its own container) and its setup script
+host/              Ollama resource limits (systemd drop-in)
 ```

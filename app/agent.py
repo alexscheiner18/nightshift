@@ -15,6 +15,7 @@ import db
 import creator
 import mcp_client
 import memory
+import vm
 import web
 import registry
 import sandbox
@@ -143,8 +144,10 @@ async def ensure_loaded(run_id: int, model: str, num_ctx: int):
         size = tags[model]["size"]
         ctx_est = num_ctx * 40_000  # conservative KV-cache estimate
         need = max(0, size - VRAM_GB * 1e9) + ctx_est + RESERVE_GB * 1e9
-        avail = meminfo()["MemAvailable"] + sum(m.get("size", 0) - m.get("size_vram", 0)
-                                                for m in loaded.values())
+        others = sum(m.get("size", 0) - m.get("size_vram", 0) for m in loaded.values())
+        avail = meminfo()["MemAvailable"] + others
+        if avail < need and await asyncio.to_thread(vm.give_memory_back):
+            avail = meminfo()["MemAvailable"] + others
         if avail < need:
             raise RunError(
                 f"not enough free RAM to load {model}: needs ~{gb(need)} "
@@ -184,6 +187,7 @@ def system_prompt(pid: int, task: str = "") -> str:
                "files are never uploaded, but search queries go to public search engines: never put recovered keys, "
                "passwords, tokens or personal data in a query or URL.\n\n") if web.enabled(pid) else ""
     web_txt += mcp_client.prompt(pid)
+    hw += vm.prompt(pid)
     if creator.is_app(pid):
         return creator.prompt(pid, task, web_txt + hw, memory.prompt_block(pid, task))
     return f"""You are a careful reverse-engineering analyst. You examine files the user uploaded, \
@@ -349,6 +353,7 @@ async def run_agent(run_id: int):
     live(run_id, phase="starting", detail="", num_ctx=num_ctx, ctx_used=0, started=time.time())
     status, error, answer = "done", None, None
     try:
+        await asyncio.to_thread(vm.run_starts, run_id, pid)
         await ensure_loaded(run_id, model, num_ctx)
         if creator.is_app(pid) and creator.begin(pid) == "spec":
             db.add_step(run_id, "status", "Clean-room step 1 of 2: studying the original app and writing SPEC.md "
@@ -356,7 +361,7 @@ async def run_agent(run_id: int):
         vision = await has_vision(model)
         messages = [{"role": "system", "content": system_prompt(pid, run["prompt"])},
                     {"role": "user", "content": run["prompt"]}]
-        cats = registry.start(run_id, pid, run["prompt"], tools.schemas(run_id), mcp_client.names(pid))
+        cats = registry.start(run_id, pid, run["prompt"], tools.schemas(run_id), mcp_client.names(pid) | vm.names(pid))
         db.add_step(run_id, "status", f"Tools: core + {', '.join(cats)} "
                                       f"({len(registry.RUN_TOOLS[run_id])} of {len(tools.schemas(run_id))}; the model can load more)")
         wrap_up_sent, empty_nudges, gen_total, glitches = False, 0, 0, 0

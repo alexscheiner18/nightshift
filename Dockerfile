@@ -158,7 +158,9 @@ RUN printf 'int main(void){return 0;}\n' | aarch64-linux-gnu-gcc -static -x c - 
 # MCP client library (app/mcp_client.py).
 RUN /venv/bin/pip install --no-cache-dir mcp==2.4.0
 
-RUN useradd -u 10001 -m app && mkdir -p /data /jobs /secrets && chown app:app /data /jobs /secrets && chmod 700 /secrets
+# /vm is where the socket of the virtual machine helper appears (vm/Dockerfile makes the same folder)
+RUN useradd -u 10001 -m app && mkdir -p /data /jobs /secrets && chown app:app /data /jobs /secrets && chmod 700 /secrets \
+ && install -d -o 65534 -g 10001 -m 2750 /vm
 COPY ghidra_scripts /opt/rebench/ghidra_scripts
 COPY app /app
 WORKDIR /app

@@ -3,8 +3,8 @@
 
 /* What is typed and picked in the start box. It stays while you look at other pages.
    made: the project of a start that broke off halfway, so trying again goes on with the same one. */
-const draft = { mode: "apart", text: "", name: "", files: [], devs: new Map(), web: true, lock: false, model: "", platform: "web", rebuild: false, source: false, made: null };
-const clearDraft = () => Object.assign(draft, { text: "", name: "", files: [], devs: new Map(), web: true, lock: false, model: "", rebuild: false, source: false, made: null });
+const draft = { mode: "apart", text: "", name: "", files: [], devs: new Map(), web: true, lock: false, model: "", vm: "", platform: "web", rebuild: false, source: false, made: null };
+const clearDraft = () => Object.assign(draft, { text: "", name: "", files: [], devs: new Map(), web: true, lock: false, model: "", vm: "", rebuild: false, source: false, made: null });
 
 const FILE_IDEAS = [["What is this file?", "What is this file, and what does it do?"],
   ["Find passwords and keys", "Find every password, key, token and address in this, and say where each one is used."],
@@ -38,7 +38,7 @@ function startBox(setTitle) {
       if (e.key !== "Enter" || e.isComposing) return;
       if (!mouse.matches) name.blur(); else if (!go.disabled) start();      // "Done" on a phone's keyboard only closes the keyboard
     } });
-  const picks = el("div", { class: "starters picks" }), ideas = el("div", { class: "starters" }), msg = el("p", { class: "startmsg", role: "status", hidden: true });
+  const picks = el("div", { class: "starters picks" }), ideas = el("div", { class: "starters" }), from = el("div", { class: "starters", hidden: true }), msg = el("p", { class: "startmsg", role: "status", hidden: true });
   const file = el("input", { type: "file", multiple: true, hidden: true, onchange: () => { addFiles(file.files); file.value = ""; } });
   const opt = (icon, label) => { const w = el("span", { class: "val" }); const b = el("button", { type: "button", class: "opt", "aria-label": label, "aria-expanded": "false" }, ic(icon), w); b.word = w; return b; };
   const fileB = opt("clip", "Add files"), hwB = opt("plug", "Choose hardware"), optB = opt("sliders", "Options: web, lockdown, model");
@@ -48,7 +48,7 @@ function startBox(setTitle) {
   const optBox = el("div", { class: "pop hw op", role: "dialog", "aria-label": "Options for this one", hidden: true });
   const hwPop = popover(hwB, hwBox, () => drawHw()), optPop = popover(optB, optBox, drawOptions);
   const node = el("section", { class: "g-start card start", "aria-label": "Start something new" },
-    el("div", { class: "seg", role: "group", "aria-label": "What to do" }, apart, build), q, msg, picks, ideas,
+    el("div", { class: "seg", role: "group", "aria-label": "What to do" }, apart, build), q, msg, picks, ideas, from,
     el("div", { class: "namer" }, ic("pen"), name),
     el("div", { class: "opts" }, fileB, hwB, optB, el("span", { class: "grow" }), go, hwBox, optBox), file);
   let devices = [], mdl = null, working = false;
@@ -64,24 +64,26 @@ function startBox(setTitle) {
       : el("p", { class: "soft none" }, "No computer with hardware is connected yet. ", el("a", { class: "link", href: "#/hardware", text: "Set one up" })));
   }
   function drawOptions() {
-    const model = el("select", { class: "sel", "aria-label": "Model", onchange: () => { draft.model = model.value; draw(); } });
+    const model = el("select", { class: "sel", "aria-label": "Model", onchange: () => { draft.model = model.value; draw(); } }), vms = el("div");
     fill(optBox, setrow("Use the web", "Looks things up. Your files are never uploaded.", sw(draft.web, "Use the web", (v) => { draft.web = v; draw(); })),
-      setrow("Lock down the sandbox", "For files you don’t trust. Some tools run slower.", sw(draft.lock, "Lock down the sandbox", (v) => { draft.lock = v; draw(); })),
+      setrow("Lock down the sandbox", "For files you don’t trust. Some tools run slower.", sw(draft.lock, "Lock down the sandbox", (v) => { draft.lock = v; draw(); })), vms,
       el("div", { class: "setrow stack" }, el("b", { text: "Model" }), model));
     models().then((m) => { mdl = m; fill(model, m.models.map((x) => el("option", { value: x.name, text: `${pretty(x.name)} (${x.name}, ${gb(x.size)})` }))); model.value = draft.model || theModel(); },
       (e) => fill(model, el("option", { text: e.message })));
+    machines().then((m) => fill(vms, m.vms.filter((v) => !v.error).map((v) => setrow(`Use ${v.name}`, "A complete computer to try things in. It asks you first.", sw(draft.vm === v.name, `Use ${v.name}`, (on) => { draft.vm = on ? v.name : ""; draw(); drawOptions(); })))), () => {});
   }
   const theModel = () => { const m = mdl && (mdl.models.find((x) => x.name === mdl.default_model) || mdl.models.find((x) => x.loaded) || mdl.models[0]); return m ? m.name : null; };
 
   const pick = (text, drop, icon) => el("button", { type: "button", class: "pill on", onclick: drop, "aria-label": `Leave out ${text}` }, ic(icon, "s"), el("span", { class: "cut", text }), ic("x", "s"));
   const idea = (text, use, icon) => el("button", { type: "button", class: "pill", onclick: () => { use(); q.value = draft.text; draw(); if (mouse.matches) q.focus(); } }, icon && ic(icon, "s"), el("span", { text }));
   function drawIdeas() {
+    from.hidden = draft.mode !== "build";
     if (draft.mode === "build") {
       const noAndroid = mdl && mdl.android === false;
-      return fill(ideas, Object.entries(PLATFORMS).map(([k, t]) => el("button", { type: "button", class: "pill" + (draft.platform === k ? " on" : ""), "aria-pressed": String(draft.platform === k),
+      fill(ideas, Object.entries(PLATFORMS).map(([k, t]) => el("button", { type: "button", class: "pill" + (draft.platform === k ? " on" : ""), "aria-pressed": String(draft.platform === k),
         disabled: k === "android" && noAndroid, title: k === "android" && noAndroid ? "Needs Google’s Android tools, which are not installed on your server." : null,
-        text: k === "android" && noAndroid ? "Android, not set up" : t, onclick: () => { draft.platform = k; draw(); } })),
-        [["source", "Start from my code", "You have the code and want something changed or added."], ["rebuild", "Rebuild one I have", "You only have the program. It studies what it does, then writes your own version."]].map(([k, t, why]) =>
+        text: k === "android" && noAndroid ? "Android, not set up" : t, onclick: () => { draft.platform = k; draw(); } })));
+      return fill(from, [["source", "Start from my code", "You have the code and want something changed or added."], ["rebuild", "Rebuild one I have", "You only have the program. It studies what it does, then writes your own version."]].map(([k, t, why]) =>
           el("button", { type: "button", class: "pill" + (draft[k] ? " on" : ""), "aria-pressed": String(draft[k]), title: why, text: t, onclick: () => { const on = !draft[k]; draft.source = draft.rebuild = false; draft[k] = on; say(""); draw(); if (on && !draft.files.length) file.click(); } })));
     }
     ideas.hidden = !!draft.text.trim() || draft.devs.size > 0;
@@ -92,6 +94,11 @@ function startBox(setTitle) {
       FILE_IDEAS.slice(0, 3 - mine.length).map(([t, full]) => idea(t, () => { draft.text = full; })));
   }
 
+  /* The name it gets when none is typed: the file's, or the first words. An app's own code: the archive's. */
+  function ownName() {
+    const f = draft.files[0], b = draft.mode === "build", code = b && draft.source && draft.files.length === 1 && /\.(zip|tar|tgz|7z|(tar\.)?(gz|xz|bz2|zst))$/i.test(f.name);
+    return f && (!b || code) ? nameFromFile(f.name.replace(/-(main|master)(?=\.[a-z.]+$)/i, "")) : nameFromText(draft.text.trim());
+  }
   function draw() {
     const b = draft.mode === "build", text = draft.text.trim(), nf = draft.files.length, nd = b ? 0 : draft.devs.size;
     for (const [x, on] of [[apart, !b], [build, b]]) { x.classList.toggle("on", on); x.setAttribute("aria-pressed", String(on)); }
@@ -100,11 +107,12 @@ function startBox(setTitle) {
       : draft.source ? "Add your code (one zip, or the files), then say what should change." : APP_HINTS[draft.platform]) : `${mouse.matches ? "Drop a file here" : "Add a file"}, or say what you want to know`;
     q.setAttribute("aria-label", b ? "Describe the app" : "Your question");
     q.style.height = "auto"; const most = phone.matches ? 220 : 300; q.style.overflowY = q.scrollHeight > most ? "auto" : "hidden"; q.style.height = Math.min(q.scrollHeight, most) + "px";
-    const own = nf && !b ? nameFromFile(draft.files[0].name) : nameFromText(text);
+    const own = ownName();
     name.placeholder = `Name (or it names itself${own ? ": " + own : ""})`;
-    picks.hidden = !nf && !nd;
+    picks.hidden = !nf && !nd && !draft.vm;
     fill(picks, draft.files.map((f) => pick(f.name, () => { draft.files = draft.files.filter((x) => x !== f); draw(); }, "file")),
-      b ? [] : [...draft.devs.values()].map((d) => pick(deviceName(d), () => { draft.devs.delete(d.id); draw(); if (!hwBox.hidden) drawHw(); }, "plug")));
+      b ? [] : [...draft.devs.values()].map((d) => pick(deviceName(d), () => { draft.devs.delete(d.id); draw(); if (!hwBox.hidden) drawHw(); }, "plug")),
+      draft.vm && pick(draft.vm, () => { draft.vm = ""; draw(); }, "screen"));
     ideas.hidden = false; drawIdeas();
     fileB.word.textContent = nf ? plural(nf, "file") : "Add files"; fileB.classList.toggle("on", nf > 0);
     hwB.hidden = b; hwB.word.textContent = nd ? plural(nd, "device") : "Hardware"; hwB.classList.toggle("on", nd > 0);
@@ -126,13 +134,14 @@ function startBox(setTitle) {
       const kind = b ? "app" : "re";
       if (!draft.made || draft.made.kind !== kind) {
         draft.made = await api("POST", "/api/projects", { kind, platform: b ? draft.platform : null, rebuild: b && draft.rebuild, source: b && draft.source,
-          name: draft.name.trim() || (draft.files.length && !b ? nameFromFile(draft.files[0].name) : nameFromText(text)) || "untitled",
+          name: draft.name.trim() || ownName() || "untitled",
           model: draft.model || theModel(), num_ctx: mdl.default_ctx || 131072 });
       }
       const at = `/api/projects/${draft.made.id}`;
       if (!draft.web) await api("PUT", at + "/web", { enabled: false });
       if (draft.lock) await api("PUT", at + "/lockdown", { enabled: true });
       if (!b && draft.devs.size) await api("PUT", at + "/hardware", { devices: [...draft.devs.values()] });
+      if (draft.vm) await api("PUT", at + "/vm", { vm: draft.vm });
       while (draft.files.length) {
         const f = draft.files[0], more = draft.files.length > 1 ? `, ${draft.files.length - 1} more to go` : "";
         say(`Uploading ${f.name}${more}…`);
@@ -179,7 +188,7 @@ function scale(usual) {
 
 async function decide(a, decision, scope = "once") {
   const r = await api("POST", `/api/approvals/${a.id}`, { decision, scope });
-  toast(r.status === "approved" ? (r.scope === "run" ? "Allowed for this whole run." : "Allowed once.")
+  toast(r.status === "approved" ? (r.scope === "run" || r.risk === "vm" ? "Allowed for this whole run." : "Allowed once.")
     : r.status === "denied" ? "Not allowed. It carries on without it." : "Too late, the time to answer was up.");
   poll();
 }
@@ -198,7 +207,7 @@ function askCard(a, big) {
     !big && el("a", { class: "lname", href: `#/p/${a.project_id}/r/${a.run_id}`, text: a.project }),
     el("p", { class: big ? "say" : "", text: a.say }), what, a.facts.map((f) => el("p", { class: "fine", text: f })),
     a.reason && el("p", { class: "fine", text: `Its reason: “${a.reason}”` }),
-    el("div", { class: "acts" }, btn("Don’t allow", go("deny")), btn("Allow once", go("approve"), { cls: "ok" })),
+    el("div", { class: "acts" }, btn("Don’t allow", go("deny")), btn(a.yes || "Allow once", go("approve"), { cls: "ok" })),
     a.can_run && el("p", { class: "fine more" }, link(a.risk === "mcp" ? "Allow this tool for the whole run" : "Allow this port for the whole run", go("approve", "run"))),
     el("details", { class: "det" }, el("summary", {}, ic("chev", "s"), "Exact details"), el("pre", { class: "exact", text: a.exact })),
     big && el("p", { class: "fine", text: "If you don’t answer, it carries on without it." }));

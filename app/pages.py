@@ -237,6 +237,9 @@ def hardware_log() -> list[dict]:
         jobs.setdefault(a["job"] or a["id"], []).append(a)         # how it ended, then how it began
     for rows in jobs.values():
         end, first = rows[0], rows[-1]
+        if end["op"] == "vm":
+            out.append({**_log_row(end), "say": f"Worked in {story.cut(end['device'], 60)}", "how": "", "exact": f"virtual machine {end['device']}, {end['job']}: {end['detail']}"})
+            continue
         read = hardware.OPS.get(first["op"], ("read",))[0] == "read"
         ask = None if read else next((x for x in questions if x["status"] == "approved" and x["created"] <= first["created"] and
                                       (x["run_id"], x["op"], x["device"]) == (first["run_id"], first["op"], first["device"])), None)
@@ -249,8 +252,10 @@ def hardware_log() -> list[dict]:
         ok = a["status"] == "approved"
         if a["risk"] == "mcp":
             what = f"{'Used' if ok else 'Asked to use'} {story.cut(a['op'], 60)} on {story.cut(a['device'], 40)}"
-        elif a["id"] in used or (ok and a["scope"] == "run"):
+        elif a["id"] in used or (ok and (a["scope"] == "run" or a["risk"] == "vm")):
             continue
+        elif a["risk"] == "vm":
+            what = f"Asked to use {story.cut(a['device'], 60)}"
         else:
             verb, rest = story.phrase("hw_write", {**_json(a["params"], {}), "op": a["op"]})
             what = f"Asked to {verb}{rest}"
