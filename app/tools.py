@@ -7,6 +7,7 @@ import json
 import addons
 import db
 import hardware
+import mcp_client
 import memory
 import registry
 import creator
@@ -339,7 +340,11 @@ TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff
 
 def schemas(run_id: int | None = None) -> list[dict]:
     """All tools, including the ones the user added. During a run: the list that run started with."""
-    return registry.RUN_SCHEMAS.get(run_id) or addons.schemas(SCHEMAS)
+    if run_id in registry.RUN_SCHEMAS:
+        return registry.RUN_SCHEMAS[run_id]
+    out = addons.schemas(SCHEMAS)
+    r = db.one("SELECT project_id FROM runs WHERE id=?", run_id) if run_id else None
+    return out + mcp_client.schemas(r["project_id"], {s["function"]["name"] for s in out}) if r else out
 
 # ---------------------------------------------------------------- local tools
 
@@ -464,8 +469,9 @@ ANALYSIS = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto
 def execute(pid: int, run_id: int, name: str, args: dict) -> str:
     args = args or {}
     added = None if name in LOCAL or name in SANDBOXED else addons.by_tool(name)
+    outside = bool(added) or name not in LOCAL and name not in SANDBOXED
     try:
-        creator.check_tool(pid, name, ANALYSIS | ({name} if added else set()))
+        creator.check_tool(pid, name, ANALYSIS | ({name} if outside else set()))
     except creator.AppError as e:
         raise ToolError(str(e))
     if name in LOCAL:
@@ -491,4 +497,10 @@ def execute(pid: int, run_id: int, name: str, args: dict) -> str:
             return sandbox.call(pid, name, args, TIMEOUTS.get(name, 200))
         except sandbox.SandboxError as e:
             raise ToolError(str(e))
-    raise ToolError(f"unknown tool '{name}'")
+    try:
+        out = mcp_client.call(pid, run_id, name, args)
+    except mcp_client.McpError as e:
+        raise ToolError(str(e))
+    if out is not None:
+        return out
+    raise ToolError(f"unknown tool '{name}', or the user turned it off")

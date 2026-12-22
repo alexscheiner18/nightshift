@@ -132,6 +132,16 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 @keyframes addpulse { from { opacity: .3; } } @media (prefers-reduced-motion: reduce) { .addrow .sdot.busy { animation: none; } }
 @media (max-width: 760px) { .addfields, .hwedit .addfields { grid-template-columns: minmax(0, 1fr); } .addform .seg { width: 100%; }
   .addform .seg button { flex: 1; padding: 8px 4px; font-size: 13px; white-space: normal; } }
+.mcpfields { grid-template-columns: 1fr 2fr 1fr; } .hwedit .mcpfields { grid-template-columns: 1fr 2fr 1fr; }
+.addfields[hidden], .addform textarea[hidden] { display: none; } .addform textarea { width: 100%; margin: 10px 0; }
+.mcptools { max-height: 420px; overflow-y: auto; margin: 8px 0; border: 1px solid var(--line); border-radius: 8px; } .mcptools:empty { display: none; }
+.mcptool { display: flex; gap: 12px; align-items: flex-start; padding: 8px 10px; } .mcptool[hidden] { display: none; }
+.mcptool + .mcptool { border-top: 1px solid var(--line); }
+.mcptool > .row { flex: 1; min-width: 0; align-items: flex-start; } .mcptool .grow { min-width: 0; overflow-wrap: anywhere; }
+.mcptool .about { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.mcptool .ask { white-space: nowrap; } .mcptool .ask.off { opacity: .45; } .mcptool input { margin-top: 3px; flex: none; }
+.addrow details { margin: 8px 0; } .addrow summary { cursor: pointer; } .setmcp { margin-top: 8px; } .setmcp label { margin-top: 6px; }
+@media (max-width: 760px) { .mcpfields, .hwedit .mcpfields { grid-template-columns: minmax(0, 1fr); } .mcptool { flex-wrap: wrap; } .mcptool > .row { flex-basis: 100%; } .mcptool .ask { margin-left: 26px; } .mcptools { max-height: 60vh; } }
 .toolrow { border-top: 1px solid var(--line, #2a2f36); padding: 8px 2px; }
 .toolrow summary { display: flex; gap: 10px; align-items: center; cursor: pointer; list-style: none; }
 .toolrow .name { min-width: 150px; font-weight: 600; }

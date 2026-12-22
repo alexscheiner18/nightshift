@@ -152,7 +152,7 @@ def _due() -> list[tuple[str, int, str, float]]:
     def skip(kind, ref, why):
         db.ex("INSERT OR IGNORE INTO notify_log VALUES(?,?,?,?)", kind, ref, why, now)
 
-    for a in db.q("SELECT a.id, a.run_id, a.project_id, a.created, p.name FROM approvals a "
+    for a in db.q("SELECT a.id, a.run_id, a.project_id, a.created, a.risk, p.name FROM approvals a "
                   "JOIN runs r ON r.id=a.run_id JOIN projects p ON p.id=a.project_id "
                   "WHERE a.status='pending' AND r.status='running' AND a.created>? AND NOT EXISTS "
                   "(SELECT 1 FROM notify_log n WHERE n.kind='approval' AND n.ref=a.id) ORDER BY a.id", since):
@@ -160,7 +160,7 @@ def _due() -> list[tuple[str, int, str, float]]:
         if _get("approval", "1") != "1" or a["name"].startswith("bench ") or left < 1:
             skip("approval", a["id"], "skipped")
             continue
-        out.append(("approval", a["id"], f"✋ {_name(a['name'])} needs your OK to use hardware. {left} min left."
+        out.append(("approval", a["id"], f"✋ {_name(a['name'])} needs your OK to use {'an MCP tool' if a['risk'] == 'mcp' else 'hardware'}. {left} min left."
                     + _open(a["project_id"], a["run_id"]), a["created"]))
     for r in db.q("SELECT r.id, r.project_id, r.status, r.started, r.finished, p.name, p.rebuild FROM runs r "
                   "JOIN projects p ON p.id=r.project_id WHERE r.status IN ('done','failed') AND r.finished>? AND NOT "

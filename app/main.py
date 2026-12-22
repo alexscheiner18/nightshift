@@ -18,6 +18,7 @@ import addons
 import agent
 import creator
 import hardware
+import mcp_client
 import memory
 import notify
 import web
@@ -341,7 +342,7 @@ def delete_project(pid: int):
         raise HTTPException(409, "a run is active in this project; cancel it first")
     memory.delete_project(pid)
     creator.delete_project(pid)
-    for t in ("findings", "files", "hw_allowed"):
+    for t in ("findings", "files", "hw_allowed", "mcp_projects"):
         db.ex(f"DELETE FROM {t} WHERE project_id=?", pid)
     db.ex("DELETE FROM steps WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", pid)
     db.ex("DELETE FROM runs WHERE project_id=?", pid)
@@ -651,6 +652,94 @@ def web_set(pid: int, body: WebSwitch):
     project_or_404(pid)
     web.set_enabled(pid, body.enabled)
     return web_get(pid)
+
+
+# ---------------------------------------------------------------- MCP servers
+
+class NewMcp(BaseModel):
+    name: str = ""
+    url: str = ""
+    token: str | None = None
+
+
+class PatchMcp(BaseModel):
+    name: str | None = None
+    url: str | None = None
+    token: str | None = None
+    enabled: bool | None = None
+    tools: dict[str, dict[str, bool]] | None = None
+
+
+class McpConfig(BaseModel):
+    config: str
+
+
+class McpProject(BaseModel):
+    servers: list[int]
+
+
+def _mcp(fn, *a, **kw):
+    try:
+        fn(*a, **kw)
+    except mcp_client.McpError as e:
+        raise HTTPException(400, str(e))
+    return mcp_client.public()
+
+
+@app.get("/api/mcp")
+def mcp_list():
+    return mcp_client.public()
+
+
+@app.post("/api/mcp")
+def mcp_add(body: NewMcp):
+    return _mcp(mcp_client.add, body.name, body.url, body.token)
+
+
+@app.post("/api/mcp/import")
+def mcp_import(body: McpConfig):
+    try:
+        found = mcp_client.parse_config(body.config)
+    except mcp_client.McpError as e:
+        raise HTTPException(400, str(e))
+    skipped = []
+    for s in found:
+        try:
+            if "error" in s:
+                raise mcp_client.McpError(s["error"])
+            mcp_client.add(s["name"], s["url"], None, s["headers"], s["transport"])
+        except mcp_client.McpError as e:
+            skipped.append(f"{s['name'][:40]}: {e}")
+    return {"servers": mcp_client.public(), "added": len(found) - len(skipped), "skipped": skipped}
+
+
+@app.patch("/api/mcp/{sid}")
+def mcp_change(sid: int, body: PatchMcp):
+    return _mcp(mcp_client.update, sid, body.name, body.url, body.token, body.enabled, body.tools)
+
+
+@app.post("/api/mcp/{sid}/refresh")
+def mcp_refresh(sid: int):
+    return _mcp(mcp_client.refresh, sid)
+
+
+@app.delete("/api/mcp/{sid}")
+def mcp_delete(sid: int):
+    return _mcp(mcp_client.delete, sid)
+
+
+@app.get("/api/projects/{pid}/mcp")
+def mcp_project(pid: int):
+    project_or_404(pid)
+    return {"allowed": mcp_client.allowed(pid), "servers": [{"id": r["id"], "name": r["name"], "enabled": bool(r["enabled"]),
+            "error": r["error"], "on": sum(t["on"] for t in r["tools"])} for r in mcp_client.rows()]}
+
+
+@app.put("/api/projects/{pid}/mcp")
+def mcp_project_set(pid: int, body: McpProject):
+    project_or_404(pid)
+    mcp_client.set_allowed(pid, body.servers)
+    return mcp_project(pid)
 
 
 class AllowedDevices(BaseModel):

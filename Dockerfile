@@ -155,6 +155,9 @@ RUN printf 'int main(void){return 0;}\n' | aarch64-linux-gnu-gcc -static -x c - 
  && qemu-system-aarch64 --version && qemu-system-arm --version && qemu-system-x86_64 --version \
  && qemu-system-mips --version && qemu-system-mipsel --version
 
+# MCP client library (app/mcp_client.py).
+RUN /venv/bin/pip install --no-cache-dir mcp==2.4.0
+
 RUN useradd -u 10001 -m app && mkdir -p /data /jobs /secrets && chown app:app /data /jobs /secrets && chmod 700 /secrets
 COPY ghidra_scripts /opt/rebench/ghidra_scripts
 COPY app /app

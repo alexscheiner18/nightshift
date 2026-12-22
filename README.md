@@ -41,6 +41,9 @@ Linux kernel conversion, unblob, full-system QEMU, Python libraries, memory dump
 **Add your own** under More > Tools: a Python package, an Ubuntu program or an uploaded file. No rebuild or restart.
 They are kept in the data volume (`app/addons.py`) and run only in the offline sandbox. Python packages need a ready-made wheel.
 
+**MCP servers** (More > Tools): connect servers that have a web address and tick the tools the model may use. Each project
+opts in; tools not marked read-only ask first. Addresses and tokens stay in the secrets volume (`app/mcp_client.py`).
+
 The system prompt requires the model to use `python` for any byte math and to **verify** recovered
 passwords/keys by running the binary before recording them. The first test showed why: the model found
 everything correctly, then got two letters' case wrong doing XOR in its head.
@@ -116,6 +119,7 @@ app/tools.py       tool schemas the model sees + dispatch
 app/sandbox.py     app-side job client for the sandbox
 app/runner.py      sandbox entry point (job loop)
 app/addons.py      tools the user adds on the Tools page
+app/mcp_client.py  MCP servers: connection, safety rules, approvals
 app/tools_impl.py  tool implementations (run only in the sandbox)
 app/db.py          SQLite schema
 ghidra_scripts/    headless Ghidra decompile-all script

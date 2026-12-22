@@ -751,6 +751,23 @@ function projectRail(pid) {
 
 const wideScreen = matchMedia("(min-width: 821px)");
 
+/* The MCP servers this project may use, in the project's settings. Hidden while there are none. */
+function projectMcp(pid) {
+  const box = el("div", { class: "setmcp" });
+  function draw(m) {
+    box.replaceChildren(...(m.servers.length ? [el("div", { class: "dim small", text: "MCP servers this project may use (what the AI sends to them leaves RE Bench):" })] : []),
+      ...m.servers.map((s) => {
+        const cb = el("input", { type: "checkbox", checked: m.allowed.includes(s.id), onchange: async () => {
+          const ids = new Set(m.allowed); if (cb.checked) ids.add(s.id); else ids.delete(s.id);
+          try { draw(await api("PUT", `/api/projects/${pid}/mcp`, { servers: [...ids] })); } catch (e) { cb.checked = !cb.checked; alert(e.message); } } });
+        const why = !s.enabled ? "turned off on the Tools page" : s.error ? "not working" : s.on ? `${s.on} tool${s.on === 1 ? "" : "s"}` : "no tools ticked yet (Tools page)";
+        return el("label", { class: "row small" }, cb, el("span", { class: "grow" }, s.name + " ", el("span", { class: "dim", text: why })));
+      }));
+  }
+  api("GET", `/api/projects/${pid}/mcp`).then(draw, () => {});
+  return box;
+}
+
 async function renderProject(pid, runId, tab) {
   const my = routeSeq;
   view.replaceChildren(el("p", { class: "dim pad", text: "Loading…" }));
@@ -788,7 +805,7 @@ async function renderProject(pid, runId, tab) {
       el("input", { type: "checkbox", checked: p.web_enabled !== 0, onchange: async (e) => {
         try { await api("PUT", `/api/projects/${pid}/web`, { enabled: e.target.checked }); }
         catch (err) { e.target.checked = !e.target.checked; alert(err.message); } } }),
-      el("span", { class: "grow", text: "Web lookup (search and read datasheets, manuals, docs; read-only)" })),
+      el("span", { class: "grow", text: "Web lookup (search and read datasheets, manuals, docs; read-only)" })), projectMcp(pid),
     el("p", { class: "dim small", text: "Context is a ceiling: it costs nothing until a run fills it. 128K is the tested default; 256K only helps very long sessions." })));
   const title = projectTitle(p, () => rail.load());
   async function autoName(name) {
@@ -1274,9 +1291,10 @@ function runBlock(r, hooks) {
 function approvalEl(s) {
   const m = s.meta || {};
   const box = el("div", { class: "approval" + (m.risk === "write" ? " write" : "") });
+  const mcp = m.risk === "mcp";
   const head = m.auto
     ? el("div", {}, "⚡ ", el("b", { text: "Hardware change made without asking" }))
-    : el("div", {}, "✋ ", el("b", { text: "The model asks to use hardware" }),
+    : el("div", {}, "✋ ", el("b", { text: mcp ? "The AI asks to use an MCP tool" : "The model asks to use hardware" }),
       el("span", { class: "dim small", text: "  · it waits for your answer (30 min)" }));
   const btns = el("div", { class: "row" });
   const pre = el("pre", { text: s.content || "" });
@@ -1291,7 +1309,7 @@ function approvalEl(s) {
       btns.replaceChildren(
         el("button", { text: "Approve", onclick: () => decide("approve", "once") }),
         m.run_scope_ok ? el("button", { class: "ghost", text: "Approve for this run",
-          title: "Also allow further text sent to this serial port during this run",
+          title: mcp ? "Also allow further calls of this tool during this run, whatever it sends" : "Also allow further text sent to this serial port during this run",
           onclick: () => decide("approve", "run") }) : "",
         el("button", { class: "danger", text: "Deny", onclick: () => decide("deny") }));
       return true;
@@ -1648,7 +1666,7 @@ async function renderAlerts() {
       el("p", { class: "dim small", text: "Treat the link like a password: anyone who has it can post in that channel. It is " +
         "stored on your server only and never shown again." })),
     el("div", { class: "card" }, el("h2", { text: "Send me a message when" }),
-      toggle("approval", "The AI needs my OK to use hardware (30 minutes to answer)"),
+      toggle("approval", "The AI needs my OK to use hardware or an MCP tool (30 minutes to answer)"),
       toggle("done", "A run is done"),
       toggle("failed", "A run failed"),
       toggle("hide_names", "Hide project names (messages say \"A project\")")),
@@ -1754,6 +1772,102 @@ function addedTools() {
   return box;
 }
 
+/* "MCP servers" on the Tools page. Everything a server says about itself or its tools is untrusted text. */
+function mcpServers() {
+  const box = el("div", { class: "addtools" }), list = el("div"), msg = el("div", { class: "small", role: "status" });
+  let rows = [], mode = "one", openId = null;
+  const say = (t, bad) => { msg.className = "small " + (bad ? "err" : "dim"); msg.textContent = t || ""; };
+  const label = (t, inp) => el("label", {}, el("span", { class: "dim small", text: t }), inp);
+  const input = (o) => el("input", { autocapitalize: "none", autocomplete: "off", spellcheck: "false", ...o });
+  const name = input({ placeholder: "e.g. github" }), url = input({ type: "url", placeholder: "https://example.com/mcp" });
+  const token = input({ type: "password", placeholder: "if it needs one", autocomplete: "new-password" });
+  const cfg = el("textarea", { rows: 7, spellcheck: "false", "aria-label": "MCP config", class: "mono small",
+    placeholder: '{\n  "mcpServers": {\n    "name": { "url": "https://example.com/mcp" }\n  }\n}' });
+  const one = el("div", { class: "addfields mcpfields" }, label("Name", name), label("Address", url), label("Token", token));
+  const seg = el("div", { class: "seg", role: "group", "aria-label": "How to add it" }, [["one", "Address"], ["json", "Paste config"]].map(([k, t]) =>
+    el("button", { type: "button", "data-k": k, text: t, onclick: () => { mode = k; pick(); } })));
+  const go = el("button", { type: "submit", text: "Connect" });
+  const form = el("form", { class: "addform", hidden: true, onsubmit: (e) => { e.preventDefault(); add(); } }, seg, one, cfg,
+    el("p", { class: "dim small", text: "Works with servers that have a web address, on the internet, your network or Tailscale. Servers started by a command (npx, uvx) aren't supported yet. Tokens stay on your server." }),
+    el("div", { class: "row" }, go, el("button", { type: "button", class: "ghost", text: "Close", onclick: () => show(false) })));
+  const opener = el("button", { text: "+ Add a server", onclick: () => show(true) });
+  function show(on) { form.hidden = !on; opener.hidden = on; say(""); if (on) { pick(); (mode === "one" ? name : cfg).focus(); } }
+  function pick() {
+    for (const b of seg.children) { b.classList.toggle("on", b.dataset.k === mode); b.setAttribute("aria-pressed", String(b.dataset.k === mode)); }
+    one.hidden = mode !== "one"; cfg.hidden = mode === "one";
+  }
+  async function add() {
+    go.disabled = true; say("Connecting…");
+    const had = new Set(rows.map((r) => r.id));
+    try {
+      if (mode === "one") rows = await api("POST", "/api/mcp", { name: name.value, url: url.value, token: token.value || null });
+      else {
+        const r = await api("POST", "/api/mcp/import", { config: cfg.value });
+        rows = r.servers;
+        if (r.skipped.length) { openId = (rows.find((x) => !had.has(x.id)) || {}).id ?? null; draw(); say("Not added: " + r.skipped.join(" · "), true); go.disabled = false; return; }
+      }
+      name.value = url.value = token.value = cfg.value = "";
+      openId = (rows.find((x) => !had.has(x.id)) || {}).id ?? null;
+      show(false); draw();
+    } catch (e) { say(e.message, true); }
+    go.disabled = false;
+  }
+  async function act(method, path, body, busy) {
+    say(busy);
+    try { rows = await api(method, "/api/mcp/" + path, body); say(""); } catch (e) { say(e.message, true); }
+    draw();
+  }
+  function toolRow(r, t) {
+    const set = (k) => (e) => act("PATCH", String(r.id), { tools: { [t.name]: { [k]: e.target.checked } } });
+    return el("div", { class: "mcptool" },
+      el("label", { class: "row nowrap" }, el("input", { type: "checkbox", checked: t.on, onchange: set("on") }),
+        el("span", { class: "grow" }, el("b", { class: "mono", text: t.name }), t.title && t.title !== t.name ? el("span", { class: "dim small", text: " " + t.title }) : "",
+          t.changed ? el("span", { class: "err small", text: " changed by the server: check it and tick it again" }) : "",
+          el("span", { class: "dim small about", text: t.about || "No description." }))),
+      el("label", { class: "small ask" + (t.on ? "" : " off") }, el("input", { type: "checkbox", checked: t.ask, disabled: !t.on, onchange: (e) => {
+        if (!e.target.checked && !t.read_only && !confirm(`Let the AI use ${t.name} WITHOUT asking you?\n\nThe server doesn't mark it as read-only, so it may change or send things.`)) { e.target.checked = true; return; }
+        set("ask")(e); } }), " Ask me first"));
+  }
+  function row(r) {
+    const on = r.tools.filter((t) => t.on).length;
+    const state = r.error ? "Not working" : !r.enabled ? "Off" : !r.tools.length ? "Connected, but it has no tools"
+      : `${on} of ${r.tools.length} tools ticked · ` + (r.projects ? `on in ${r.projects} project${r.projects === 1 ? "" : "s"}` : "not on in any project yet");
+    const nm = input({ value: r.name }), ad = input({ type: "url", placeholder: r.address }), tk = input({ type: "password", autocomplete: "new-password", placeholder: r.has_token ? "(saved; type to replace)" : "none" });
+    const find = input({ type: "search", placeholder: "Find a tool", "aria-label": "Find a tool" });
+    const tools = el("div", { class: "mcptools" }, r.tools.map((t) => toolRow(r, t)));
+    find.oninput = () => { const q = find.value.toLowerCase(); [...tools.children].forEach((n, i) => { const t = r.tools[i]; n.hidden = !(t.name + " " + t.about).toLowerCase().includes(q); }); };
+    const edit = el("div", { class: "hwedit", hidden: openId !== r.id },
+      r.tools.length ? el("p", { class: "dim small", text: "Tick only what you need: the AI picks worse from a long list. Tools the server doesn't mark as read-only ask you first." }) : "",
+      on > 15 ? el("p", { class: "err small", text: `${on} tools are ticked. More than about 15 can confuse a local model.` }) : "",
+      r.tools.length > 8 ? find : "", tools,
+      el("details", {}, el("summary", { class: "small", text: "Address and token" }),
+        el("div", { class: "addfields mcpfields" }, label("Name", nm), label("New address", ad), label("Token", tk)),
+        el("button", { text: "Save", onclick: () => act("PATCH", String(r.id), { name: nm.value, url: ad.value || null, token: tk.value || null }, "Saving…") })),
+      el("div", { class: "row" },
+        el("button", { class: "ghost", text: "Check again", onclick: () => act("POST", r.id + "/refresh", undefined, "Connecting…") }),
+        el("button", { class: "ghost", text: r.enabled ? "Turn off" : "Turn on", onclick: () => act("PATCH", String(r.id), { enabled: !r.enabled }) }),
+        el("button", { class: "danger", text: "Remove", onclick: () => { if (confirm(`Remove ${r.name}? Its saved token is deleted, and projects can no longer use it.`)) act("DELETE", String(r.id)); } })));
+    return el("div", { class: "addrow" }, el("div", { class: "row nowrap" },
+      el("span", { class: "sdot " + (r.error ? "bad" : r.enabled ? "ok" : "") }),
+      el("div", { class: "grow" }, el("b", { text: r.name }), r.title && r.title.toLowerCase() !== r.name ? el("span", { class: "dim small", text: " " + r.title }) : "",
+        el("div", { class: "dim small", text: state })),
+      el("button", { class: "ghost small", text: openId === r.id ? "Close" : "Tools", "aria-label": (openId === r.id ? "Close " : "Tools and settings of ") + r.name,
+        "aria-expanded": String(openId === r.id), onclick: () => { openId = openId === r.id ? null : r.id; draw(); } })),
+      r.error ? el("div", { class: "err small", text: r.error }) : "", el("div", { class: "dim small addabout mono", text: r.address }), edit);
+  }
+  function draw() {
+    const old = list.querySelector(".mcptools"), top = old ? old.scrollTop : 0, q = (list.querySelector(".hwedit:not([hidden]) input[type=search]") || {}).value;
+    list.replaceChildren(...(rows.length ? rows.map(row) : [el("p", { class: "dim small", text: "None yet. A server gives the AI tools from another program or service." })]));
+    const edit = list.querySelector(".hwedit:not([hidden])");
+    if (edit && q) { const f = edit.querySelector("input[type=search]"); if (f) { f.value = q; f.oninput(); } }
+    if (edit && top) edit.querySelector(".mcptools").scrollTop = top;
+  }
+  api("GET", "/api/mcp").then((r) => { rows = r; draw(); }, (e) => say(e.message, true));
+  box.append(el("div", { class: "row" }, el("h2", { class: "grow", text: "MCP servers" }), opener),
+    el("p", { class: "dim small", text: "Off in every project until you turn a server on there (project settings). What the AI sends to a server leaves RE Bench." }), form, msg, list);
+  return box;
+}
+
 async function renderTools() {
   view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
   let t;
@@ -1794,8 +1908,8 @@ async function renderTools() {
   view.replaceChildren(el("div", { class: "card" },
     el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" })),
     el("h1", { style: "font-size:20px;margin:10px 0", text: "Tools" }),
-    el("p", { class: "dim small", text: "Each run starts with the tools that fit its files and question, and the AI can load the others. All of them work offline in the sandbox, except the few marked app." }),
-    added, el("h2", { class: "builtin", text: "Built in" }),
+    el("p", { class: "dim small", text: "Each run starts with the tools that fit its files and question, and the AI can load the others. The built-in and added ones work offline in the sandbox, except the few marked app." }),
+    added, mcpServers(), el("h2", { class: "builtin", text: "Built in" }),
     el("div", { class: "row" }, status, el("span", { class: "grow" }), btn), list));
   draw();
   if (!t.checked) check();

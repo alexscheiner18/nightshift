@@ -213,8 +213,9 @@ def _re_tools(pid: int, prompt: str, schemas, p=None) -> tuple[set, list[str]]:
     return names & all_tool_names(schemas), sorted(cats)
 
 
-def start(run_id: int, pid: int, prompt: str, schemas) -> list[str]:
+def start(run_id: int, pid: int, prompt: str, schemas, always=frozenset()) -> list[str]:
     names, cats = initial_tools(pid, prompt, schemas)
+    names |= set(always) & all_tool_names(schemas)
     RUN_TOOLS[run_id] = names
     RUN_SCHEMAS[run_id] = schemas
     RUN_CALLS[run_id] = {}

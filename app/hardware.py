@@ -269,11 +269,17 @@ def ask_approval(run_id: int, pid: int, op: str, device: str, label: str, params
         db.add_step(run_id, "approval", summary, tool=op, args=params,
                     meta={"approval_id": aid, "risk": risk, "device": device, "auto": True})
         return
+    wait_approval(run_id, pid, op, device, label, params, risk, summary, op == "serial_send")
+
+
+def wait_approval(run_id: int, pid: int, op: str, device: str, label: str, params: dict, risk: str, summary: str,
+                  run_scope_ok: bool = False) -> None:
+    """Show the question in the run and wait for the answer. Also used for MCP tools (risk "mcp")."""
     aid = db.ex("INSERT INTO approvals(run_id,project_id,op,device,params,risk,summary,status,scope,created) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)", run_id, pid, op, device, json.dumps(params), risk, summary,
                 "pending", "once", time.time())
     db.add_step(run_id, "approval", summary, tool=op, args=params,
-                meta={"approval_id": aid, "risk": risk, "device": device, "run_scope_ok": op == "serial_send"})
+                meta={"approval_id": aid, "risk": risk, "device": device, "run_scope_ok": run_scope_ok})
     _live(run_id, phase="waiting for your approval", detail=f"{op} on {label or device}")
     deadline = time.time() + APPROVAL_TIMEOUT
     while True:
@@ -292,7 +298,7 @@ def ask_approval(run_id: int, pid: int, op: str, device: str, label: str, params
         return
     db.add_step(run_id, "status", f"{op} on {label or device} was {'denied' if a['status'] == 'denied' else 'not approved in time'}.")
     raise HwError(f"the user {'DENIED' if a['status'] == 'denied' else 'did not approve'} {op} on {device}. Do not "
-                  "retry it; continue with read-only work or explain in your answer what you would need.")
+                  "retry it; continue with other work or explain in your answer what you would need.")
 
 
 def decide(aid: int, decision: str, scope: str = "once") -> dict:
@@ -302,7 +308,7 @@ def decide(aid: int, decision: str, scope: str = "once") -> dict:
     if a["status"] != "pending":
         return a
     st = "approved" if decision == "approve" else "denied"
-    sc = "run" if scope == "run" and a["op"] == "serial_send" and st == "approved" else "once"
+    sc = "run" if scope == "run" and (a["op"] == "serial_send" or a["risk"] == "mcp") and st == "approved" else "once"
     db.ex("UPDATE approvals SET status=?, scope=?, decided=? WHERE id=? AND status='pending'", st, sc, time.time(), aid)
     return db.one("SELECT * FROM approvals WHERE id=?", aid)
 
