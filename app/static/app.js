@@ -1781,6 +1781,8 @@ async function renderTools() {
           el("span", { class: "grow dim small" }, x.engine ? el("span", { class: "engine", text: x.engine }) : "", x.summary),
           el("span", { class: "dim small", text: x.where })),
         r && el("div", { class: "small mono", text: (r.ok ? "" : "Problem: ") + (r.detail || "") + ` (${r.seconds}s)` }),
+        Object.entries(x.engine_help || {}).map(([name, purpose]) =>
+          el("div", { class: "small" }, el("strong", { class: "engine", text: name }), purpose)),
         el("div", { class: "small", text: x.description }),
         x.params.length ? el("div", { class: "dim small", text: "arguments: " + x.params.join(", ") }) : "");
     }));

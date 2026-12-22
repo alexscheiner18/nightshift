@@ -27,6 +27,13 @@ phone/PC ──► rebench (:8095)  ─────────────► O
 
 See [offline analysis examples](docs/offline-analysis.md) for ARM64 cross-compilation,
 Linux kernel conversion, unblob, full-system QEMU, Python libraries, memory dumps and CVE inventory.
+On the **Tools** page, expand `extract`, `python` or `run` to see what each additional engine
+does. The model uses the same three tool names and arguments as before.
+
+To check these calls on a private build, run `docker build -t rebench:offline-check .` and
+`bash bench/check_offline_calls.sh rebench:offline-check` from the repository root.
+The check uses two offline containers and disposable volumes. It exercises archive extraction,
+ARM64 compilation and execution, QEMU serial output, and Python add-on loading without Ollama.
 
 | Area | Tools |
 |---|---|
