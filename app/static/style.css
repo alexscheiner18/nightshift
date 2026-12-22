@@ -204,6 +204,10 @@ body.home main { max-width: 1320px; padding: 34px 28px 60px; }
 .starthint { margin: 10px 4px 0; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .filechip { display: inline-flex; gap: 10px; align-items: center; max-width: 100%; background: var(--panel2); border-radius: 8px; padding: 5px 10px; font: 13px var(--mono); }
+.filechip.hw { background: var(--tint); }
+.hwpick { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); max-height: 46vh; overflow: auto; font-size: 14px; }
+.hwpick .hwdev { align-items: flex-start; gap: 10px; padding: 9px 0; cursor: pointer; overflow-wrap: anywhere; }
+.hwpick .hwdev .grow > span { display: block; margin-top: 2px; } .hwpick .hwdev .mono { font-size: 11.5px; }
 .homecols { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 44px; margin-top: 36px; align-items: start; }
 .homecols h2, .projects h2 { font-size: 17px; margin: 0; }
 .homeside h2 { margin-bottom: 12px; }
@@ -397,7 +401,7 @@ button.link:hover { text-decoration: underline; }
   a.btn { display: inline-flex; align-items: center; }
   .prow { gap: 0; padding: 0; } .prow a { padding: 13px 4px; } .prow .tile { display: none; }
   body.home main { padding: 18px 12px 40px; } .hello { font-size: 25px; margin-bottom: 14px; }
-  .startbox input[type=text] { order: -1; flex-basis: 100%; } .startbox .row > button { flex: 1; }
+  .startbox input[type=text] { order: -1; flex-basis: 100%; } .startbox > .row > button { flex: 1; padding-inline: 8px; }
   .check { min-height: 44px; }
   .pick { min-width: 44px; margin-left: 0; }
   .pick input { width: 22px; height: 22px; }

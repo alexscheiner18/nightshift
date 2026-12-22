@@ -270,14 +270,36 @@ async function renderHome() {
     placeholder: "Name (or it names itself)" });
   const picker = el("input", { type: "file", multiple: true, hidden: true, onchange: () => { add(picker.files); picker.value = ""; } });
   const go = el("button", { onclick: start });
+  // hardware for the new project: nothing is ticked until you tick it, and it is saved before the first run starts
+  const hwPick = new Map();
+  const hwBox = el("div", { class: "hwpick", hidden: true });
+  const hwBtn = el("button", { class: "ghost", "aria-expanded": "false", onclick: async () => {
+    hwBox.hidden = !hwBox.hidden;
+    hwBtn.setAttribute("aria-expanded", String(!hwBox.hidden));
+    if (!hwBox.hidden) await drawHw();
+  } });
+  async function drawHw() {
+    hwBox.replaceChildren(el("p", { class: "dim small", text: "Looking for connected devices…" }));
+    let hw;
+    try { hw = await api("GET", "/api/hardware"); }
+    catch (e) { hwBox.replaceChildren(el("p", { class: "err small", text: e.message })); return; }
+    hwBox.replaceChildren(...(hw.configured
+      ? [el("div", { class: "row nowrap" }, el("p", { class: "dim small grow", text: "Tick what this project may use. Anything that changes a device still asks you first." }),
+          el("button", { class: "ghost small", text: "Look again", onclick: drawHw })), ...deviceGroups(hw, hwPick, draw)]
+      : [el("p", { class: "dim small" }, "No computer with hardware is connected yet. Set one up on the ", el("a", { href: "#/hardware", text: "Hardware" }), " page.")]));
+  }
   function add(list) { files.push(...list); msg.textContent = ""; draw(); q.focus({ preventScroll: true }); }
   function draw() {
-    chips.hidden = !files.length;
+    chips.hidden = !files.length && !hwPick.size;
+    hwBtn.textContent = "Hardware" + (hwPick.size ? ` (${hwPick.size})` : "");
     chips.replaceChildren(...files.map((f) => el("span", { class: "filechip" }, el("span", { class: "cut", text: f.name }),
       el("button", { class: "link", text: "×", title: "Leave this file out", "aria-label": `Leave out ${f.name}`,
-        onclick: () => { files = files.filter((x) => x !== f); draw(); } }))));
-    go.textContent = q.value.trim() ? "Start" : files.length ? "Add file" + (files.length > 1 ? "s" : "") : "Blank project";
-    go.classList.toggle("ghost", !q.value.trim() && !files.length);
+        onclick: () => { files = files.filter((x) => x !== f); draw(); } }))),
+      ...[...hwPick.values()].map((d) => el("span", { class: "filechip hw", title: d.id }, el("span", { class: "cut", text: d.label || d.id }),
+        el("button", { class: "link", text: "×", title: "Leave this device out", "aria-label": `Leave out ${d.label || d.id}`,
+          onclick: () => { hwPick.delete(d.id); draw(); if (!hwBox.hidden) drawHw(); } }))));
+    go.textContent = q.value.trim() ? "Start" : files.length || hwPick.size ? "Create project" : "Blank project";
+    go.classList.toggle("ghost", !q.value.trim() && !files.length && !hwPick.size);
     q.style.height = "auto"; q.style.height = Math.min(q.scrollHeight, 260) + "px";
   }
   async function start() {
@@ -292,6 +314,7 @@ async function renderHome() {
           name: name.value.trim() || (files.length ? nameFromFile(files[0].name) : nameFromText(text)) || "untitled",
           model: def ? def.name : null, num_ctx: mdl.default_ctx || 131072 });
       }
+      if (hwPick.size) await api("PUT", `/api/projects/${made.id}/hardware`, { devices: [...hwPick.values()] });
       while (files.length) {
         say(`Uploading ${files[0].name}…`);
         const fd = new FormData(); fd.append("file", files[0]);
@@ -308,7 +331,7 @@ async function renderHome() {
       e.preventDefault(); if (q.value.trim() || files.length) start(); } });
   name.addEventListener("keydown", (e) => { if (e.key === "Enter") start(); });
   const box = el("div", { class: "startbox" }, chips, q, msg,
-    el("div", { class: "row" }, el("button", { class: "ghost", text: "Add files", onclick: () => picker.click() }), name, go), picker);
+    el("div", { class: "row" }, el("button", { class: "ghost", text: "Add files", onclick: () => picker.click() }), hwBtn, name, go), hwBox, picker);
   const onDrag = (e) => {
     if (!e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return;
     e.preventDefault(); box.classList.toggle("over", e.type === "dragover");
@@ -1290,6 +1313,36 @@ function approvalEl(s) {
   return box;
 }
 
+// Devices to tick, grouped by computer. "allowed" (id -> device) is changed in place.
+function deviceGroups(hw, allowed, onChange) {
+  const devs = new Map((hw.devices || []).map((d) => [d.id, d]));
+  for (const [id, d] of allowed) if (!devs.has(id)) devs.set(id, { ...d, missing: true });
+  const row = (d) => {
+    const cb = el("input", { type: "checkbox", checked: allowed.has(d.id), onchange: () => {
+      if (cb.checked) allowed.set(d.id, { id: d.id, label: d.label, kind: d.kind }); else allowed.delete(d.id);
+      onChange(); } });
+    const path = d.id.slice(d.id.indexOf("/") + 1);
+    const state = [d.missing && "not connected", d.protected && (d.kind === "block" ? "in use: health only" : "protected")].filter(Boolean).join(", ");
+    return el("label", { class: "hwdev" }, cb, el("span", { class: "grow" }, d.label || path,
+      d.label && el("span", { class: "mono dim", text: path.endsWith(d.label) ? path.split(":")[0] : path }),
+      state && el("span", { class: "small " + (d.missing ? "err" : "dim"), title: d.why_protected || "", text: state })));
+  };
+  const machine = (d) => d.id.split("/")[0];
+  const info = new Map(hw.bridges.map((b) => [b.name, b]));
+  return [...new Set([...info.keys(), ...[...devs.values()].map(machine)])].map((m) => {
+    const b = info.get(m), test = !!(b && b.health && b.health.test_mode);
+    const mine = [...devs.values()].filter((d) => machine(d) === m);
+    mine.sort((x, y) => allowed.has(y.id) - allowed.has(x.id) || !!x.protected - !!y.protected);
+    const limited = (d) => d.protected && !allowed.has(d.id), own = mine.filter(limited);
+    const rows = mine.length ? mine.filter((d) => !limited(d)).map(row) : [el("p", { class: "dim small", text: "No devices found." })];
+    if (own.length) rows.push(el("details", {}, el("summary", { class: "dim small", text: `Built into this computer, limited use (${own.length})` }), own.map(row)));
+    if (test && !mine.some((d) => allowed.has(d.id))) return { test, node: el("details", { class: "hwgroup" },
+      el("summary", { class: "dim small", text: `${m}: pretend devices for testing (${mine.length})` }), rows) };
+    return { test, node: el("div", { class: "hwgroup" }, el("h3", {}, el("span", { class: "sdot " + (b && !b.error ? "ok" : "bad") }),
+      m + (test ? " (pretend devices for testing)" : ""), !b || b.error ? el("span", { class: "small err", text: "offline" }) : ""), rows) };
+  }).sort((x, y) => x.test - y.test).map((g) => g.node);
+}
+
 async function drawHardwareCard(card, pid, onCount) {
   let hw, al;
   try { [hw, al] = await Promise.all([api("GET", "/api/hardware"), api("GET", `/api/projects/${pid}/hardware`)]); }
@@ -1300,8 +1353,6 @@ async function drawHardwareCard(card, pid, onCount) {
   const title = el("h2");
   function drawCount() { title.textContent = `Hardware (${allowed.size} enabled)`; onCount(allowed.size); }
   drawCount();
-  const devs = new Map((hw.devices || []).map((d) => [d.id, d]));
-  for (const [id, d] of allowed) if (!devs.has(id)) devs.set(id, { ...d, missing: true });
   const note = el("span", { class: "dim small" });
   const sw = el("input", { type: "checkbox", checked: !!al.auto_approve, onchange: async () => {
     if (sw.checked && !confirm("Let this project's runs change hardware WITHOUT asking you?\n\n" +
@@ -1325,34 +1376,10 @@ async function drawHardwareCard(card, pid, onCount) {
       note.textContent = `saved · ${allowed.size} enabled`; drawCount();
     } catch (e) { note.textContent = e.message; }
   }
-  const row = (d) => {
-    const cb = el("input", { type: "checkbox", checked: allowed.has(d.id), onchange: () => {
-      if (cb.checked) allowed.set(d.id, { id: d.id, label: d.label, kind: d.kind }); else allowed.delete(d.id);
-      save(); } });
-    const path = d.id.slice(d.id.indexOf("/") + 1);
-    const state = [d.missing && "not connected", d.protected && (d.kind === "block" ? "in use: health only" : "protected")].filter(Boolean).join(", ");
-    return el("label", { class: "hwdev" }, cb, el("span", { class: "grow" }, d.label || path,
-      d.label && el("span", { class: "mono dim", text: path.endsWith(d.label) ? path.split(":")[0] : path }),
-      state && el("span", { class: "small " + (d.missing ? "err" : "dim"), title: d.why_protected || "", text: state })));
-  };
-  const machine = (d) => d.id.split("/")[0];
-  const info = new Map(hw.bridges.map((b) => [b.name, b]));
-  const groups = [...new Set([...info.keys(), ...[...devs.values()].map(machine)])].map((m) => {
-    const b = info.get(m), test = !!(b && b.health && b.health.test_mode);
-    const mine = [...devs.values()].filter((d) => machine(d) === m);
-    mine.sort((x, y) => allowed.has(y.id) - allowed.has(x.id) || !!x.protected - !!y.protected);
-    const limited = (d) => d.protected && !allowed.has(d.id), own = mine.filter(limited);
-    const rows = mine.length ? mine.filter((d) => !limited(d)).map(row) : [el("p", { class: "dim small", text: "No devices found." })];
-    if (own.length) rows.push(el("details", {}, el("summary", { class: "dim small", text: `Built into this computer, limited use (${own.length})` }), own.map(row)));
-    if (test && !mine.some((d) => allowed.has(d.id))) return { test, node: el("details", { class: "hwgroup" },
-      el("summary", { class: "dim small", text: `${m}: pretend devices for testing (${mine.length})` }), rows) };
-    return { test, node: el("div", { class: "hwgroup" }, el("h3", {}, el("span", { class: "sdot " + (b && !b.error ? "ok" : "bad") }),
-      m + (test ? " (pretend devices for testing)" : ""), !b || b.error ? el("span", { class: "small err", text: "offline" }) : ""), rows) };
-  }).sort((x, y) => x.test - y.test).map((g) => g.node);
   card.replaceChildren(title,
     el("p", { class: "dim small", text: "Tick the devices this project's runs may use. Reading is automatic; " +
       "anything that changes or disturbs a device asks you first." }),
-    ...groups,
+    ...deviceGroups(hw, allowed, save),
     swRow,
     el("div", { class: "row" }, note));
 }
