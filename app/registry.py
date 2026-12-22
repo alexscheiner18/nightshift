@@ -126,7 +126,7 @@ def _pyinst(p: Path) -> bool:
 
 PROMPT_HINTS = [
     (r"\b(build|make|create|write)\b.*\b(tool|html|page|decoder|script|parser)\b|\bhtml\b", "build"),
-    (r"firmware|router|squashfs|flash dump|bootloader|u-?boot|\.bin\b|stm32|nrf5|rp2040|esp32|microcontroller|mcu\b|"
+    (r"firmware|vmlinu[xz]|kernel|unblob|qemu|initrd|router|squashfs|flash dump|bootloader|u-?boot|\.bin\b|stm32|nrf5|rp2040|esp32|microcontroller|mcu\b|"
      r"register|peripheral|cortex-m", "firmware"),
     (r"pcap|packet|network capture|wireshark|dns|traffic", "captures"),
     (r"logic|uart|i2c|spi|serial|baud|debug header|sigrok", "captures"),

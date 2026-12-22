@@ -126,6 +126,31 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw
 RUN /venv/bin/playwright install --with-deps --only-shell chromium && chmod -R a+rX /opt/pw \
  && rm -rf /var/lib/apt/lists/*
 
+# Keep this late so changes do not invalidate the Ghidra and browser layers.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+      build-essential python3-dev flex bison bc libssl-dev libelf-dev \
+      qemu-system-arm qemu-system-mips qemu-system-x86 seabios \
+      android-sdk-libsparse-utils e2fsprogs unar lziprecover libhyperscan-dev \
+      liblzo2-dev zlib1g-dev libmagic1t64 libarchive-dev gpg \
+ && rm -rf /var/lib/apt/lists/*
+RUN /venv/bin/pip install --no-cache-dir numpy==2.5.5 scipy==1.18.1 Pillow==13.0.0 scapy==2.8.0 cantools==46.0.0 \
+ && /venv/bin/python -I -c "import numpy, scipy.signal, PIL.Image, scapy.all, cantools"
+# Isolate CLI dependencies from the app and its Python scripts.
+RUN /usr/bin/python3 -m venv /opt/firmware \
+ && /opt/firmware/bin/pip install --no-cache-dir 'setuptools<82' unblob==26.11.26 vmlinux-to-elf==1.4.0 \
+ && /opt/firmware/bin/unblob --help >/dev/null \
+ && /opt/firmware/bin/vmlinux-to-elf --help >/dev/null
+RUN /usr/bin/python3 -m venv /opt/inventory \
+ && /opt/inventory/bin/pip install --no-cache-dir 'setuptools>=70,<82' volatility3==2.28.2 cve-bin-tool==3.4 \
+ && /opt/inventory/bin/vol --offline --help >/dev/null \
+ && /opt/inventory/bin/cve-bin-tool --version
+RUN printf 'int main(void){return 0;}\n' | aarch64-linux-gnu-gcc -static -x c - -o /tmp/arm-check \
+ && qemu-aarch64 /tmp/arm-check && rm /tmp/arm-check \
+ && qemu-system-aarch64 --version && qemu-system-arm --version && qemu-system-x86_64 --version \
+ && qemu-system-mips --version && qemu-system-mipsel --version
+
 RUN useradd -u 10001 -m app && mkdir -p /data /jobs /secrets && chown app:app /data /jobs /secrets && chmod 700 /secrets
 COPY ghidra_scripts /opt/rebench/ghidra_scripts
 COPY app /app

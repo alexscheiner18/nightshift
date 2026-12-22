@@ -25,12 +25,15 @@ phone/PC ──► rebench (:8095)  ─────────────► O
 
 ### Tools the model can use
 
+See [offline analysis examples](docs/offline-analysis.md) for ARM64 cross-compilation,
+Linux kernel conversion, unblob, full-system QEMU, Python libraries, memory dumps and CVE inventory.
+
 | Area | Tools |
 |---|---|
 | Orient | `list_files`, `file_info` (type, arch, protections, libraries, UPX detection) |
 | Bytes | `strings` (ascii/utf-16, grep, paging), `hexdump`, `search` (text/hex/regex across all files), `entropy` (finds packed/encrypted regions), `find_crypto` (AES/SHA/MD5/CRC32/TEA/Blowfish/ChaCha/DES constants, Base64, PEM/DER) |
 | Code | `decompile` (Ghidra 12.2 headless, cached per file; finds `main` in stripped binaries via the entry point on x86 and ARM, recovers functions analysis missed, decompiles any code address on demand; each function ends with the bytes of the globals it uses), `read_symbol`, `r2` (radare2 with a read/analysis allowlist; arch/bits/base for raw firmware), `diff` (radiff2: bytes or changed functions), `yara` |
-| Firmware | `binwalk_scan`, `extract` (auto: 7z archives, SquashFS, UBI, JFFS2, UPX, APK via apktool, device trees, uImage, recursive binwalk) |
+| Firmware | `binwalk_scan`, `extract` (auto: 7z archives, SquashFS, UBI, JFFS2, UPX, APK via apktool, device trees, uImage, recursive binwalk). Explicit methods include `unblob` and `vmlinux-to-elf`. |
 | Captures | `pcap` (tshark: summary, conversations, filters, fields, stream follow), `sigrok` (UART/I2C/SPI/CAN/100+ decoders; raw dumps read directly; `uart_auto` detects the baud rate and returns the text) |
 | Compute + run | `python` (exact byte math; capstone, unicorn, pycryptodome, pyelftools, lief; files in `out/` are saved), `run` (execute ELF natively or under QEMU for ARM/MIPS/PPC/RISC-V, optional syscall trace), `gdb` (batch, x86-64; `$base` = PIE load address, so breakpoints survive ASLR) |
 | Report | `record_finding` (must cite real tool-result steps; can replace an earlier finding), `get_output` |

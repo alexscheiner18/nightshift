@@ -1556,6 +1556,32 @@ def t_extract(pid, a, out, work):
     elif method == "lz4":
         rc, o, e = run(["lz4", "-d", "-f", str(p), str(dest / (p.stem or "out"))], timeout=300, allow_fail=True)
         log.append((o + e)[-1500:])
+    elif method in ("unblob", "vmlinux-to-elf"):
+        if not p.is_file():
+            raise ToolError("expected a regular input file")
+        scratch = work / "result"
+        scratch.mkdir()
+        if method == "unblob":
+            cmd = ["/opt/firmware/bin/unblob", "-p", "1", "-d", "3", "-e", str(scratch), str(p)]
+        else:
+            kernel = scratch / "vmlinux.elf"
+            cmd = ["/opt/firmware/bin/vmlinux-to-elf", str(p), str(kernel)]
+        rc, o, e = run(cmd, timeout=900, cwd=work, env=dict(os.environ, HOME=str(work)), allow_fail=True)
+        if rc:
+            raise ToolError(f"{method} exited {rc}: {(o + e)[-2400:]}")
+        if method == "vmlinux-to-elf":
+            if not kernel.is_file() or kernel.is_symlink():
+                raise ToolError("no ELF produced; the kernel may lack kallsyms")
+            with kernel.open("rb") as f:
+                if f.read(4) != b"\x7fELF":
+                    raise ToolError("invalid ELF output")
+        # Publish only regular files. Never copy links or device nodes into the shared job output.
+        for item in scratch.rglob("*"):
+            if not item.is_symlink() and item.is_file():
+                target = dest / method / item.relative_to(scratch)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                item.replace(target)
+        log.append((o + e)[-1500:])
     elif method == "binwalk":
         rc, o, e = run(["binwalk", "-e", "-M", "-d", "3", "-C", str(dest), str(p)], timeout=900, allow_fail=True)
         log.append(o[-3000:])
@@ -1903,7 +1929,8 @@ def t_python(pid, a, out, work):
         raise ToolError("code is required")
     (work / "out").mkdir(exist_ok=True)
     (work / "main.py").write_text(code)
-    env = {"PATH": "/venv/bin:/usr/bin:/bin", "PROJECT": str(proj(pid)), "HOME": str(work),
+    env = {"PATH": "/venv/bin:/usr/bin:/bin:/opt/inventory/bin", "PROJECT": str(proj(pid)), "HOME": str(work),
+           "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
            "PYTHONIOENCODING": "utf-8"}
     t = clamp(a.get("timeout"), 1, 300, 60)
     rc, o, e = run(["/venv/bin/python", "-I", "main.py"], timeout=t, cwd=str(work), env=env,
@@ -2188,7 +2215,60 @@ def _run_wine(pid, p: Path, a: dict, work: Path) -> str:
     return "\n".join(res)
 
 
+BOOT_TARGETS = {
+    "aarch64": ("virt", "cortex-a57", "ttyAMA0"),
+    "arm": ("virt", "cortex-a15", "ttyAMA0"),
+    "mips": ("malta", "24Kf", "ttyS0"),
+    "mipsel": ("malta", "24Kf", "ttyS0"),
+    "x86_64": ("pc", "qemu64", "ttyS0"),
+}
+
+
+def _boot_kernel(pid, a, work):
+    arch = a["system"]
+    if arch not in BOOT_TARGETS:
+        raise ToolError("system must be one of " + ", ".join(BOOT_TARGETS))
+    if any(a.get(k) for k in ("args", "stdin", "sysroot", "trace")):
+        raise ToolError("system boot accepts append for the kernel command line, no program arguments")
+    machine, cpu, console = BOOT_TARGETS[arch]
+    cmd = [f"qemu-system-{arch}", "-machine", machine, "-cpu", cpu, "-accel", "tcg",
+           "-m", "512", "-smp", "1", "-nodefaults", "-display", "none", "-monitor", "none",
+           "-serial", "stdio", "-nic", "none", "-no-reboot"]
+    for key, option in (("path", "-kernel"), ("initrd", "-initrd"), ("disk", "-drive")):
+        if key != "path" and not a.get(key):
+            continue
+        source = resolve(pid, a[key])
+        if not source.is_file():
+            raise ToolError(f"{key} must be a regular project file")
+        # Keep user filenames out of QEMU's comma-separated option syntax.
+        (work / key).symlink_to(source)
+        cmd.extend([option, key if key != "disk" else "file=disk,format=raw,if=virtio,readonly=on"])
+    cmd.extend(["-append", a.get("append") or f"console={console} panic=1"])
+    timeout = clamp(a.get("timeout"), 1, 90, 30)
+
+    def limit_log():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4 << 20, 4 << 20))
+
+    with (work / "console.log").open("w+b") as log:
+        try:
+            result = subprocess.run(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=timeout, preexec_fn=limit_log)
+            if result.returncode:
+                log.seek(max(0, log.tell() - 4000))
+                raise ToolError(f"QEMU exit {result.returncode}\n" + log.read().decode("utf-8", "replace"))
+            status = "exit 0"
+        except subprocess.TimeoutExpired:
+            status = f"stopped at {timeout}s limit"
+        log.seek(max(0, log.tell() - 64000))
+        serial = log.read().decode("utf-8", "replace")
+    return f"QEMU {arch} {machine}: {status}. Check serial output for boot progress.\n{serial}"
+
+
 def t_run(pid, a, out, work):
+    if a.get("system"):
+        return _boot_kernel(pid, a, work)
+    if any(a.get(k) for k in ("append", "initrd", "disk")):
+        raise ToolError("boot options require system")
     p = resolve(pid, a["path"])
     ft = filetype(p)
     managed = None
@@ -2933,12 +3013,16 @@ SELFTEST = {
     "extract": [["7z", "i"], ["sh", "-c", "d=$(mktemp -d); mksquashfs /etc/hostname $d/t.sqfs -noappend -quiet >/dev/null && unsquashfs -l $d/t.sqfs > $d/l && grep -q hostname $d/l; r=$?; rm -rf $d; [ $r = 0 ] && echo squashfs round-trip ok; exit $r"], ["apktool", "--version"], ["lz4", "-V"],
                 [_PY, "-c", "import pefile"], ["/venv/bin/pyinstxtractor-ng", "--help"],
                 ["/opt/uefi/UEFIExtract", "--version"], ["iasl", "-v"],
-                ["dumpimage", "-V"], [_PY, "-c", "import ubireader, jefferson"]],
+                ["dumpimage", "-V"], [_PY, "-c", "import ubireader, jefferson"],
+                ["/opt/firmware/bin/unblob", "--help"], ["/opt/firmware/bin/vmlinux-to-elf", "--help"]],
     "pcap": [["tshark", "-v"], ["capinfos", "-v"]],
     "sigrok": [["sigrok-cli", "-V"]],
-    "python": [[_PY, "-I", "-c", "import capstone, unicorn, Crypto, elftools, lief, z3"]],
+    "python": [[_PY, "-I", "-c", "import capstone, unicorn, Crypto, elftools, lief, z3"],
+               [_PY, "-I", "-c", "import numpy, scipy.signal, PIL.Image, scapy.all, cantools"],
+               ["aarch64-linux-gnu-gcc", "--version"], ["aarch64-linux-gnu-g++", "--version"],
+               ["/opt/inventory/bin/vol", "--offline", "--help"], ["/opt/inventory/bin/cve-bin-tool", "--version"]],
     "run": [["/bin/true"], ["strace", "-V"], ["qemu-arm", "--version"], ["qemu-mipsel", "--version"],
-            ["wine64", "--version"]],
+            ["wine64", "--version"], *[[f"qemu-system-{arch}", "--version"] for arch in BOOT_TARGETS]],
     "gdb": [["gdb-multiarch", "-q", "-batch", "-ex", "show version"], ["qemu-aarch64", "--version"]],
     "capa": [[str(Path("/opt/flare/capa/capa")), "--version"]],
     "floss": [[str(Path("/opt/flare/floss/floss")), "--version"]],

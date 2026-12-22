@@ -94,10 +94,12 @@ SCHEMAS = [
         "(.pyc files), Electron .asar archives, Windows PE resources and overlay (method resources; installers "
         "go to 7z), UEFI/BIOS firmware images (UEFIExtract: volumes, files, PE modules + structure report), ACPI "
         "tables (.aml/.dat or acpidump output, decompiled to .dsl with iasl); anything else "
-        "goes to recursive binwalk extraction. Then call list_files.",
+        "goes to recursive binwalk extraction. Explicit alternatives: unblob for nested firmware, "
+        "vmlinux-to-elf for Linux kernel images with kallsyms. Then call list_files.",
         {"path": P, "method": {"type": "string", "enum": ["auto", "binwalk", "7z", "unsquashfs", "ubi", "jffs2",
                                                           "upx", "apktool", "dtc", "uimage", "lz4",
-                                                          "pyinstaller", "asar", "resources", "uefi", "acpi"]}},
+                                                          "pyinstaller", "asar", "resources", "uefi", "acpi",
+                                                          "unblob", "vmlinux-to-elf"]}},
         ["path"]),
     # ---- captures
     _fn("pcap", "Analyze a network capture with tshark. mode: summary (capture info + protocol hierarchy), "
@@ -125,16 +127,24 @@ SCHEMAS = [
     _fn("python", "Run a Python 3 script for exact computation: decoding/decrypting bytes, XOR, checksums, "
         "struct unpacking, emulating snippets. ALWAYS use this instead of doing byte math in your head. "
         "Project files are readable under os.environ['PROJECT']. Libraries: capstone, unicorn, pycryptodome "
-        "(Crypto), pyelftools, lief, z3 (z3-solver: constraint solving, e.g. inverting a key check). Files written to ./out/ are saved to the project. Print your results.",
+        "(Crypto), pyelftools, lief, z3 (constraint solving), numpy, scipy, Pillow (PIL), scapy, cantools (CAN/DBC). "
+        "Via subprocess: aarch64-linux-gnu-gcc/g++ (-static for standalone programs), vol --offline (Volatility 3, "
+        "supply matching symbols), cve-bin-tool --offline for defensive inventory with a trusted database imported "
+        "in the same job. Files written to ./out/ are saved to the project. Print your results.",
         {"code": S, "timeout": I}, ["code"]),
     _fn("run", "Execute a program in an isolated sandbox (no network) and capture stdout/stderr/exit code: ELF binaries, "
         ".NET assemblies (.dll/.exe, run with dotnet), .jar files, and Windows PE programs (.exe, under Wine: "
         "console programs; trace=true shows DLL loads, file and registry access). "
         "Non-x86-64 binaries (ARM, MIPS, PPC, RISC-V...) run under QEMU; give sysroot (an extracted firmware "
         "root folder) for dynamically linked ones. trace=true logs syscalls. Use it to verify conclusions, "
-        "e.g. try a recovered password.",
+        "e.g. try a recovered password. For full-system Linux boot set system and path to a matching kernel "
+        "(ARM virt, MIPS Malta or x86 PC), optional initrd, read-only raw virtio disk and append (kernel command line, "
+        "include console=ttyAMA0 for ARM or console=ttyS0 otherwise). Serial log only, 512 MiB, max 90s. "
+        "Omit args, stdin, sysroot and trace for system boot.",
         {"path": P, "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "sysroot": S,
-         "trace": {"type": "boolean"}, "timeout": I}, ["path"]),
+         "trace": {"type": "boolean"}, "timeout": I,
+         "system": {"type": "string", "enum": ["arm", "aarch64", "mips", "mipsel", "x86_64"]},
+         "initrd": P, "disk": P, "append": S}, ["path"]),
     _fn("gdb", "Debug an ELF binary with gdb in batch mode (sandboxed): x86-64 natively; ARM, AArch64, MIPS, "
         "RISC-V, PowerPC and others under qemu's gdb stub (the program is already stopped at its first "
         "instruction, 'run' continues it; a dynamically linked firmware binary needs sysroot=<its extracted root "
