@@ -407,7 +407,7 @@ button.link:hover { text-decoration: underline; }
   .log { order: 2; padding: 16px 14px 8px; } .panels { order: 2; padding: 12px 14px 24px; }
   .compose { order: 3; padding: 4px 10px max(10px, env(safe-area-inset-bottom)); }
   .work[data-tab=chat] .panels, .work:not([data-tab=chat]) .log, .work:not([data-tab=chat]) .compose { display: none; }
-  a.ghostbtn, .chead .tile { display: none; }
+  a.ghostbtn, .chead .tile, .pcword { display: none; } .chead { gap: 8px; }
   .titlebox input { flex: 1 0 100%; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }

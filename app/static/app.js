@@ -790,6 +790,7 @@ async function renderProject(pid, runId, tab) {
   const ctxSel = el("select", { "aria-label": "Context size", onchange: async () => {
     await api("PATCH", `/api/projects/${pid}`, { num_ctx: +ctxSel.value }); } },
     mdl.ctx_choices.map((c) => el("option", { value: c, selected: c === p.num_ctx, text: kctx(c) + " context" })));
+  const lockPill = el("span", { class: "pill", hidden: !p.sandbox_locked, title: "Tools see only this project's files (Settings)" }, "Locked", el("span", { class: "pcword", text: " down" }));
   const settings = el("details", { class: "settings" }, setLabel, el("div", { class: "setpanel" },
     el("div", { class: "row" }, modelSel, ctxSel,
       el("label", { class: "dim small", title: "How many model layers to put on the GPUs. Blank = let Ollama decide. Higher is faster until the cards run out of memory." },
@@ -805,14 +806,22 @@ async function renderProject(pid, runId, tab) {
       el("input", { type: "checkbox", checked: p.web_enabled !== 0, onchange: async (e) => {
         try { await api("PUT", `/api/projects/${pid}/web`, { enabled: e.target.checked }); }
         catch (err) { e.target.checked = !e.target.checked; alert(err.message); } } }),
-      el("span", { class: "grow", text: "Web lookup (search and read datasheets, manuals, docs; read-only)" })), projectMcp(pid),
+      el("span", { class: "grow", text: "Web lookup (search and read datasheets, manuals, docs; read-only)" })),
+    el("label", { class: "row small", style: "margin-top:8px",
+      title: "Off: the tools can read every project's files. On: they can open only this project's files, and every " +
+        "tool call starts clean. Takes effect from the next tool call." },
+      el("input", { type: "checkbox", checked: !!p.sandbox_locked, onchange: async (e) => {
+        try { lockPill.hidden = !(await api("PUT", `/api/projects/${pid}/lockdown`, { enabled: e.target.checked })).enabled; }
+        catch (err) { e.target.checked = !e.target.checked; alert(err.message); } } }),
+      el("span", { class: "grow" }, "Lock down the sandbox ", el("span", { class: "dim",
+        text: "(for files you don't trust: tools see only this project; some are slower)" }))), projectMcp(pid),
     el("p", { class: "dim small", text: "Context is a ceiling: it costs nothing until a run fills it. 128K is the tested default; 256K only helps very long sessions." })));
   const title = projectTitle(p, () => rail.load());
   async function autoName(name) {
     if (!name || !unnamed(p.name)) return;
     try { p.name = (await api("PATCH", `/api/projects/${pid}`, { name })).name; title.show(); rail.load(); } catch {}
   }
-  const head = el("div", { class: "chead" }, el("span", { class: "tile" }, icon(iconFor(p))), title.box,
+  const head = el("div", { class: "chead" }, el("span", { class: "tile" }, icon(iconFor(p))), title.box, lockPill,
     isApp ? el("span", { class: "pill", text: PLATFORM_NAMES[p.platform] || p.platform })
       : el("a", { class: "ghostbtn", href: `/api/projects/${pid}/report.md`, text: "Export report" }),
     settings);

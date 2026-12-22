@@ -376,6 +376,7 @@ def delete_project(pid: int):
     db.ex("DELETE FROM runs WHERE project_id=?", pid)
     db.ex("DELETE FROM projects WHERE id=?", pid)
     shutil.rmtree(db.project_dir(pid), ignore_errors=True)
+    sandbox.forget(pid)
     return {"ok": True}
 
 # ---------------------------------------------------------------- files
@@ -680,6 +681,21 @@ def web_set(pid: int, body: WebSwitch):
     project_or_404(pid)
     web.set_enabled(pid, body.enabled)
     return web_get(pid)
+
+
+@app.get("/api/projects/{pid}/lockdown")
+def lockdown_get(pid: int):
+    project_or_404(pid)
+    return {"enabled": sandbox.locked(pid)}
+
+
+@app.put("/api/projects/{pid}/lockdown")
+def lockdown_set(pid: int, body: WebSwitch):
+    project_or_404(pid)
+    sandbox.set_locked(pid, body.enabled)
+    if not body.enabled and not db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
+        sandbox.forget(pid)
+    return lockdown_get(pid)
 
 
 # ---------------------------------------------------------------- MCP servers

@@ -20,7 +20,8 @@ from pathlib import Path
 import r2pipe
 
 DATA = Path("/data/projects")
-GHIDRA_CACHE = Path("/jobs/ghidra/cache")
+STATE = Path(os.environ.get("REBENCH_STATE", "/jobs"))   # a locked project has its own (lockdown.py)
+GHIDRA_CACHE = STATE / "ghidra/cache"
 GHIDRA_HOME = Path("/opt/ghidra")
 GHIDRA_SCRIPTS = "/opt/rebench/ghidra_scripts"
 
@@ -503,6 +504,16 @@ class R2Pool:
             raise ToolError(f"radare2 timed out after {timeout}s; session reset")
 
 
+    def close(self):
+        with self.lock:
+            for r in self.sessions.values():
+                try:
+                    r.process.kill()
+                    r.process.wait(5)
+                except Exception:
+                    pass
+            self.sessions.clear()
+
     def raw(self, path: Path, fn, arch=None, bits=None, base=None, timeout=180):
         """Run fn(r2) against the cached session (internal use, no command allowlist)."""
         def work():
@@ -690,7 +701,7 @@ def t_decompile(pid, a, out, work):
     GHIDRA_CACHE.mkdir(parents=True, exist_ok=True)
     dump = GHIDRA_CACHE / f"{key}.c"
     note = pre
-    gproj = Path("/jobs/ghidra/projects") / key  # kept, so decompiling an address later skips analysis
+    gproj = STATE / "ghidra/projects" / key  # kept, so decompiling an address later skips analysis
     if not dump.exists():
         shutil.rmtree(gproj, ignore_errors=True)
         gproj.mkdir(parents=True)
@@ -785,7 +796,7 @@ def _gkey(p: Path, a: dict) -> tuple[str, Path]:
         proc = base = None
     script = (Path(GHIDRA_SCRIPTS) / "DecompileDump.java").read_bytes()
     key = hashlib.sha256(f"{sha256(p)}|{proc}|{base}|".encode() + script).hexdigest()[:24]
-    return key, Path("/jobs/ghidra/projects") / key
+    return key, STATE / "ghidra/projects" / key
 
 
 def t_xrefs(pid, a, out, work):
@@ -857,7 +868,7 @@ def t_annotate(pid, a, out, work):
 
 
 SVD_DIR = Path("/opt/svd")
-SVD_CACHE = Path("/jobs/svd")
+SVD_CACHE = STATE / "svd"
 CORTEX_M_CORE = [  # always-present Arm Cortex-M system peripherals (often missing from vendor SVDs)
     {"name": "SysTick", "base": 0xE000E010, "size": 0x10, "desc": "Cortex-M system timer",
      "regs": [["CTRL", 0, 32, "control/status", []], ["LOAD", 4, 32, "reload value", []], ["VAL", 8, 32, "current value", []],
@@ -2267,13 +2278,13 @@ def t_app_gui(pid, a, out, work):
     return "\n".join(parts)
 
 
-WINE_PREFIX = Path("/jobs/wine/prefix-v1")
+WINE_PREFIX = STATE / "wine/prefix-v1"
 WINESERVER = "/usr/lib/x86_64-linux-gnu/wine/wineserver"
 WINE_REGS = ("system.reg", "user.reg", "userdef.reg")
 
 
 def _wine_env(work: Path, trace: bool) -> dict:
-    return {"PATH": "/usr/bin:/bin", "HOME": "/jobs/home", "WINEPREFIX": str(WINE_PREFIX),
+    return {"PATH": "/usr/bin:/bin", "HOME": str(STATE / "home"), "WINEPREFIX": str(WINE_PREFIX),
             "WINEDEBUG": "+loaddll,+process,+file,+reg" if trace else "-all",
             "WINEDLLOVERRIDES": "mscoree,mshtml=;winedbg.exe=d", "XDG_RUNTIME_DIR": str(work),
             "WINEARCH": "win64"}
@@ -2283,7 +2294,7 @@ def _run_wine(pid, p: Path, a: dict, work: Path) -> str:
     """Windows PE under Wine: one shared prefix (created on first use); its registry is restored after
     every run so programs cannot leave changes behind; leftover Wine processes are killed."""
     import fcntl
-    (Path("/jobs/home")).mkdir(parents=True, exist_ok=True)
+    (STATE / "home").mkdir(parents=True, exist_ok=True)
     WINE_PREFIX.parent.mkdir(parents=True, exist_ok=True)
     trace = bool(a.get("trace"))
     env = _wine_env(work, trace)
@@ -2570,7 +2581,7 @@ def _gdb_qemu(pid, p: Path, ft: str, a: dict, work: Path) -> str:
 
 # ---------------------------------------------------------------- managed code: Java/Android, .NET
 
-MANAGED_CACHE = Path("/jobs/managed")
+MANAGED_CACHE = STATE / "managed"
 # Library packages hidden from the class list (still searchable and readable).
 LIB_PREFIXES = ("android/", "androidx/", "kotlin/", "kotlinx/", "com/google/", "java/", "javax/",
                 "org/intellij/", "org/jetbrains/", "okhttp3/", "okio/", "retrofit2/", "dagger/",
@@ -2815,7 +2826,7 @@ def t_decompile_managed(pid, a, out, work):
 # ---------------------------------------------------------------- FLARE: capa, FLOSS, GoReSym, demangle
 
 FLARE = Path("/opt/flare")
-FLARE_CACHE = Path("/jobs/flare")
+FLARE_CACHE = STATE / "flare"
 
 
 def _flare_env(work):

@@ -22,6 +22,12 @@ phone/PC ──► rebench (:8095)  ─────────────► O
 - **Our own agent loop** (`app/agent.py`). It talks straight to Ollama's tool-calling API, with no agent framework in between.
 - **Every RE tool runs in the sandbox container** (`app/runner.py`, `app/tools_impl.py`). Even if a
   malicious sample exploits a parser or gets executed, it has no network and can't modify your files.
+- **Lockdown is a switch per project** (Settings, off by default; `app/lockdown.py`). Normally a sample that gets
+  executed can read the whole data volume: other projects and the database. With lockdown on, the kernel (Landlock)
+  limits every tool call to that project's files, and other processes and `/tmp` are cleared before and after it.
+  If that can't be applied, the tool refuses to run. Turn it on before the first run of an untrusted file. It covers
+  the sandbox only: Memory, web lookup and MCP servers have their own switches or rules. It needs a kernel with
+  Landlock ABI 6 (Linux 6.12 or newer). Check: `bench/check_lockdown.py`.
 
 ### Tools the model can use
 
@@ -125,6 +131,7 @@ app/agent.py       agent loop, Ollama client, pre-flight memory check
 app/tools.py       tool schemas the model sees + dispatch
 app/sandbox.py     app-side job client for the sandbox
 app/runner.py      sandbox entry point (job loop)
+app/lockdown.py    limits one project's tool calls to its own files
 app/addons.py      tools the user adds on the Tools page
 app/mcp_client.py  MCP servers: connection, safety rules, approvals
 app/tools_impl.py  tool implementations (run only in the sandbox)

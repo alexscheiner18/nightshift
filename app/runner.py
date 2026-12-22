@@ -1,15 +1,18 @@
 """Entry point of the rebench-sandbox container: executes tool jobs from /jobs/q.
 
 This container has no network, a read-only root filesystem and read-only project files.
-Jobs run one at a time; radare2 sessions persist between jobs."""
+Jobs run one at a time; radare2 sessions persist between jobs. Jobs of a project the user locked down
+run in a separate, restricted process (lockdown.py)."""
 import json
 import os
 import shutil
+import signal
 import threading
 import time
 import traceback
 from pathlib import Path
 
+import lockdown
 import tools_impl
 
 JOBS = Path("/jobs/q")
@@ -20,6 +23,33 @@ def heartbeat():
     while True:
         HEARTBEAT.write_text(str(time.time()))
         time.sleep(5)
+
+
+def execute(job: dict, out: Path, work: Path) -> dict:
+    try:
+        fn = tools_impl.IMPL[job["tool"]]
+        return {"ok": True, "output": fn(int(job["pid"]), job.get("args") or {}, out, work)}
+    except KeyError as e:
+        return {"ok": False, "error": f"missing argument or unknown tool: {e}"}
+    except tools_impl.ToolError as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}\n{traceback.format_exc()[-1500:]}"}
+
+
+def write_result(d: Path, res: dict):
+    """The tool could write in this folder, so clear anything it left in the way and never write through a link."""
+    if d.exists():
+        os.chmod(d, 0o700)
+    tmp, final = d / "result.json.tmp", d / "result.json"
+    for x in (tmp, final):
+        if x.is_dir() and not x.is_symlink():
+            shutil.rmtree(x, ignore_errors=True)
+        else:
+            x.unlink(missing_ok=True)
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
+        f.write(json.dumps(res))
+    os.replace(tmp, final)
 
 
 def handle(d: Path):
@@ -33,25 +63,25 @@ def handle(d: Path):
     out.mkdir(exist_ok=True)
     work.mkdir(exist_ok=True)
     t0 = time.time()
-    try:
-        fn = tools_impl.IMPL[job["tool"]]
-        res = {"ok": True, "output": fn(int(job["pid"]), job.get("args") or {}, out, work)}
-    except KeyError as e:
-        res = {"ok": False, "error": f"missing argument or unknown tool: {e}"}
-    except tools_impl.ToolError as e:
-        res = {"ok": False, "error": str(e)}
-    except Exception as e:
-        res = {"ok": False, "error": f"{type(e).__name__}: {e}\n{traceback.format_exc()[-1500:]}"}
+    if job.get("locked"):
+        tools_impl.R2.close()
+        try:
+            res = lockdown.run(job, d)
+        except Exception as e:
+            res = {"ok": False, "error": f"lockdown could not be applied, so the tool did not run: {e}"}
+        res["locked"] = True
+    else:
+        res = execute(job, out, work)
     shutil.rmtree(work, ignore_errors=True)
     res["seconds"] = round(time.time() - t0, 2)
-    tmp = d / "result.json.tmp"
-    tmp.write_text(json.dumps(res))
-    os.replace(tmp, d / "result.json")
-    print(f"{job['tool']} pid={job['pid']} ok={res['ok']} {res['seconds']}s", flush=True)
+    write_result(d, res)
+    print(f"{job['tool']} pid={job['pid']}{' locked' if job.get('locked') else ''} ok={res['ok']} {res['seconds']}s", flush=True)
 
 
 def main():
+    signal.signal(signal.SIGINT, lambda *_: None)   # a program under test must not be able to stop the runner
     JOBS.mkdir(parents=True, exist_ok=True)
+    (tools_impl.STATE / "home").mkdir(exist_ok=True)   # Ghidra needs its home folder to exist
     for stale in JOBS.iterdir():  # leftovers from a previous crash
         shutil.rmtree(stale, ignore_errors=True)
     threading.Thread(target=heartbeat, daemon=True).start()
