@@ -17,13 +17,13 @@ RE Bench's model doesn't retrain or change. Instead it keeps a notebook, the sam
 
 ## Memory page
 
-Shows every note, who wrote it (you or the AI), which run it came from and how often it has been used. You can:
+Shows every note, where it came from and how often it has been used. You can:
 - edit or delete any note;
 - add your own, for a project or for all projects. Example: "hardware is on the ThinkPad bridge";
 - switch memory off. When it's off, runs neither read nor write notes, and recall is disabled.
 
-A wrong note misleads every later run, so check it from time to time. The run page shows the notes each run
-saved, in its last step.
+A wrong note misleads every later run, so check it from time to time. Below its story, a project says how
+many notes a run kept, with a link to this page.
 
 ## Notes on benchmarks
 

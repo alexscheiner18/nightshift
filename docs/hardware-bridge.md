@@ -12,14 +12,15 @@ model may use. A bridge that's switched off just shows as offline; the others ke
 
 - **No shell.** The bridge (`bridge/rebench_bridge.py`) accepts only 14 named operations, each with checked
   settings. Anything else is refused.
-- **You choose the devices.** Each project has a Hardware card; the model can only use devices you tick there.
+- **You choose the devices.** Tick them when you start something on Home, or later in the project's Hardware tab. The
+  model can only use devices you tick there.
 - **Reads are automatic; anything else asks you.** Operations that change a device (serial_send, flash write,
-  microcontroller programming) or may disturb it (I2C scan, halting a CPU over SWD) show an approval card in the
-  run. The run waits up to 30 minutes; no answer counts as "no". A denied action is not retried. Typing into a
+  microcontroller programming) or may disturb it (I2C scan, halting a CPU over SWD) show a yellow "Needs your OK"
+  card in the project and on Home. The run waits up to 30 minutes; no answer counts as "no". A denied action is not retried. Typing into a
   serial console can be approved for the rest of one run.
 - **"Change hardware without asking" switch, per project, off by default.** When on, those operations run as
-  soon as the model asks (you confirm once when turning it on; the card turns red). Each one is still shown in
-  the run as "ran without asking" and logged. Turning it off applies from the model's next request, even
+  soon as the model asks (you confirm once when turning it on). Each one is still shown in
+  the run as "It didn't have to ask" and logged. Turning it off applies from the model's next request, even
   mid-run. Backups, read-only drive imaging and the protected-disk rule apply either way.
 - **Drives can't be written.** To image a drive, the root helper gives the bridge user a temporary *read-only*
   permission on that one disk. Disks with anything mounted (or used by swap, LVM or RAID), and the bridge
@@ -28,7 +29,7 @@ model may use. A bridge that's switched off just shows as offline; the others ke
   that as backup_before_write.bin. The image must match the chip size, and flashrom must report VERIFIED after
   writing. Before programming a microcontroller, the bridge saves the current contents first.
 - **Audit log.** The bridge appends every request to `/var/lib/rebench-bridge/audit.jsonl`, which the model
-  can't reach. RE Bench keeps its own log and every approval decision (Hardware page, Activity log).
+  can't reach. RE Bench keeps its own log and every approval decision (Hardware page, "What it has done").
 - **Token + private network.** The bridge requires a random token, and it's best reached over Tailscale.
 
 ## Operations
@@ -54,9 +55,9 @@ decompile...).
 2. On it: `cd bridge && sudo sh install.sh`. This installs the tools and a `rebench-bridge` system user, the
    root helper plus a sudoers rule that allows only that helper, udev rules for USB programmers, and a systemd
    service. It prints an address and a token.
-3. In RE Bench, open **Hardware**, and under **Add a bridge** enter a name (`thinkpad`), the address and the
-   token, then press Add.
-4. Plug in an adapter, reload, then tick it in a project's Hardware card.
+3. In RE Bench, open **Hardware**, then **Add a computer with hardware**. Enter a name (`thinkpad`), the address and the
+   token, then press Add it.
+4. Plug in an adapter, press **Look again**, then **Use in a new project** (or tick it in a project's Hardware tab).
 
 A Pi Zero 2 W is too small (512 MB of RAM, one USB port, too slow for imaging drives).
 

@@ -127,6 +127,21 @@ def delete_project(pid: int):
     db.ex("DELETE FROM past_fts WHERE project_id=?", pid)
 
 
+def hide_project(pid: int):
+    """For a project in the trash: nothing of it can be found any more, but its notes are kept."""
+    db.ex("DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM memories WHERE project_id=?)", pid)
+    db.ex("DELETE FROM past_fts WHERE project_id=?", pid)
+
+
+def show_project(pid: int):
+    """Undo hide_project."""
+    hide_project(pid)
+    for r in db.q("SELECT id, text FROM memories WHERE project_id=?", pid):
+        db.ex("INSERT INTO memory_fts(rowid,text) VALUES(?,?)", r["id"], r["text"])
+    for r in db.q("SELECT id FROM runs WHERE project_id=? AND status IN ('done','failed') ORDER BY id", pid):
+        index_run(r["id"])
+
+
 def for_run(pid: int, task: str) -> tuple[list[dict], list[dict]]:
     """Notes to show a new run: all of the project's, plus the general notes that best match the task."""
     proj = notes(pid)
@@ -185,7 +200,8 @@ def index_run(run_id: int):
 def backfill():
     if db.one("SELECT count(*) AS n FROM past_fts")["n"]:
         return
-    for r in db.q("SELECT id FROM runs WHERE status IN ('done','failed')"):
+    for r in db.q("SELECT r.id FROM runs r JOIN projects p ON p.id=r.project_id "
+                  "WHERE r.status IN ('done','failed') AND p.trashed IS NULL"):
         index_run(r["id"])
 
 

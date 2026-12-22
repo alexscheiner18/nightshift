@@ -60,11 +60,17 @@ for _sql in ("ALTER TABLE projects ADD COLUMN num_gpu INTEGER",
              "ALTER TABLE projects ADD COLUMN hw_auto_approve INTEGER NOT NULL DEFAULT 0",
              "ALTER TABLE projects ADD COLUMN web_enabled INTEGER NOT NULL DEFAULT 1",
              "ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT 're'",
-             "ALTER TABLE projects ADD COLUMN platform TEXT"):
+             "ALTER TABLE projects ADD COLUMN platform TEXT",
+             "ALTER TABLE projects ADD COLUMN trashed REAL"):       # when it was put in the trash
     try:
         _conn.execute(_sql)
     except sqlite3.OperationalError:
         pass  # already there
+try:   # whether the user has looked at a finished run; the runs from before this column count as seen
+    _conn.execute("ALTER TABLE runs ADD COLUMN seen INTEGER NOT NULL DEFAULT 0")
+    _conn.execute("UPDATE runs SET seen=1")
+except sqlite3.OperationalError:
+    pass
 
 
 def q(sql: str, *args) -> list[dict]:

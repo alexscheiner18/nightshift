@@ -21,6 +21,8 @@ import hardware
 import mcp_client
 import memory
 import notify
+import pages
+import story
 import web
 import sandbox
 import tools
@@ -32,6 +34,7 @@ CTX_CHOICES = [16384, 32768, 65536, 131072, 262144]
 # Defaults for new projects. 128K: as reliable as 256K on the hard benchmark, gives up sooner when lost.
 DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "qwen4:35b-a3b-q4_K_M")
 DEFAULT_CTX = int(os.environ.get("DEFAULT_CTX", "131072"))
+TRASH_DAYS = 14          # a deleted project can be brought back for this long
 
 
 @asynccontextmanager
@@ -41,7 +44,7 @@ async def lifespan(app):
           "WHERE status IN ('queued','running')", time.time())
     await asyncio.to_thread(addons.startup)
     await asyncio.to_thread(memory.backfill)  # index earlier runs for recall, once
-    tasks = [asyncio.create_task(agent.worker()), asyncio.create_task(notify.watch())]
+    tasks = [asyncio.create_task(agent.worker()), asyncio.create_task(notify.watch()), asyncio.create_task(empty_trash())]
     yield
     for t in tasks:
         t.cancel()
@@ -52,8 +55,8 @@ app = FastAPI(lifespan=lifespan)
 
 def project_or_404(pid: int) -> dict:
     p = db.one("SELECT * FROM projects WHERE id=?", pid)
-    if not p:
-        raise HTTPException(404, "project not found")
+    if not p or p["trashed"]:
+        raise HTTPException(404, "this project is in the trash" if p else "project not found")
     return p
 
 # ---------------------------------------------------------------- system
@@ -61,11 +64,19 @@ def project_or_404(pid: int) -> dict:
 @app.get("/api/host")
 async def host():
     st = await agent.host_status()
+    for b in st["busy"]:
+        b["say"] = pages.doing(b["run_id"], b)   # in plain words, e.g. "Decompiling main"
     # hardware questions waiting for the user, shown on every page (they expire after 30 minutes)
     st["approvals"] = db.q("SELECT a.id, a.run_id, a.project_id, a.op, a.device, a.risk, a.created, p.name AS project "
                            "FROM approvals a JOIN runs r ON r.id=a.run_id JOIN projects p ON p.id=a.project_id "
                            "WHERE a.status='pending' AND r.status='running' ORDER BY a.id")
     return st
+
+
+@app.get("/api/home")
+def home():
+    """Everything on Home but the start box: what runs, what waits, what finished, what to go on with."""
+    return pages.home()
 
 
 _health: dict = {"results": None, "checked": None, "error": None}
@@ -284,7 +295,8 @@ async def models():
     try:
         ms = await agent.list_models()
         default = DEFAULT_MODEL if any(m["name"] == DEFAULT_MODEL for m in ms) else None
-        return {"models": ms, "ctx_choices": CTX_CHOICES, "default_model": default, "default_ctx": DEFAULT_CTX}
+        return {"models": ms, "ctx_choices": CTX_CHOICES, "default_model": default, "default_ctx": DEFAULT_CTX,
+                "android": Path("/opt/android-sdk/platforms").is_dir()}     # whether Android apps can be built here
     except Exception as e:
         raise HTTPException(502, f"Ollama unreachable: {e}")
 
@@ -308,15 +320,15 @@ class PatchProject(BaseModel):
 
 @app.get("/api/projects")
 def projects():
-    return db.q("""SELECT p.*,
-        (SELECT count(*) FROM files f WHERE f.project_id=p.id) AS n_files,
-        (SELECT count(*) FROM findings x WHERE x.project_id=p.id) AS n_findings,
-        (SELECT status FROM runs r WHERE r.project_id=p.id ORDER BY id DESC LIMIT 1) AS last_status,
-        (SELECT max(n) FROM app_versions v WHERE v.project_id=p.id) AS n_versions,
-        l.id AS last_run_id, substr(l.prompt,1,300) AS last_prompt, substr(l.answer,1,600) AS last_answer,
-        substr(l.error,1,200) AS last_error, coalesce(l.finished, l.started, l.created) AS last_at
-        FROM projects p LEFT JOIN runs l ON l.id=(SELECT max(id) FROM runs r WHERE r.project_id=p.id)
-        ORDER BY p.id DESC""")
+    return pages.projects()
+
+
+@app.get("/api/trash")
+def trash_list():
+    now = time.time()
+    return [{"id": p["id"], "name": p["name"], "kind": p["kind"], "platform": p["platform"], "trashed": p["trashed"],
+             "days_left": max(0, round(TRASH_DAYS - (now - p["trashed"]) / 86400))}
+            for p in sorted(pages.projects(trash=True), key=lambda p: -p["trashed"])]
 
 
 @app.post("/api/projects")
@@ -343,7 +355,15 @@ def get_project(pid: int):
     p["findings"] = findings(pid)
     if p.get("kind") == "app":
         p["versions"] = creator.versions(pid)
-    return p
+    return pages.project(p)
+
+
+@app.post("/api/projects/{pid}/seen")
+def project_seen(pid: int):
+    """The user is looking at this project: its finished runs are no longer news."""
+    project_or_404(pid)
+    pages.seen(pid)
+    return {"ok": True}
 
 
 @app.patch("/api/projects/{pid}")
@@ -358,16 +378,51 @@ def patch_project(pid: int, body: PatchProject):
     if body.num_gpu is not None:
         db.ex("UPDATE projects SET num_gpu=? WHERE id=?",
               None if body.num_gpu < 0 else min(body.num_gpu, 999), pid)
-    if body.name:
+    if body.name and body.name.strip():
         db.ex("UPDATE projects SET name=? WHERE id=?", body.name.strip()[:100], pid)
     return get_project(pid)
 
 
-@app.delete("/api/projects/{pid}")
-def delete_project(pid: int):
-    project_or_404(pid)
+def not_busy(pid: int):
+    if not db.one("SELECT id FROM projects WHERE id=?", pid):
+        raise HTTPException(404, "project not found")
     if db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
         raise HTTPException(409, "a run is active in this project; cancel it first")
+
+
+@app.post("/api/projects/{pid}/trash")
+def trash_project(pid: int):
+    """Hides a project everywhere, memory search included. It can be brought back for TRASH_DAYS."""
+    not_busy(pid)
+    db.ex("UPDATE projects SET trashed=? WHERE id=? AND trashed IS NULL", time.time(), pid)
+    memory.hide_project(pid)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/restore")
+def untrash_project(pid: int):
+    not_busy(pid)
+    db.ex("UPDATE projects SET trashed=NULL WHERE id=?", pid)
+    memory.show_project(pid)
+    return {"ok": True}
+
+
+async def empty_trash():
+    while True:
+        for p in db.q("SELECT id FROM projects WHERE trashed<?", time.time() - TRASH_DAYS * 86400):
+            try:
+                await asyncio.to_thread(delete_project, p["id"])
+            except Exception:
+                pass    # tried again next time
+        await asyncio.sleep(6 * 3600)
+
+
+@app.delete("/api/projects/{pid}")
+def delete_project(pid: int):
+    """Deletes a project for good, from the trash or not."""
+    not_busy(pid)
+    # SQLite can hand out the ids of deleted runs again: forget that they were announced, or the next run is not
+    db.ex("DELETE FROM notify_log WHERE kind='run' AND ref IN (SELECT id FROM runs WHERE project_id=?)", pid)
     memory.delete_project(pid)
     creator.delete_project(pid)
     for t in ("findings", "files", "hw_allowed", "mcp_projects"):
@@ -501,7 +556,13 @@ def restore_version(pid: int, n: int):
 
 @app.get("/api/projects/{pid}/app.zip")
 def app_zip(pid: int):
-    p = app_or_404(pid)
+    """Everything a project made (its out/ folder) in one file."""
+    p = project_or_404(pid)
+    sizes = [x.stat().st_size for x in creator.app_dir(pid).rglob("*") if x.is_file()]
+    if not sizes:
+        raise HTTPException(404, "there is nothing to download yet")
+    if sum(sizes) > MAX_UPLOAD:
+        raise HTTPException(413, "too much for one download; get the files one by one")
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", p["name"]).strip("-") or f"app-{pid}"
     return Response(creator.zip_bytes(pid, name), media_type="application/zip",
                     headers={"Content-Disposition": f'attachment; filename="{name}.zip"',
@@ -574,6 +635,23 @@ def get_run(rid: int):
     return r
 
 
+@app.get("/api/runs/{rid}/story")
+def run_story(rid: int):
+    """The run told in plain words: steps with names, grouped by what they led to."""
+    s = pages.run_story(rid)
+    if not s:
+        raise HTTPException(404)
+    return s
+
+
+@app.get("/api/steps/{sid}")
+def step_one(sid: int):
+    s = pages.step(sid)
+    if not s:
+        raise HTTPException(404)
+    return s
+
+
 @app.get("/api/steps/{sid}/full")
 def step_full(sid: int):
     s = db.one("SELECT full, content FROM steps WHERE id=?", sid)
@@ -601,7 +679,8 @@ async def events(rid: int, after: int = 0):
                 ahead = db.one("SELECT count(*) AS n FROM runs WHERE status IN ('queued','running') "
                                "AND id<?", rid)["n"]
                 lv = {"phase": "queued", "detail": f"{ahead} run(s) ahead"}
-            payload = json.dumps({"run": run, "live": lv})
+            say = pages.doing(rid, lv) if run["status"] == "running" else ""
+            payload = json.dumps({"run": run, "live": lv, "say": say})
             if payload != last_live:
                 last_live = payload
                 yield f"event: state\ndata: {payload}\n\n"
@@ -663,7 +742,7 @@ def hw_audit_log():
         except hardware.HwError as e:
             remote.append({"error": str(e), "bridge": b["name"]})
     remote.sort(key=lambda x: x.get("time", ""), reverse=True)
-    return {"local": local, "approvals": appr, "bridge": remote if hardware.bridges() else None}
+    return {"history": pages.hardware_log(), "local": local, "approvals": appr, "bridge": remote if hardware.bridges() else None}
 
 
 class WebSwitch(BaseModel):
@@ -817,7 +896,7 @@ def approval(aid: int):
     a = db.one("SELECT * FROM approvals WHERE id=?", aid)
     if not a:
         raise HTTPException(404)
-    return a
+    return {**a, "plain": story.ask(a)}
 
 
 @app.post("/api/approvals/{aid}")
@@ -842,11 +921,17 @@ class MemorySettings(BaseModel):
 
 @app.get("/api/memory")
 def memory_list():
-    names = {p["id"]: p["name"] for p in db.q("SELECT id, name FROM projects")}
+    names = {p["id"]: p["name"] for p in db.q("SELECT id, name FROM projects WHERE trashed IS NULL")}
+    runs = {r["id"]: r["project_id"] for r in db.q("SELECT id, project_id FROM runs")}
     proj = {}
     for n in db.q("SELECT * FROM memories WHERE project_id IS NOT NULL ORDER BY project_id DESC, id"):
-        proj.setdefault(n["project_id"], []).append(n)
-    return {"enabled": memory.enabled(), "general": memory.notes(general=True),
+        if n["project_id"] in names:
+            proj.setdefault(n["project_id"], []).append(n)
+    general = memory.notes(general=True)
+    for n in general:                     # where it learned this
+        n["from_project"] = runs.get(n["source_run"])
+        n["from"] = names.get(n["from_project"])
+    return {"enabled": memory.enabled(), "general": general,
             "projects": [{"id": k, "name": names.get(k, f"project {k}"), "notes": v} for k, v in proj.items()],
             "indexed": db.one("SELECT count(*) AS n FROM past_fts")["n"]}
 
@@ -942,7 +1027,7 @@ def findings(pid: int) -> list[dict]:
 @app.get("/api/findings/recent")
 def recent_findings():
     return db.q("SELECT f.id, f.project_id, f.title, f.confidence, f.created, p.name AS project FROM findings f "
-                "JOIN projects p ON p.id=f.project_id WHERE p.name NOT LIKE 'bench %' ORDER BY f.id DESC LIMIT 6")
+                "JOIN projects p ON p.id=f.project_id WHERE p.trashed IS NULL AND p.name NOT LIKE 'bench %' ORDER BY f.id DESC LIMIT 6")
 
 
 @app.delete("/api/findings/{fid}")
@@ -985,12 +1070,13 @@ def report(pid: int):
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
-# The page links app.js/style.css with a content hash, and the page itself is never cached, so a browser
+# The page links its scripts and style with a content hash, and the page itself is never cached, so a browser
 # always picks up a new version after a deploy (no Ctrl+F5 needed).
-_ASSET_V = hashlib.sha256(b"".join((STATIC / f).read_bytes() for f in ("app.js", "style.css"))).hexdigest()[:10]
-_INDEX = ((STATIC / "index.html").read_text(encoding="utf-8")
-          .replace('/static/app.js"', f'/static/app.js?v={_ASSET_V}"')
-          .replace('/static/style.css"', f'/static/style.css?v={_ASSET_V}"'))
+def _versioned(m: re.Match) -> str:
+    return f'/static/{m[1]}?v={hashlib.sha256((STATIC / m[1]).read_bytes()).hexdigest()[:10]}"'
+
+
+_INDEX = re.sub(r'/static/([\w.-]+\.(?:js|css))"', _versioned, (STATIC / "index.html").read_text(encoding="utf-8"))
 
 
 @app.get("/")
