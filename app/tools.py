@@ -4,6 +4,7 @@ Only list_files, get_output, record_finding, write_file and edit_file run in thi
 Every other tool is sent to the rebench-sandbox container (no network) via sandbox.py."""
 import json
 
+import addons
 import db
 import hardware
 import memory
@@ -324,6 +325,12 @@ SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypt
 TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
             "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "disk": 1900, "metadata": 620, "pdf_text": 200, "app_test": 900, "app_gui": 400, "binwalk_scan": 320, "yara": 320}
 
+
+
+def schemas(run_id: int | None = None) -> list[dict]:
+    """All tools, including the ones the user added. During a run: the list that run started with."""
+    return registry.RUN_SCHEMAS.get(run_id) or addons.schemas(SCHEMAS)
+
 # ---------------------------------------------------------------- local tools
 
 def t_list_files(pid, run_id, **_):
@@ -417,12 +424,12 @@ def t_edit_file(pid, run_id, path, old, new, **_):
 
 
 def t_tool_catalog(pid, run_id, objective="", **_):
-    return registry.catalog(run_id, SCHEMAS, objective or "")
+    return registry.catalog(run_id, schemas(run_id), objective or "")
 
 
 def t_load_tools(pid, run_id, category, **_):
     try:
-        new = registry.load(run_id, category, SCHEMAS)
+        new = registry.load(run_id, category, schemas(run_id))
     except KeyError:
         raise ToolError(f"no category '{category}'; categories: {', '.join(registry.CATEGORIES)}")
     return (f"loaded {category}: {new} are now available" if new
@@ -446,8 +453,9 @@ ANALYSIS = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto
 
 def execute(pid: int, run_id: int, name: str, args: dict) -> str:
     args = args or {}
+    added = None if name in LOCAL or name in SANDBOXED else addons.by_tool(name)
     try:
-        creator.check_tool(pid, name, ANALYSIS)
+        creator.check_tool(pid, name, ANALYSIS | ({name} if added else set()))
     except creator.AppError as e:
         raise ToolError(str(e))
     if name in LOCAL:
@@ -457,7 +465,14 @@ def execute(pid: int, run_id: int, name: str, args: dict) -> str:
             raise ToolError(f"bad arguments for {name}: {e}")
         except (web.WebError, creator.AppError) as e:
             raise ToolError(str(e))
+    if added:
+        try:
+            return addons.call(pid, added, args)
+        except sandbox.SandboxError as e:
+            raise ToolError(str(e))
     if name in SANDBOXED:
+        if name == "python" and (site := addons.site_dirs()):
+            args = {**args, "_site": site}
         if name in ("app_test", "app_gui"):  # the sandbox needs the app's platform (it cannot read the database)
             args = {**args, "_platform": creator.platform(pid)}
             if creator.stage(pid) == "spec":   # the analyst runs the ORIGINAL app (the uploads)

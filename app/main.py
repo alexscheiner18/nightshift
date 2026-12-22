@@ -9,11 +9,12 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import addons
 import agent
 import creator
 import hardware
@@ -37,6 +38,7 @@ async def lifespan(app):
     # Runs that were in flight when the server stopped did not finish: say so.
     db.ex("UPDATE runs SET status='failed', error='server restarted during run', finished=? "
           "WHERE status IN ('queued','running')", time.time())
+    await asyncio.to_thread(addons.startup)
     await asyncio.to_thread(memory.backfill)  # index earlier runs for recall, once
     tasks = [asyncio.create_task(agent.worker()), asyncio.create_task(notify.watch())]
     yield
@@ -94,9 +96,14 @@ ENGINES = {
 }
 
 
+_BASE = {s["function"]["name"] for s in tools.SCHEMAS}
+
+
 def _tool_list() -> list[dict]:
     out = []
-    for s in tools.SCHEMAS:
+    for s in tools.schemas():
+        if s["function"]["name"] not in _BASE:
+            continue    # added by the user: listed separately
         f = s["function"]
         desc = f["description"]
         m = re.search(r"(?<!e\.g)(?<!i\.e)\.(\s|$)", desc)
@@ -141,6 +148,12 @@ async def tool_check():
                 hw = {"ok": ok, "detail": "bridges: " + "; ".join(parts)}
             for name in ("hw_devices", "hw_read", "hw_write", "hw_job"):
                 res[name] = {"tool": name, "seconds": 0, **hw}
+            for r in addons.ready():
+                try:
+                    c = await asyncio.to_thread(addons.check, r)
+                except Exception as e:
+                    c = {"ok": False, "detail": str(e)}
+                res[f"addon-{r['id']}"] = {"tool": r["tool"] or r["package"], "seconds": 0, **c}
             wh = await asyncio.to_thread(web.health)
             for name in ("web_search", "web_read"):
                 res[name] = {"tool": name, "seconds": 0, **wh}
@@ -148,6 +161,93 @@ async def tool_check():
         except Exception as e:
             _health.update(checked=time.time(), error=str(e))
     return await tool_list()
+
+
+# ---------------------------------------------------------------- tools the user adds
+
+class NewAddon(BaseModel):
+    kind: str
+    package: str
+    about: str = ""
+    when: str = "any"
+
+
+class PatchAddon(BaseModel):
+    about: str | None = None
+    when: str | None = None
+    enabled: bool | None = None
+
+
+@app.get("/api/addons")
+def addon_list():
+    out = addons.rows()
+    for r in out:
+        spec = r.pop("spec")
+        r["programs"], r["modules"] = list(spec.get("programs", {})), spec.get("modules", [])
+    return out
+
+
+@app.post("/api/addons")
+def addon_add(body: NewAddon):
+    if body.kind == "file":
+        raise HTTPException(400, "upload the file instead")
+    try:
+        addons.add(body.kind, body.package, body.about, body.when, _BASE)
+    except addons.AddonError as e:
+        raise HTTPException(400, str(e))
+    return addon_list()
+
+
+@app.post("/api/addons/file")
+async def addon_upload(file: UploadFile, about: str = Form(""), when: str = Form("any")):
+    name = safe_name(file.filename or "")
+    try:
+        addons.validate("file", name, when)
+        addons.ROOT.mkdir(parents=True, exist_ok=True)
+        tmp, n = addons.ROOT.parent / f"addon-upload-{time.time_ns()}", 0
+        try:
+            with open(tmp, "wb") as f:
+                while chunk := await file.read(1 << 20):
+                    n += len(chunk)
+                    if n > MAX_UPLOAD:
+                        raise HTTPException(413, "file is larger than 1 GiB")
+                    f.write(chunk)
+            addons.add("file", name, about, when, _BASE, tmp)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    except addons.AddonError as e:
+        raise HTTPException(400, str(e))
+    return addon_list()
+
+
+@app.patch("/api/addons/{aid}")
+def addon_change(aid: int, body: PatchAddon):
+    if not db.one("SELECT id FROM addons WHERE id=?", aid):
+        raise HTTPException(404, "no such tool")
+    if body.when is not None:
+        if body.when not in addons.WHEN:
+            raise HTTPException(400, "unknown choice for when to use it")
+        db.ex("UPDATE addons SET use_when=? WHERE id=?", body.when, aid)
+    if body.about is not None and body.about.strip():
+        db.ex("UPDATE addons SET about=? WHERE id=?", " ".join(body.about.split())[:400], aid)
+    if body.enabled is not None:
+        db.ex("UPDATE addons SET enabled=? WHERE id=?", int(body.enabled), aid)
+    addons.sync()
+    return addon_list()
+
+
+@app.delete("/api/addons/{aid}")
+def addon_delete(aid: int):
+    r = db.one("SELECT status FROM addons WHERE id=?", aid)
+    if not r:
+        raise HTTPException(404, "no such tool")
+    if r["status"] == "installing":
+        raise HTTPException(409, "it is still being added; wait until that is done")
+    if db.one("SELECT id FROM runs WHERE status='running' LIMIT 1"):
+        raise HTTPException(409, "a run is active and may be using it; try again when it is done")
+    addons.remove(aid)
+    return addon_list()
 
 
 @app.get("/api/models")

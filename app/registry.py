@@ -46,6 +46,19 @@ CATEGORIES = {
                   "metadata (EXIF, GPS, documents)", ["disk", "metadata", "extract", "entropy"]),
 }
 
+_BUILTIN = {c: (d, list(ts)) for c, (d, ts) in CATEGORIES.items()}
+
+
+def set_added(added: dict[str, str]):
+    """Tools the user added on the Tools page: {tool name: category}. "added" means every analysis run."""
+    global CATEGORIES
+    cats = {c: (d, ts + [t for t, k in added.items() if k == c]) for c, (d, ts) in _BUILTIN.items()}
+    always = [t for t, k in added.items() if k not in _BUILTIN]
+    if always:
+        cats["added"] = ("Extra programs the user installed", always)
+    CATEGORIES = cats
+
+
 # Exact repeats of these return the earlier result instead of running again (pure lookups).
 # Tools that change state or depend on files the model writes are never deduplicated.
 IDEMPOTENT = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "decompile",
@@ -53,6 +66,7 @@ IDEMPOTENT = {"file_info", "strings", "hexdump", "search", "entropy", "find_cryp
               "binwalk_scan", "get_output", "diff", "yara", "xrefs", "svd", "metadata"}
 
 RUN_TOOLS: dict[int, set] = {}      # run_id -> loaded tool names
+RUN_SCHEMAS: dict[int, list] = {}   # run_id -> the tool list, fixed for the whole run (a change would re-read the prompt)
 RUN_CALLS: dict[int, dict] = {}     # run_id -> {call key: step id}
 RUN_ERRS: dict[int, list] = {}      # run_id -> recent (tool, error) pairs
 
@@ -189,6 +203,8 @@ def _re_tools(pid: int, prompt: str, schemas, p=None) -> tuple[set, list[str]]:
     if not cats:
         cats = {"native", "firmware"}
     names = set(CORE)
+    if "added" in CATEGORIES:
+        names |= set(CATEGORIES["added"][1])
     for c in cats:
         names |= set(CATEGORIES[c][1])
     w = db.one("SELECT web_enabled FROM projects WHERE id=?", pid)
@@ -200,13 +216,14 @@ def _re_tools(pid: int, prompt: str, schemas, p=None) -> tuple[set, list[str]]:
 def start(run_id: int, pid: int, prompt: str, schemas) -> list[str]:
     names, cats = initial_tools(pid, prompt, schemas)
     RUN_TOOLS[run_id] = names
+    RUN_SCHEMAS[run_id] = schemas
     RUN_CALLS[run_id] = {}
     RUN_ERRS[run_id] = []
     return cats
 
 
 def finish(run_id: int):
-    for d in (RUN_TOOLS, RUN_CALLS, RUN_ERRS):
+    for d in (RUN_TOOLS, RUN_SCHEMAS, RUN_CALLS, RUN_ERRS):
         d.pop(run_id, None)
 
 

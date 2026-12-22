@@ -119,6 +119,19 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 .chip { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: var(--panel2); font-family: ui-monospace, monospace; }
 .chip.haserr { color: var(--warn); }
 .tools { margin-top: 10px; }
+.addtools { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin: 12px 0 18px; }
+.addtools h2, .card h2.builtin { margin: 0; } .card h2.builtin { margin-bottom: 8px; }
+.addform { margin: 12px 0; } .addform .seg { max-width: 100%; }
+.addfields { display: grid; grid-template-columns: 1fr 2fr 1fr; gap: 10px; margin: 10px 0; }
+.hwedit .addfields { grid-template-columns: 3fr 1fr; }
+.addfields label[hidden] { display: none; } .addfields label { min-width: 0; }
+.addfields span { display: block; margin-bottom: 4px; } .addfields input, .addfields select { width: 100%; min-width: 0; }
+.addrow { border-top: 1px solid var(--line); padding: 10px 0; } .addrow:first-child { margin-top: 10px; }
+.addrow .addabout, .addrow > .err { margin: 4px 0 0 18px; }
+.addrow .sdot.busy { background: var(--accent); animation: addpulse 1.2s ease-in-out infinite alternate; }
+@keyframes addpulse { from { opacity: .3; } } @media (prefers-reduced-motion: reduce) { .addrow .sdot.busy { animation: none; } }
+@media (max-width: 760px) { .addfields, .hwedit .addfields { grid-template-columns: minmax(0, 1fr); } .addform .seg { width: 100%; }
+  .addform .seg button { flex: 1; padding: 8px 4px; font-size: 13px; white-space: normal; } }
 .toolrow { border-top: 1px solid var(--line, #2a2f36); padding: 8px 2px; }
 .toolrow summary { display: flex; gap: 10px; align-items: center; cursor: pointer; list-style: none; }
 .toolrow .name { min-width: 150px; font-weight: 600; }
