@@ -215,6 +215,7 @@ function route() {
   document.querySelectorAll("nav a.navlink").forEach((a) => a.classList.toggle("on", a.getAttribute("href") === (location.hash || "#/")));
   more.classList.toggle("on", !!more.querySelector("a.on"));
   const m = location.hash.match(/^#\/p\/(\d+)(?:\/r\/(\d+))?(?:\/([a-z]+))?$/);
+  document.body.classList.toggle("home", !m && !/^#\/(creator|tools|hardware|memory|alerts)$/.test(location.hash));
   if (m) renderProject(+m[1], m[2] ? +m[2] : null, m[3] || null);
   else if (location.hash === "#/creator") renderCreator();
   else if (location.hash === "#/tools") renderTools();
@@ -237,40 +238,149 @@ async function models() {
 }
 
 // ------------------------------------------------------------------ home
+// The first real sentence of an answer, as plain text.
+function gist(text) {
+  let code = false;
+  for (const raw of (text || "").split("\n")) {
+    if (/^\s*```/.test(raw)) { code = !code; continue; }
+    if (code || /^\s*(#{1,6}\s|\||[-*_]{3,}\s*$|\*\*[^*]{1,40}\*\*:?\s*$)/.test(raw)) continue;   // headings, tables, lines
+    const t = raw.replace(/^\s*(?:[-*>]|\d+\.)\s+/, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\*\*|__|`/g, "").trim();
+    if (t) return t;
+  }
+  return "";
+}
+let jumpToFinding = 0;   // set by a finding on Home, used once its project has opened
+
 async function renderHome() {
+  const my = routeSeq;
   view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
-  let projects, mdl;
-  try { [projects, mdl] = await Promise.all([api("GET", "/api/projects"), models()]); }
-  catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+  let projects, mdl, found, host = null;
+  try {
+    [projects, mdl, found, host] = await Promise.all([api("GET", "/api/projects"), models(),
+      api("GET", "/api/findings/recent").catch(() => []), api("GET", "/api/host").catch(() => null)]);
+  } catch (e) { if (my === routeSeq) view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+  if (my !== routeSeq) return;   // the user already went somewhere else
 
-  const name = el("input", { type: "text", placeholder: "Name (optional)", "aria-label": "Project name (optional)", class: "grow" });
-  const create = el("button", { text: "New project", onclick: async () => {
-    const def = mdl.models.find((m) => m.name === mdl.default_model) || mdl.models.find((m) => m.loaded) || mdl.models[0];
+  // --- start box: a question, files, or both. A project is only made when you press the button.
+  let files = [], made = null;
+  const chips = el("div", { class: "chips" });
+  const msg = el("div", { class: "small", role: "status" });
+  const q = el("textarea", { rows: 2, "aria-label": "Your question", placeholder: "Drop a file here, or just ask something" });
+  const name = el("input", { type: "text", maxlength: 100, class: "grow", "aria-label": "Project name (optional)",
+    placeholder: "Name (or it names itself)" });
+  const picker = el("input", { type: "file", multiple: true, hidden: true, onchange: () => { add(picker.files); picker.value = ""; } });
+  const go = el("button", { onclick: start });
+  function add(list) { files.push(...list); msg.textContent = ""; draw(); q.focus({ preventScroll: true }); }
+  function draw() {
+    chips.hidden = !files.length;
+    chips.replaceChildren(...files.map((f) => el("span", { class: "filechip" }, el("span", { class: "cut", text: f.name }),
+      el("button", { class: "link", text: "×", title: "Leave this file out", "aria-label": `Leave out ${f.name}`,
+        onclick: () => { files = files.filter((x) => x !== f); draw(); } }))));
+    go.textContent = q.value.trim() ? "Start" : files.length ? "Add file" + (files.length > 1 ? "s" : "") : "Blank project";
+    go.classList.toggle("ghost", !q.value.trim() && !files.length);
+    q.style.height = "auto"; q.style.height = Math.min(q.scrollHeight, 260) + "px";
+  }
+  async function start() {
+    if (go.disabled) return;
+    go.disabled = true;
+    const text = q.value.trim();
+    const say = (t, bad) => { msg.className = "small " + (bad ? "err" : "dim"); msg.textContent = t; };
     try {
-      const p = await api("POST", "/api/projects",
-        { name: name.value.trim() || "untitled", model: def ? def.name : null, num_ctx: mdl.default_ctx || 131072 });
-      location.hash = `#/p/${p.id}`;
-    } catch (e) { alert(e.message); }
-  } });
-  name.addEventListener("keydown", (e) => e.key === "Enter" && create.click());
+      if (!made) {   // after a failed upload, trying again goes on with the same project
+        const def = mdl.models.find((m) => m.name === mdl.default_model) || mdl.models.find((m) => m.loaded) || mdl.models[0];
+        made = await api("POST", "/api/projects", {
+          name: name.value.trim() || (files.length ? nameFromFile(files[0].name) : nameFromText(text)) || "untitled",
+          model: def ? def.name : null, num_ctx: mdl.default_ctx || 131072 });
+      }
+      while (files.length) {
+        say(`Uploading ${files[0].name}…`);
+        const fd = new FormData(); fd.append("file", files[0]);
+        await api("POST", `/api/projects/${made.id}/files`, fd, true);
+        files.shift(); draw(); go.textContent = "Starting…";
+      }
+      const r = text ? await api("POST", `/api/projects/${made.id}/runs`, { prompt: text }) : null;
+      if (my === routeSeq) location.hash = `#/p/${made.id}` + (r ? `/r/${r.id}` : "");
+    } catch (e) { say(e.message, true); draw(); go.disabled = false; }
+  }
+  q.addEventListener("input", draw);
+  q.addEventListener("keydown", (e) => {   // same as in a project: Enter sends on a computer
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.ctrlKey || e.metaKey || matchMedia("(pointer: fine)").matches)) {
+      e.preventDefault(); if (q.value.trim() || files.length) start(); } });
+  name.addEventListener("keydown", (e) => { if (e.key === "Enter") start(); });
+  const box = el("div", { class: "startbox" }, chips, q, msg,
+    el("div", { class: "row" }, el("button", { class: "ghost", text: "Add files", onclick: () => picker.click() }), name, go), picker);
+  const onDrag = (e) => {
+    if (!e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return;
+    e.preventDefault(); box.classList.toggle("over", e.type === "dragover");
+    if (e.type === "drop") add(e.dataTransfer.files);
+  };
+  for (const t of ["dragover", "dragleave", "drop"]) {
+    document.addEventListener(t, onDrag); cleanup.push(() => document.removeEventListener(t, onDrag));
+  }
 
-  let host = null;
-  try { host = await api("GET", "/api/host"); } catch {}
-  const busy = (host && host.busy) || [];
-  view.replaceChildren(
-    ...busy.map((b) => el("a", { class: "card running-banner", href: `#/p/${b.project_id}/r/${b.run_id}` },
-      el("span", { class: "busy" }, el("span", { class: "dot" }), "Running now"),
-      el("strong", { class: "grow", text: b.project || `run ${b.run_id}` }),
-      el("span", { class: "dim small", text: b.phase || "" }))),
-    el("div", { class: "card" }, el("h2", { text: "New project" }), el("div", { class: "row" }, name, create),
-      el("p", { class: "dim small" }, "Name it yourself, or leave it blank and it names itself from your first file or question. To build an app instead of analysing files, use ",
-        el("a", { href: "#/creator", text: "Creator" }), ".")),
-    projectList(projects.filter((p) => p.kind !== "app"), busy));
+  // --- right now: what runs and what is queued (questions for you are in the bar at the top of every page)
+  const now = el("section", { class: "now" }), recent = el("section", { class: "recent" });
+  function drawNow(h) {
+    const busy = (h && h.busy) || [], asks = new Set(((h && h.approvals) || []).map((a) => a.run_id));
+    const running = new Set(busy.map((b) => b.project_id));
+    const queued = projects.filter((p) => p.last_status === "queued" && !running.has(p.id));
+    const card = (cls, href, dot, title, side, ...rest) => el("a", { class: "nowcard " + cls, href },
+      el("span", { class: "row nowrap" }, statusDot(dot), el("b", { class: "grow cut", text: title }), el("span", { class: "dim small", text: side })), ...rest);
+    const cards = [
+      ...busy.map((b) => {
+        const p = projects.find((x) => x.id === b.project_id);
+        return card("", `#/p/${b.project_id}/r/${b.run_id}`, asks.has(b.run_id) ? "approval" : "running", b.project || `run ${b.run_id}`,
+          b.started ? dur(Math.max(0, Date.now() / 1000 - b.started)) : "",
+          p && p.last_run_id === b.run_id && el("p", { class: "clamp", text: p.last_prompt }),
+          el("p", { class: "dim small cut", text: asks.has(b.run_id) ? "Waiting for your OK" : capital(b.phase || "working") + (b.phase === "running tool" && b.detail ? ": " + b.detail.split(" ")[0] : "") }));
+      }),
+      ...queued.map((p) => card("", `#/p/${p.id}`, "queued", p.name, "Waiting its turn"))];
+    now.classList.toggle("idle", !cards.length);
+    const used = h && h.mem_total ? 1 - h.mem_available / h.mem_total : null;
+    now.replaceChildren(el("h2", { text: "Right now" }),
+      ...(cards.length ? cards : [el("p", { class: "dim", text: "Nothing is running." })]),
+      used == null ? "" : el("div", { class: "mem" },
+        el("div", { class: "ctxbar" + (used > .9 ? " hot" : "") }, el("div", { style: `width:${Math.round(used * 100)}%` })),
+        el("span", { class: "dim small", text: `Server memory: ${gb(h.mem_available)} of ${gb(h.mem_total)} free` })));
+  }
+  function drawRecent() {
+    recent.hidden = !found.length;
+    recent.replaceChildren(el("h2", { text: "Latest findings" }), ...found.map((f) =>
+      el("a", { class: "foundrow", href: `#/p/${f.project_id}/findings`, onclick: () => { jumpToFinding = f.id; } },
+        el("span", { class: "clamp", text: f.title }),
+        el("span", { class: "dim small cut", text: `${f.project} · ${ago(f.created)}` }))));
+  }
+
+  const list = projectList(projects.filter((p) => p.kind !== "app"), (host && host.busy) || []);
+  let key = null, alive = true;
+  const keyOf = (h) => JSON.stringify([(h.busy || []).map((b) => b.run_id), (h.approvals || []).map((a) => a.id)]);
+  if (host) key = keyOf(host);
+  onHost = async (h) => {
+    drawNow(h);
+    const k = keyOf(h);
+    if (k === key) return;
+    key = k;   // something started or finished: fetch the new questions, answers and findings
+    try {
+      const [np, nf] = await Promise.all([api("GET", "/api/projects"), api("GET", "/api/findings/recent")]);
+      if (!alive) return;
+      projects = np; found = nf;
+      list.update(np.filter((p) => p.kind !== "app"), h.busy || []); drawNow(h); drawRecent();
+    } catch { key = null; }
+  };
+  cleanup.push(() => { alive = false; onHost = null; });
+
+  drawNow(host); drawRecent();
+  view.replaceChildren(el("h1", { class: "hello", text: "What are we taking apart?" }), box,
+    el("p", { class: "dim small starthint" }, "Building an app instead? Use ", el("a", { href: "#/creator", text: "Creator" }), "."),
+    el("div", { class: "homecols" }, list.card, el("aside", { class: "homeside" }, now, recent)));
+  draw();
+  if (matchMedia("(pointer: fine)").matches) q.focus({ preventScroll: true });
 }
 
 const isBench = (p) => p.name.startsWith("bench ");
+const lastAt = (p) => p.last_at || p.created;
 const SORTS = {
-  new: ["Newest first", (a, b) => b.id - a.id],
+  new: ["Latest first", (a, b) => lastAt(b) - lastAt(a)],
   old: ["Oldest first", (a, b) => a.id - b.id],
   name: ["Name", (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })],
 };
@@ -281,9 +391,9 @@ function listState(key) {
 }
 
 function projectList(projects, busy, apps = false) {
-  const card = el("div", { class: "card" });
+  const card = el("section", { class: "projects" });
   const picked = new Set();
-  const active = new Set(busy.map((b) => b.project_id));
+  let active = new Set(busy.map((b) => b.project_id)), picking = false;
   const bar = el("div", { class: "row plistbar" });
   const msg = el("div", { class: "small" });
   const list = el("div", { class: "plist" });
@@ -291,20 +401,23 @@ function projectList(projects, busy, apps = false) {
   const st = listState(key);
   if (!SORTS[st.sort]) st.sort = "new";
 
-  const matches = (p) => p.name.toLowerCase().includes(st.find.trim().toLowerCase());
+  // the search also looks in the last question and answer
+  const matches = (p) => [p.name, p.last_prompt, p.last_answer].some((t) => (t || "").toLowerCase().includes(st.find.trim().toLowerCase()));
   const inFilter = (p, show) => show === "all" || isBench(p) === (show === "bench");
   const shown = () => projects.filter((p) => inFilter(p, st.show) && matches(p)).sort(SORTS[st.sort][1]);
 
+  // never keep something selected that is no longer on screen: Delete acts on what you can see
+  function prune() {
+    const ids = new Set(shown().filter((p) => !active.has(p.id)).map((p) => p.id));
+    [...picked].forEach((id) => ids.has(id) || picked.delete(id));
+  }
   function changed() {
     try { sessionStorage.setItem(key, JSON.stringify(st)); } catch {}
-    // never keep something selected that is no longer on screen: Delete acts on what you can see
-    const ids = new Set(shown().map((p) => p.id));
-    [...picked].forEach((id) => ids.has(id) || picked.delete(id));
-    draw();
+    prune(); draw();
   }
 
   const find = el("input", { type: "search", placeholder: apps ? "Search apps" : "Search projects", class: "grow",
-    value: st.find, "aria-label": "Search by name", oninput: () => { st.find = find.value; changed(); } });
+    value: st.find, "aria-label": "Search", oninput: () => { st.find = find.value; changed(); } });
   const sort = el("select", { "aria-label": "Sort", onchange: () => { st.sort = sort.value; changed(); } },
     Object.entries(SORTS).map(([k, [label]]) => el("option", { value: k, selected: k === st.sort, text: label })));
   const filters = el("div", { class: "seg", role: "group", "aria-label": "Which to show" });
@@ -322,48 +435,62 @@ function projectList(projects, busy, apps = false) {
     }
     projects = projects.filter((p) => !gone.has(p.id));
     ids.forEach((id) => picked.delete(id));
+    if (!picked.size) picking = false;
     draw();
     msg.textContent = `Deleted ${gone.size}.` + (failed.length ? ` Not deleted: ${failed.join("; ")}` : "");
+  }
+
+  // the last question and the start of its answer say more than file counts
+  function about(p) {
+    if (!p.last_prompt) return [el("p", { class: "dim", text: p.n_files ? `${p.n_files} file${p.n_files > 1 ? "s" : ""} added, nothing asked yet` : "Empty: nothing added or asked yet" })];
+    const out = active.has(p.id) ? "Working on it…" : p.last_status === "queued" ? "Waiting its turn" : p.last_status === "cancelled" ? "Cancelled"
+      : p.last_status === "failed" ? "Failed: " + (p.last_error || "no reason given") : gist(p.last_answer);
+    return [el("p", { class: "dim cut", text: p.last_prompt }),
+      out && el("p", { class: "clamp" + (p.last_status === "failed" ? " err" : ""), text: out })];
+  }
+  function facts(p) {
+    const n = (c, w) => c ? `${c} ${w}${c > 1 ? "s" : ""}` : null;
+    return (apps ? [PLATFORM_NAMES[p.platform] || p.platform, p.n_versions ? "v" + p.n_versions : "not built yet"]
+      : [n(p.n_findings, "finding"), n(p.n_files, "file")]).concat(p.last_prompt ? shortModel(p.model) : null).filter(Boolean).join(" · ");
   }
 
   function draw() {
     const rows = shown();
     const free = rows.filter((p) => !active.has(p.id));
     bar.replaceChildren(
-      el("h2", { class: "grow", text: `${apps ? "Apps" : "Projects"} (${rows.length})` }),
-      picked.size
+      el("h2", { class: "grow", text: apps ? "Apps" : "Projects" }),
+      picking
         ? el("span", { class: "row" },
-            el("span", { class: "small", text: `${picked.size} selected` }),
-            el("button", { class: "ghost", text: "Clear", onclick: () => { picked.clear(); draw(); } }),
-            el("button", { class: "danger", text: `Delete ${picked.size}`, onclick: () => remove([...picked]) }))
-        : free.length ? el("button", { class: "ghost", text: "Select all",
-            onclick: () => { free.forEach((p) => picked.add(p.id)); draw(); } }) : "");
+            picked.size ? el("button", { class: "danger", text: `Delete ${picked.size}`, onclick: () => remove([...picked]) })
+              : el("span", { class: "small dim", text: "Tick what to delete" }),
+            picked.size < free.length && el("button", { class: "ghost", text: "All",
+              onclick: () => { free.forEach((p) => picked.add(p.id)); draw(); } }),
+            el("button", { class: "ghost", text: "Cancel", onclick: () => { picked.clear(); picking = false; draw(); } }))
+        : free.length ? el("button", { class: "ghost", text: "Select", onclick: () => { picking = true; msg.textContent = ""; draw(); } }) : "");
     filters.replaceChildren(...[["mine", "Mine"], ["bench", "Benchmarks"], ["all", "All"]].map(([k, label]) =>
       el("button", { class: st.show === k ? "on" : "", "aria-pressed": String(st.show === k),
         text: `${label} ${projects.filter((p) => inFilter(p, k)).length}`,
         onclick: () => { st.show = k; changed(); } })));
     list.replaceChildren(...(rows.length ? rows.map((p) => {
       const busyNow = active.has(p.id);
-      const cb = el("input", { type: "checkbox", checked: picked.has(p.id), disabled: busyNow,
+      const cb = picking && el("input", { type: "checkbox", checked: picked.has(p.id), disabled: busyNow,
         "aria-label": `Select ${p.name}`, onchange: () => {
           if (cb.checked) picked.add(p.id); else picked.delete(p.id); draw(); } });
       return el("div", { class: "prow" + (picked.has(p.id) ? " picked" : "") },
-        el("label", { class: "pick", title: busyNow ? "running now" : "select" }, cb),
-        el("a", { class: "grow", href: `#/p/${p.id}` },
-          el("div", { class: "row nowrap" },
-            el("strong", { class: "grow", text: p.name }),
-            p.last_status && el("span", { class: "pill " + p.last_status, text: p.last_status })),
-          el("div", { class: "dim small", text: apps
-            ? `${PLATFORM_NAMES[p.platform] || p.platform} · ${p.n_versions ? "v" + p.n_versions : "not built yet"} · ${p.model || "no model"} · ${ago(p.created)}`
-            : `${p.n_files} file(s) · ${p.n_findings} finding(s) · ${p.model || "no model"} · ${kctx(p.num_ctx)} · ${ago(p.created)}` })),
-        el("button", { class: "icon", title: busyNow ? "running now: cancel the run first" : "Delete this project",
+        cb && el("label", { class: "pick", title: busyNow ? "running now" : "select" }, cb),
+        el("a", { class: "grow", href: `#/p/${p.id}` }, el("span", { class: "tile" }, icon(iconFor(p))),
+          el("div", { class: "grow about" },
+            el("div", { class: "row nowrap" }, el("strong", { class: "cut", text: p.name }), statusDot(busyNow ? "running" : p.last_status),
+              el("span", { class: "dim small when", text: ago(lastAt(p)) })),
+            ...about(p), el("div", { class: "dim small facts", text: facts(p) }))),
+        !picking && el("button", { class: "icon", title: busyNow ? "running now: cancel the run first" : "Delete this project",
           "aria-label": `Delete ${p.name}`, disabled: busyNow, text: "🗑", onclick: () => remove([p.id]) }));
     }) : [el("p", { class: "dim", text: st.find.trim() ? "Nothing matches that search."
-      : st.show === "bench" ? "No benchmark runs." : apps ? "No apps yet." : "No projects yet." })]));
+      : st.show === "bench" ? "No benchmark runs." : apps ? "No apps yet." : "No projects yet. Drop a file above to start." })]));
   }
   card.append(bar, el("div", { class: "row plisttools" }, filters, find, sort), msg, list);
   draw();
-  return card;
+  return { card, update(np, nb) { projects = np; active = new Set(nb.map((b) => b.project_id)); prune(); draw(); } };
 }
 
 // ------------------------------------------------------------------ creator (apps)
@@ -429,7 +556,7 @@ async function renderCreator() {
         el("span", { class: "grow" }), msg, go),
       el("p", { class: "dim small", text: "Command-line tools (Python or Go), web apps that run in the browser, Linux " +
         "desktop apps (GTK, with a .deb package) and Android apps (APK; install it on a phone through the hardware bridge)." })),
-    projectList(projects.filter((p) => p.kind === "app"), busy, true));
+    projectList(projects.filter((p) => p.kind === "app"), busy, true).card);
 }
 
 // ------------------------------------------------------------------ project
@@ -919,6 +1046,8 @@ async function renderProject(pid, runId, tab) {
 
   const target = blocks.get(runId) || [...blocks.values()].pop();
   if (target) { if (target.active()) toEnd(); else goTo(target.id); }
+  if (jumpToFinding && findIds.has(jumpToFinding)) showFinding(jumpToFinding);
+  jumpToFinding = 0;
 }
 
 // ------------------------------------------------------------------ run view
@@ -1183,7 +1312,7 @@ async function drawHardwareCard(card, pid, onCount) {
       drawSwitch(r.auto_approve); }
     catch (e) { sw.checked = !sw.checked; note.textContent = e.message; } } });
   const swLabel = el("span", { class: "small" });
-  const swRow = el("label", { class: "row", style: "margin:8px 0" }, sw, swLabel);
+  const swRow = el("label", { class: "row nowrap check", style: "margin:8px 0" }, sw, swLabel);
   function drawSwitch(on) {
     swRow.style.color = on ? "var(--bad)" : "";
     swLabel.replaceChildren(on ? el("b", { text: "ON: hardware changes run without asking you" })
@@ -1196,23 +1325,34 @@ async function drawHardwareCard(card, pid, onCount) {
       note.textContent = `saved · ${allowed.size} enabled`; drawCount();
     } catch (e) { note.textContent = e.message; }
   }
-  const rows = [...devs.values()].map((d) => {
+  const row = (d) => {
     const cb = el("input", { type: "checkbox", checked: allowed.has(d.id), onchange: () => {
       if (cb.checked) allowed.set(d.id, { id: d.id, label: d.label, kind: d.kind }); else allowed.delete(d.id);
       save(); } });
-    return el("label", { class: "hwdev" }, cb,
-      el("span", { class: "mono small", text: d.id }),
-      el("span", { class: "grow small", text: d.label || "" }),
-      d.missing ? el("span", { class: "bad small", text: "not connected" }) : "",
-      d.protected ? el("span", { class: "dim small", title: d.why_protected || "",
-        text: d.kind === "block" ? "in use: health only" : "protected" }) : "");
-  });
+    const path = d.id.slice(d.id.indexOf("/") + 1);
+    const state = [d.missing && "not connected", d.protected && (d.kind === "block" ? "in use: health only" : "protected")].filter(Boolean).join(", ");
+    return el("label", { class: "hwdev" }, cb, el("span", { class: "grow" }, d.label || path,
+      d.label && el("span", { class: "mono dim", text: path.endsWith(d.label) ? path.split(":")[0] : path }),
+      state && el("span", { class: "small " + (d.missing ? "err" : "dim"), title: d.why_protected || "", text: state })));
+  };
+  const machine = (d) => d.id.split("/")[0];
+  const info = new Map(hw.bridges.map((b) => [b.name, b]));
+  const groups = [...new Set([...info.keys(), ...[...devs.values()].map(machine)])].map((m) => {
+    const b = info.get(m), test = !!(b && b.health && b.health.test_mode);
+    const mine = [...devs.values()].filter((d) => machine(d) === m);
+    mine.sort((x, y) => allowed.has(y.id) - allowed.has(x.id) || !!x.protected - !!y.protected);
+    const limited = (d) => d.protected && !allowed.has(d.id), own = mine.filter(limited);
+    const rows = mine.length ? mine.filter((d) => !limited(d)).map(row) : [el("p", { class: "dim small", text: "No devices found." })];
+    if (own.length) rows.push(el("details", {}, el("summary", { class: "dim small", text: `Built into this computer, limited use (${own.length})` }), own.map(row)));
+    if (test && !mine.some((d) => allowed.has(d.id))) return { test, node: el("details", { class: "hwgroup" },
+      el("summary", { class: "dim small", text: `${m}: pretend devices for testing (${mine.length})` }), rows) };
+    return { test, node: el("div", { class: "hwgroup" }, el("h3", {}, el("span", { class: "sdot " + (b && !b.error ? "ok" : "bad") }),
+      m + (test ? " (pretend devices for testing)" : ""), !b || b.error ? el("span", { class: "small err", text: "offline" }) : ""), rows) };
+  }).sort((x, y) => x.test - y.test).map((g) => g.node);
   card.replaceChildren(title,
     el("p", { class: "dim small", text: "Tick the devices this project's runs may use. Reading is automatic; " +
-      "anything that changes or disturbs a device asks you first. " +
-      "Bridges: " + hw.bridges.map((b) => b.error ? `${b.name} (offline)`
-        : `${b.name}${b.health.test_mode ? " (TEST MODE)" : ""}`).join(", ") }),
-    ...(rows.length ? rows : [el("p", { class: "dim small", text: "No devices on the bridge." })]),
+      "anything that changes or disturbs a device asks you first." }),
+    ...groups,
     swRow,
     el("div", { class: "row" }, note));
 }

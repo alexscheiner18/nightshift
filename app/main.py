@@ -183,8 +183,11 @@ def projects():
         (SELECT count(*) FROM files f WHERE f.project_id=p.id) AS n_files,
         (SELECT count(*) FROM findings x WHERE x.project_id=p.id) AS n_findings,
         (SELECT status FROM runs r WHERE r.project_id=p.id ORDER BY id DESC LIMIT 1) AS last_status,
-        (SELECT max(n) FROM app_versions v WHERE v.project_id=p.id) AS n_versions
-        FROM projects p ORDER BY p.id DESC""")
+        (SELECT max(n) FROM app_versions v WHERE v.project_id=p.id) AS n_versions,
+        l.id AS last_run_id, substr(l.prompt,1,300) AS last_prompt, substr(l.answer,1,600) AS last_answer,
+        substr(l.error,1,200) AS last_error, coalesce(l.finished, l.started, l.created) AS last_at
+        FROM projects p LEFT JOIN runs l ON l.id=(SELECT max(id) FROM runs r WHERE r.project_id=p.id)
+        ORDER BY p.id DESC""")
 
 
 @app.post("/api/projects")
@@ -701,6 +704,12 @@ def findings(pid: int) -> list[dict]:
     for f in rows:
         f["evidence"] = json.loads(f["evidence"])
     return rows
+
+
+@app.get("/api/findings/recent")
+def recent_findings():
+    return db.q("SELECT f.id, f.project_id, f.title, f.confidence, f.created, p.name AS project FROM findings f "
+                "JOIN projects p ON p.id=f.project_id WHERE p.name NOT LIKE 'bench %' ORDER BY f.id DESC LIMIT 6")
 
 
 @app.delete("/api/findings/{fid}")
