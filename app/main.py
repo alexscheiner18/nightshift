@@ -18,6 +18,7 @@ import agent
 import creator
 import hardware
 import memory
+import notify
 import web
 import sandbox
 import tools
@@ -37,9 +38,10 @@ async def lifespan(app):
     db.ex("UPDATE runs SET status='failed', error='server restarted during run', finished=? "
           "WHERE status IN ('queued','running')", time.time())
     await asyncio.to_thread(memory.backfill)  # index earlier runs for recall, once
-    task = asyncio.create_task(agent.worker())
+    tasks = [asyncio.create_task(agent.worker()), asyncio.create_task(notify.watch())]
     yield
-    task.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -651,6 +653,45 @@ def memory_delete(nid: int):
 @app.get("/api/memory/search")
 def memory_search(q: str):
     return {"hits": memory.search(q, limit=12)}
+
+# ---------------------------------------------------------------- alerts (Discord)
+
+class AlertSettings(BaseModel):
+    webhook: str | None = None   # None/empty keeps the saved link; never sent back
+    link: str | None = None
+    done: bool | None = None
+    failed: bool | None = None
+    approval: bool | None = None
+    hide_names: bool | None = None
+
+
+@app.get("/api/alerts")
+def alerts_get():
+    return notify.state()
+
+
+@app.put("/api/alerts")
+def alerts_set(body: AlertSettings):
+    try:
+        notify.save(**body.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return notify.state()
+
+
+@app.delete("/api/alerts")
+def alerts_forget():
+    notify.forget()
+    return notify.state()
+
+
+@app.post("/api/alerts/test")
+async def alerts_test():
+    try:
+        await notify.test()
+    except notify.NotifyError as e:
+        raise HTTPException(502, str(e))
+    return notify.state()
 
 # ---------------------------------------------------------------- findings + report
 

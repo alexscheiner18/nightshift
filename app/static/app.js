@@ -208,6 +208,7 @@ function route() {
   else if (location.hash === "#/tools") renderTools();
   else if (location.hash === "#/hardware") renderHardware();
   else if (location.hash === "#/memory") renderMemory();
+  else if (location.hash === "#/alerts") renderAlerts();
   else renderHome();
 }
 window.addEventListener("hashchange", route);
@@ -1161,6 +1162,81 @@ async function renderMemory() {
       el("div", { class: "row", style: "margin-top:6px" }, scope, el("button", { text: "Add", onclick: add }), msg)),
     el("div", { class: "card" }, listBox));
   draw(); fillProjects();
+}
+
+// ------------------------------------------------------------------ alerts (Discord)
+async function renderAlerts() {
+  view.replaceChildren(el("p", { class: "dim", text: "Loading…" }));
+  let s;
+  try { s = await api("GET", "/api/alerts"); }
+  catch (e) { view.replaceChildren(el("p", { class: "err", text: e.message })); return; }
+  const status = el("p"), msg = el("p", { class: "small", role: "status" });
+  const hook = el("input", { type: "password", autocomplete: "off", class: "grow", "aria-label": "Discord webhook link" });
+  const link = el("input", { class: "grow", "aria-label": "RE Bench address", placeholder: location.origin });
+  link.value = s.link || location.origin;
+  const testBtn = el("button", { class: "ghost", text: "Send test", onclick: () => run(testBtn, async () => {
+    s = await api("POST", "/api/alerts/test"); return "Test sent. Check Discord on your phone and PC."; }) });
+  const forget = el("button", { class: "danger", text: "Disconnect", onclick: () => {
+    if (confirm("Stop sending alerts and delete the saved Discord link?"))
+      run(forget, async () => { s = await api("DELETE", "/api/alerts"); return "Disconnected."; });
+  } });
+  const saveHook = el("button", { onclick: () => run(saveHook, async () => {
+    if (!hook.value.trim()) throw new Error("Paste the webhook link first.");
+    s = await api("PUT", "/api/alerts", { webhook: hook.value, link: link.value });
+    hook.value = ""; draw();
+    s = await api("POST", "/api/alerts/test");
+    return "Connected, and a test was sent. Check Discord on your phone and PC."; }) });
+  const saveLink = el("button", { class: "ghost", text: "Save", onclick: () => run(saveLink, async () => {
+    s = await api("PUT", "/api/alerts", { link: link.value }); return "Saved."; }) });
+
+  async function run(btn, job) {
+    btn.disabled = true; msg.className = "small"; msg.textContent = "Working…";
+    try { msg.textContent = await job(); }
+    catch (e) { msg.className = "small err"; msg.textContent = e.message; }
+    btn.disabled = false; draw();
+  }
+  function toggle(key, label) {
+    const box = el("input", { type: "checkbox", checked: s[key], onchange: () => run(box, async () => {
+      try { s = await api("PUT", "/api/alerts", { [key]: box.checked }); }
+      catch (e) { box.checked = !box.checked; throw e; }
+      return "Saved."; }) });
+    return el("label", { class: "row check" }, box, el("span", { text: label }));
+  }
+  function draw() {
+    status.className = s.problem ? "err" : s.configured ? "" : "dim";
+    status.textContent = s.problem ? "Problem: " + s.problem
+      : s.configured ? "✓ Connected to Discord." + (s.last_sent ? " Last alert: " + new Date(s.last_sent * 1000).toLocaleString() : "")
+      : "Not connected yet.";
+    testBtn.hidden = forget.hidden = !s.configured;
+    hook.placeholder = s.configured ? "Paste a new link to replace the saved one" : "https://discord.com/api/webhooks/…";
+    saveHook.textContent = s.configured ? "Replace and test" : "Connect and test";
+  }
+
+  view.replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "row" }, el("a", { href: "#/", text: "← Projects" })),
+      el("h1", { style: "font-size:20px;margin:10px 0", text: "Alerts" }),
+      el("p", { class: "dim small", text: "Get a Discord message on your phone and PC when a run needs you. Only the project " +
+        "name and what happened are sent, never questions, answers or files. Benchmark runs stay quiet." }),
+      status, el("div", { class: "row" }, testBtn, forget), msg),
+    el("div", { class: "card" }, el("h2", { text: "Discord link" }),
+      el("ol", { class: "small" },
+        el("li", { text: "In Discord, make a private server just for you, with a channel for these alerts." }),
+        el("li", { text: "Open that channel's settings (the gear), then Integrations, Webhooks, New Webhook." }),
+        el("li", { text: "Press Copy Webhook URL and paste it here." })),
+      el("div", { class: "row" }, hook, saveHook),
+      el("p", { class: "dim small", text: "Treat the link like a password: anyone who has it can post in that channel. It is " +
+        "stored on your server only and never shown again." })),
+    el("div", { class: "card" }, el("h2", { text: "Send me a message when" }),
+      toggle("approval", "The AI needs my OK to use hardware (30 minutes to answer)"),
+      toggle("done", "A run is done"),
+      toggle("failed", "A run failed"),
+      toggle("hide_names", "Hide project names (messages say \"A project\")")),
+    el("div", { class: "card" }, el("h2", { text: "Address in the messages" }),
+      el("p", { class: "dim small", text: "Tapping a message opens this address. For links that also work away from home, " +
+        "use the server's Tailscale address." }),
+      el("div", { class: "row" }, link, saveLink)));
+  draw();
 }
 
 // ------------------------------------------------------------------ tools

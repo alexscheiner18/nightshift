@@ -18,6 +18,7 @@ services:
       SEARX_URL: http://rebench-searxng:8080
     volumes:
       - rebench-data:/data
+      - rebench-secrets:/secrets   # the Discord link; never mounted in the sandbox
       - rebench-jobs:/jobs
     mem_limit: 1g
     cpus: 2
@@ -76,3 +77,4 @@ services:
 volumes:
   rebench-data:
   rebench-jobs:
+  rebench-secrets:

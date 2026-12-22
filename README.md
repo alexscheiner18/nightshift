@@ -73,6 +73,12 @@ Omada, ambient, Plex and the other containers together use about 2.5 GB of RAM.
    - a raised OOM score, so if memory ever runs out the kernel kills Ollama and not your services;
    - one loaded model at a time.
 
+## Alerts
+
+The Alerts page sends a Discord message (private channel webhook) when a run is done or failed, or when the model
+waits for a hardware approval. Only the project name and what happened are sent. The webhook link is kept in the
+`rebench-secrets` volume, which the sandbox does not mount. Code: `app/notify.py`.
+
 ## Deploy / update
 
 On the server:

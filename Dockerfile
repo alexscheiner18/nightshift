@@ -126,7 +126,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw
 RUN /venv/bin/playwright install --with-deps --only-shell chromium && chmod -R a+rX /opt/pw \
  && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -u 10001 -m app && mkdir -p /data /jobs && chown app:app /data /jobs
+RUN useradd -u 10001 -m app && mkdir -p /data /jobs /secrets && chown app:app /data /jobs /secrets && chmod 700 /secrets
 COPY ghidra_scripts /opt/rebench/ghidra_scripts
 COPY app /app
 WORKDIR /app
