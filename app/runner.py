@@ -52,6 +52,16 @@ def write_result(d: Path, res: dict):
     os.replace(tmp, final)
 
 
+def reap():
+    """Programs whose parent has ended become children of this process (the container's first one). Collect the
+    finished ones: they would add up until the container's process limit is reached and no tool can start."""
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+
 def handle(d: Path):
     taken = d / "job.taken"
     try:
@@ -89,6 +99,7 @@ def main():
     while True:
         jobs = sorted(JOBS.glob("*/job.json"), key=lambda p: p.stat().st_mtime)
         if not jobs:
+            reap()
             time.sleep(0.15)
             continue
         try:

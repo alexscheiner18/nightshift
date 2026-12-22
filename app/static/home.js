@@ -3,8 +3,8 @@
 
 /* What is typed and picked in the start box. It stays while you look at other pages.
    made: the project of a start that broke off halfway, so trying again goes on with the same one. */
-const draft = { mode: "apart", text: "", name: "", files: [], devs: new Map(), web: true, lock: false, model: "", platform: "web", rebuild: false, made: null };
-const clearDraft = () => Object.assign(draft, { text: "", name: "", files: [], devs: new Map(), web: true, lock: false, model: "", rebuild: false, made: null });
+const draft = { mode: "apart", text: "", name: "", files: [], devs: new Map(), web: true, lock: false, model: "", platform: "web", rebuild: false, source: false, made: null };
+const clearDraft = () => Object.assign(draft, { text: "", name: "", files: [], devs: new Map(), web: true, lock: false, model: "", rebuild: false, source: false, made: null });
 
 const FILE_IDEAS = [["What is this file?", "What is this file, and what does it do?"],
   ["Find passwords and keys", "Find every password, key, token and address in this, and say where each one is used."],
@@ -17,6 +17,7 @@ const DEVICE_IDEAS = { block: ["Find deleted files on the drive", "Copy the driv
   android: ["Look at the phone", "Tell me what phone this is, what it runs, and show me its screen."] };
 const APP_HINTS = { web: "Describe the app. What does it do, and what should it look like?",
   cli: "Describe the tool. What goes in, what comes out, and which options does it have?",
+  server: "Describe it. What do its pages show, what does it do by itself, and what should it keep?",
   desktop: "Describe the window. What is in it, and what does each part do?",
   android: "Describe the app. What is on the screen, and what should it remember?" };
 
@@ -80,7 +81,8 @@ function startBox(setTitle) {
       return fill(ideas, Object.entries(PLATFORMS).map(([k, t]) => el("button", { type: "button", class: "pill" + (draft.platform === k ? " on" : ""), "aria-pressed": String(draft.platform === k),
         disabled: k === "android" && noAndroid, title: k === "android" && noAndroid ? "Needs Google’s Android tools, which are not installed on your server." : null,
         text: k === "android" && noAndroid ? "Android, not set up" : t, onclick: () => { draft.platform = k; draw(); } })),
-        el("button", { type: "button", class: "pill" + (draft.rebuild ? " on" : ""), "aria-pressed": String(draft.rebuild), text: "Rebuild one I have", onclick: () => { draft.rebuild = !draft.rebuild; draw(); if (draft.rebuild && !draft.files.length) file.click(); } }));
+        [["source", "Start from my code", "You have the code and want something changed or added."], ["rebuild", "Rebuild one I have", "You only have the program. It studies what it does, then writes your own version."]].map(([k, t, why]) =>
+          el("button", { type: "button", class: "pill" + (draft[k] ? " on" : ""), "aria-pressed": String(draft[k]), title: why, text: t, onclick: () => { const on = !draft[k]; draft.source = draft.rebuild = false; draft[k] = on; say(""); draw(); if (on && !draft.files.length) file.click(); } })));
     }
     ideas.hidden = !!draft.text.trim() || draft.devs.size > 0;
     if (ideas.hidden) return;
@@ -94,7 +96,8 @@ function startBox(setTitle) {
     const b = draft.mode === "build", text = draft.text.trim(), nf = draft.files.length, nd = b ? 0 : draft.devs.size;
     for (const [x, on] of [[apart, !b], [build, b]]) { x.classList.toggle("on", on); x.setAttribute("aria-pressed", String(on)); }
     setTitle(b ? "What are we building?" : "What are we taking apart?");
-    q.placeholder = b ? (draft.rebuild ? "Add the app you have, then say what your own version should do. It studies the original first." : APP_HINTS[draft.platform]) : `${mouse.matches ? "Drop a file here" : "Add a file"}, or say what you want to know`;
+    q.placeholder = b ? (draft.rebuild ? "Add the app you have, then say what your own version should do. It studies the original first."
+      : draft.source ? "Add your code (one zip, or the files), then say what should change." : APP_HINTS[draft.platform]) : `${mouse.matches ? "Drop a file here" : "Add a file"}, or say what you want to know`;
     q.setAttribute("aria-label", b ? "Describe the app" : "Your question");
     q.style.height = "auto"; const most = phone.matches ? 220 : 300; q.style.overflowY = q.scrollHeight > most ? "auto" : "hidden"; q.style.height = Math.min(q.scrollHeight, most) + "px";
     const own = nf && !b ? nameFromFile(draft.files[0].name) : nameFromText(text);
@@ -115,14 +118,14 @@ function startBox(setTitle) {
 
   async function start() {
     const b = draft.mode === "build", text = draft.text.trim();
-    if (b && draft.rebuild && !draft.files.length) return say("Add the app you want your own version of first.", true);
+    if (b && (draft.rebuild || draft.source) && !draft.files.length) return say(draft.source ? "Add your code first: one zip, or the files." : "Add the app you want your own version of first.", true);
     working = true; draw(); say(draft.files.length ? "" : "Starting…");
     [hwPop, optPop].forEach((p) => p.set(false));
     try {
       mdl = await models();
       const kind = b ? "app" : "re";
       if (!draft.made || draft.made.kind !== kind) {
-        draft.made = await api("POST", "/api/projects", { kind, platform: b ? draft.platform : null, rebuild: b && draft.rebuild,
+        draft.made = await api("POST", "/api/projects", { kind, platform: b ? draft.platform : null, rebuild: b && draft.rebuild, source: b && draft.source,
           name: draft.name.trim() || (draft.files.length && !b ? nameFromFile(draft.files[0].name) : nameFromText(text)) || "untitled",
           model: draft.model || theModel(), num_ctx: mdl.default_ctx || 131072 });
       }
@@ -133,7 +136,7 @@ function startBox(setTitle) {
       while (draft.files.length) {
         const f = draft.files[0], more = draft.files.length > 1 ? `, ${draft.files.length - 1} more to go` : "";
         say(`Uploading ${f.name}${more}…`);
-        await sendFile(at + "/files", f, (x) => say(`Uploading ${f.name}, ${Math.round(100 * x)}%${more}`));
+        await sendFile(at + (b && draft.source ? `/source?more=${draft.files.length > 1}` : "/files"), f, (x) => say(`Uploading ${f.name}, ${Math.round(100 * x)}%${more}`));
         draft.files.shift(); draw();
       }
       const r = text ? await api("POST", at + "/runs", { prompt: text }) : null, to = `#/p/${draft.made.id}` + (r ? `/r/${r.id}` : "");

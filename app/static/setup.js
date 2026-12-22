@@ -11,8 +11,8 @@ const TOOLS = [
     disk: "Searches disk images, deleted files too", svd: "Names a chip’s registers", yara: "Checks files against rules" }],
   ["Signals and network", "read recordings", { pcap: "Reads network captures", sigrok: "Decodes logic analyzer recordings" }],
   ["Hardware", "use what’s plugged in", { hw_devices: "Lists what’s plugged in", hw_read: "Reads from a device", hw_write: "Changes a device, after your OK", hw_job: "Follows long copies" }],
-  ["Building and running", "write code and test it", { python: "Runs Python scripts it writes", run: "Runs a program, sealed off", write_file: "Makes a file for you", edit_file: "Changes part of a file", deps_fetch: "Gets Python packages", app_test: "Runs an app’s tests",
-    app_gui: "Tries a desktop app on a screen", browser_test: "Tries a web app in a browser" }],
+  ["Building and running", "write code and test it", { python: "Runs Python scripts it writes", run: "Runs a program, sealed off", write_file: "Makes a file for you", edit_file: "Changes part of a file", manage_file: "Deletes, renames and copies files", deps_fetch: "Gets libraries for an app",
+    app_test: "Runs an app’s tests", app_gui: "Tries a desktop app on a screen", browser_test: "Tries a web page, at phone size too" }],
   ["Web", "look things up", { web_search: "Searches the web", web_read: "Reads a page or PDF" }],
   ["Notes and memory", "keep track of the work", { record_finding: "Adds a finding to your report", recall: "Searches earlier work", remember: "Keeps a note for next time", get_output: "Reads more of a long result", tool_catalog: "Lists the tools it could load", load_tools: "Loads more tools" }],
 ];

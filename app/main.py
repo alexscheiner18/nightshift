@@ -128,7 +128,7 @@ ENGINES = {
     "hw_write": "bridge: pyserial, flashrom, OpenOCD, i2c-tools (your approval)", "hw_job": "RE Bench hardware bridge",
     "web_search": "SearXNG (self-hosted)", "web_read": "httpx + HTML-to-text; PDFs via pdftotext in the sandbox",
     "pdf_text": "pdftotext (Poppler)", "read_file": "RE Bench",
-    "app_test": "sh + Python 3.14/pytest, Go, Node.js (offline)", "deps_fetch": "pip download (PyPI, wheels only)",
+    "app_test": "sh + Python 3.14/pytest, Go, Node.js (offline)", "deps_fetch": "pip (PyPI), Go module proxy, npm registry; nothing is run",
 }
 
 
@@ -307,8 +307,9 @@ class NewProject(BaseModel):
     model: str | None = None
     num_ctx: int = DEFAULT_CTX
     kind: str = "re"            # re | app (Creator)
-    platform: str | None = None  # app projects: cli | web | desktop | android
+    platform: str | None = None  # app projects: one of creator.PLATFORMS
     rebuild: bool = False        # app projects: rebuild an uploaded app (clean room: spec step, then build)
+    source: bool = False         # app projects: the user brings the app's code, which the model then changes
 
 
 class PatchProject(BaseModel):
@@ -339,9 +340,12 @@ def create_project(body: NewProject):
         raise HTTPException(400, "kind must be re or app")
     if body.kind == "app" and body.platform not in creator.PLATFORMS:
         raise HTTPException(400, f"platform must be one of {', '.join(creator.PLATFORMS)}")
-    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx,kind,platform,rebuild) VALUES(?,?,?,?,?,?,?)",
+    if body.rebuild and body.source:
+        raise HTTPException(400, "either rebuild an app or start from its code, not both")
+    is_app = body.kind == "app"
+    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx,kind,platform,rebuild,source) VALUES(?,?,?,?,?,?,?,?)",
                 body.name.strip()[:100] or "untitled", time.time(), body.model or DEFAULT_MODEL, body.num_ctx,
-                body.kind, body.platform if body.kind == "app" else None, int(body.kind == "app" and body.rebuild))
+                body.kind, body.platform if is_app else None, int(is_app and body.rebuild), int(is_app and body.source))
     return db.one("SELECT * FROM projects WHERE id=?", pid)
 
 
@@ -442,6 +446,21 @@ def safe_name(name: str) -> str:
     return name[:120] or "upload.bin"
 
 
+async def _receive(file: UploadFile, to: Path) -> tuple[int, str]:
+    """Writes an upload to a file. -> size, sha256"""
+    h, size = hashlib.sha256(), 0
+    with open(to, "wb") as out:
+        while chunk := await file.read(1 << 20):
+            size += len(chunk)
+            if size > MAX_UPLOAD:
+                out.close()
+                to.unlink(missing_ok=True)
+                raise HTTPException(413, "file larger than 1 GiB")
+            h.update(chunk)
+            out.write(chunk)
+    return size, h.hexdigest()
+
+
 @app.post("/api/projects/{pid}/files")
 async def upload(pid: int, file: UploadFile):
     project_or_404(pid)
@@ -450,18 +469,9 @@ async def upload(pid: int, file: UploadFile):
     stem, suf, i = Path(name).stem, Path(name).suffix, 1
     while (d / name).exists():
         name, i = f"{stem}-{i}{suf}", i + 1
-    h, size = hashlib.sha256(), 0
-    with open(d / name, "wb") as out:
-        while chunk := await file.read(1 << 20):
-            size += len(chunk)
-            if size > MAX_UPLOAD:
-                out.close()
-                (d / name).unlink(missing_ok=True)
-                raise HTTPException(413, "file larger than 1 GiB")
-            h.update(chunk)
-            out.write(chunk)
+    size, sha = await _receive(file, d / name)
     fid = db.ex("INSERT INTO files(project_id,name,size,sha256,created) VALUES(?,?,?,?,?)",
-                pid, name, size, h.hexdigest(), time.time())
+                pid, name, size, sha, time.time())
     return db.one("SELECT * FROM files WHERE id=?", fid)
 
 
@@ -542,11 +552,41 @@ def app_or_404(pid: int) -> dict:
     return p
 
 
-@app.post("/api/projects/{pid}/versions/{n}/restore")
-def restore_version(pid: int, n: int):
+def _app_at_rest(pid: int):
     app_or_404(pid)
     if db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
         raise HTTPException(409, "a run is changing this app right now; wait for it or cancel it")
+
+
+@app.post("/api/projects/{pid}/source")
+async def own_code(pid: int, file: UploadFile, more: bool = False):
+    """The user's own code for the app: an archive replaces what is there, a single file is put next to it.
+    more: other files follow, so the version is made with the last one."""
+    _app_at_rest(pid)
+    tmp = db.project_dir(pid) / f".up-{time.time_ns()}"
+    try:
+        await _receive(file, tmp)
+        n = await asyncio.to_thread(creator.bring_in, pid, safe_name(file.filename), tmp)
+    except creator.AppError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        tmp.unlink(missing_ok=True)
+    v = None if more else creator.snapshot(pid, None, "Your own changes" if creator.versions(pid) else "The code you brought")
+    return {"files": n, "version": v}
+
+
+@app.get("/api/projects/{pid}/versions/{n}/changes")
+def version_changes(pid: int, n: int):
+    app_or_404(pid)
+    try:
+        return creator.changes(pid, n)
+    except creator.AppError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.post("/api/projects/{pid}/versions/{n}/restore")
+def restore_version(pid: int, n: int):
+    _app_at_rest(pid)
     try:
         creator.restore(pid, n)
     except creator.AppError as e:
@@ -576,6 +616,14 @@ _PREVIEW_TYPES = {".html": "text/html", ".htm": "text/html", ".js": "text/javasc
                   ".woff2": "font/woff2", ".woff": "font/woff", ".mp3": "audio/mpeg", ".wav": "audio/wav"}
 
 
+# A page without an origin of its own may not use localStorage; an app that keeps something there would stop at once.
+# So in the preview it gets one that lasts as long as the page is open.
+_STORE = (b"<script>for(const n of['localStorage','sessionStorage'])try{window[n].length}catch(e){const m=new Map;"
+          b"Object.defineProperty(window,n,{configurable:true,value:{getItem:k=>m.has(k=String(k))?m.get(k):null,"
+          b"setItem(k,v){m.set(String(k),String(v))},removeItem(k){m.delete(String(k))},clear(){m.clear()},"
+          b"key:i=>[...m.keys()][i]??null,get length(){return m.size}}})}</script>")
+
+
 @app.get("/api/projects/{pid}/app/{path:path}")
 def app_preview(pid: int, path: str):
     """Serves a Creator web app so its own files (app.js, style.css...) load. The CSP sandbox gives the page an
@@ -591,9 +639,15 @@ def app_preview(pid: int, path: str):
            f"script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
            "img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src blob: 'self'; "
            "connect-src 'none'; form-action 'none'; frame-ancestors 'self'")
-    return FileResponse(p, media_type=_PREVIEW_TYPES.get(p.suffix.lower(), "application/octet-stream"), headers={
-        "Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
+    kind = _PREVIEW_TYPES.get(p.suffix.lower(), "application/octet-stream")
+    headers = {"Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff",
+               "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
+    if kind == "text/html" and p.stat().st_size < 8 << 20:
+        page = p.read_bytes()
+        m = next((m for x in (rb"<head\b[^>]*>", rb"<html\b[^>]*>", rb"<!doctype[^>]*>") if (m := re.search(x, page, re.I))), None)
+        at = m.end() if m else 0
+        return Response(page[:at] + _STORE + page[at:], media_type=kind, headers=headers)
+    return FileResponse(p, media_type=kind, headers=headers)
 
 # ---------------------------------------------------------------- runs
 

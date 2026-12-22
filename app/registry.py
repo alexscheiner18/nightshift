@@ -39,7 +39,7 @@ CATEGORIES = {
                  ["hw_devices", "hw_read", "hw_write", "hw_job"]),
     "app": ("Building apps (Creator projects): read and write source, run tests and builds offline, fetch PyPI "
             "packages, test web pages and desktop windows",
-            ["read_file", "write_file", "edit_file", "app_test", "deps_fetch", "browser_test", "app_gui"]),
+            ["read_file", "write_file", "edit_file", "manage_file", "app_test", "deps_fetch", "browser_test", "app_gui"]),
     "web": ("Web lookup (read-only, public internet): search, read pages and PDFs such as datasheets and manuals",
             ["web_search", "web_read", "pdf_text"]),
     "forensics": ("Disk images (dd, E01): partitions, files incl. deleted, recovery, timelines, carving; file "
@@ -166,11 +166,11 @@ def initial_tools(pid: int, prompt: str, schemas) -> tuple[set, list[str]]:
                 names -= set(CATEGORIES["web"][1])
             return names & all_tool_names(schemas), ["spec"] + cats
         names = set(APP_CORE) | set(CATEGORIES["app"][1])
-        if p["platform"] != "web":
+        if p["platform"] not in ("web", "server"):
             names.discard("browser_test")
         if p["platform"] != "desktop":
             names.discard("app_gui")
-        if p["platform"] == "android" and db.one("SELECT 1 x FROM hw_allowed WHERE project_id=? LIMIT 1", pid):
+        if db.one("SELECT 1 x FROM hw_allowed WHERE project_id=? LIMIT 1", pid):
             names |= set(CATEGORIES["hardware"][1])
         if not p["web_enabled"]:
             names -= set(CATEGORIES["web"][1])
@@ -243,6 +243,16 @@ def load(run_id: int, category: str, schemas) -> str:
     return ", ".join(new) if new else ""
 
 
+def load_for(run_id: int, name: str, schemas) -> str:
+    """A real tool that is not loaded yet: loads its category, or only itself when it is in none."""
+    cats = category_of(name)
+    if cats:
+        load(run_id, cats[0], schemas)
+        return f"loaded the '{cats[0]}' category for {name}"
+    RUN_TOOLS.setdefault(run_id, set(CORE)).add(name)
+    return f"loaded {name}"
+
+
 def catalog(run_id: int, schemas, objective: str = "") -> str:
     have = RUN_TOOLS.get(run_id, set())
     L = ["Tool categories (load one with load_tools(category=...)):"]
@@ -266,6 +276,9 @@ def _schema(name, schemas):
     return None
 
 
+MAY_BE_EMPTY = {"content", "new"}     # write_file: an empty file (__init__.py); edit_file: take the old text out
+
+
 def validate(name: str, args, schemas) -> dict:
     """Checks and gently coerces arguments. Raises ValueError with a message for the model."""
     sch = _schema(name, schemas)
@@ -278,7 +291,7 @@ def validate(name: str, args, schemas) -> dict:
     props, req = sch.get("properties", {}), sch.get("required", [])
     unknown = [k for k in args if k not in props]
     out = {k: v for k, v in args.items() if k in props}
-    missing = [k for k in req if out.get(k) in (None, "")]
+    missing = [k for k in req if out.get(k) is None or (out[k] == "" and k not in MAY_BE_EMPTY)]
     if missing:
         raise ValueError(f"missing required argument(s) {missing}. {name} takes: " +
                          ", ".join(f"{k}{'*' if k in req else ''} ({p.get('type', '?')})" for k, p in props.items()) +
@@ -324,7 +337,23 @@ def seen(run_id: int, name: str, args: dict):
     return RUN_CALLS.get(run_id, {}).get(call_key(name, args))
 
 
+# Pure lookups in these tools read files that never change. The rest may write files, after which an earlier look at
+# out/ or at the whole project is out of date.
+READS_ONLY = IDEMPOTENT | {"list_files", "read_file", "tool_catalog", "load_tools", "record_finding",
+                                                   "recall", "remember", "web_search", "browser_test", "hw_devices"}
+
+
+def _may_have_changed(key: str) -> bool:
+    name, args = key[:key.index("{")], json.loads(key[key.index("{"):])
+    paths = [str(args[k]).lstrip("/") for k in ("path", "path_a", "path_b") if args.get(k)]
+    return any(p == "out" or p.startswith("out/") for p in paths) if paths else name in ("search", "find_crypto", "yara")
+
+
 def remember(run_id: int, name: str, args: dict, step_id: int, ok: bool):
+    if name not in READS_ONLY:
+        calls = RUN_CALLS.get(run_id, {})
+        for k in [k for k in calls if _may_have_changed(k)]:
+            del calls[k]
     if ok and name in IDEMPOTENT:
         RUN_CALLS.setdefault(run_id, {})[call_key(name, args)] = step_id
     errs = RUN_ERRS.setdefault(run_id, [])

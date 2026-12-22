@@ -290,8 +290,8 @@ async function renderProject(pid, runId, tab) {
         opened.add(id);
         if (inner.firstChild) return;
         const sv = r && storyView(r);
-        fill(inner, r ? [r.stopped ? el("p", { class: "soft", text: r.stopped.text }) : answer(r)] : el("p", { class: "soft", text: /^restored/.test(v.summary) ? "The same files as that version." : "The files as they were just before that." }),
-          v && !top ? btn("Go back to this version", async () => {
+        fill(inner, r ? [r.stopped ? el("p", { class: "soft", text: r.stopped.text }) : answer(r)] : el("p", { class: "soft", text: /^restored/.test(v.summary) ? "The same files as that version." : /^before /i.test(v.summary) ? "The files as they were just before that." : "Files you put in yourself." }),
+          v && changed(v), v && !top ? btn("Go back to this version", async () => {
             try { await api("POST", `${at}/versions/${v.n}/restore`); toast(`Back to version ${v.n}. Nothing newer is lost.`); refresh(); } catch (e) { toast(e.message); }
           }, { cls: "small" }) : null, sv && sv.node);
         if (sv) sv.load().catch(() => {});
@@ -303,20 +303,39 @@ async function renderProject(pid, runId, tab) {
     fill(col, live, rows.length ? el("section", { class: "versions" }, el("div", { class: "sect" }, el("h2", { class: "h2", text: "Versions" })), rows) : w ? null : empty());
   }
 
+  /* Which files a version changed, and line by line how. */
+  function changed(v) {
+    const box = el("div"), d = el("details", { class: "det", ontoggle: async () => {
+      if (!d.open || box.firstChild) return;
+      fill(box, el("p", { class: "soft", text: "Loading…" }));
+      try {
+        const list = await api("GET", `${at}/versions/${v.n}/changes`), n = (f) => (f.what === "changed" ? [f.plus && `${plural(f.plus, "line")} more`, f.minus && `${plural(f.minus, "line")} less`].filter(Boolean).join(", ") || "changed" : f.what === "added" ? "new" : "deleted");
+        fill(box, list.length ? list.slice(0, 200).map((f) => { const head = [el("span", { class: "mono", text: f.path }), el("span", { class: "fine", text: n(f) })];
+          return f.diff && f.what !== "added" ? el("details", { class: "det chg" }, el("summary", {}, ic("chev", "s"), head), el("pre", { class: "exact diff" }, f.diff.split("\n").map((x) => el("span", { class: x[0] === "+" ? "plus" : x[0] === "-" ? "minus" : x.startsWith("@@") ? "at" : null, text: (x.startsWith("@@") ? "…" : x) + "\n" })))) : el("p", { class: "chg" }, head); })
+          : el("p", { class: "soft", text: "Nothing, the files are the same." }));
+      } catch (e) { fill(box, el("p", { class: "bad", text: e.message })); }
+    } }, el("summary", {}, ic("chev", "s"), "What changed"), box);
+    return d;
+  }
+
   // ---------------------------------------------------------------- the box to ask in
   const picker = el("input", { type: "file", multiple: true, hidden: true, onchange: async () => { await upload([...picker.files]); picker.value = ""; } });
+  const codePicker = el("input", { type: "file", multiple: true, hidden: true, onchange: async () => { await upload([...codePicker.files], true); codePicker.value = ""; } });
   const upMsg = el("p", { class: "startmsg", role: "status", hidden: true });
-  async function upload(list) {
+  /* code: the files are (part of) the app itself, not something for it to work with */
+  async function upload(list, code) {
     const say = (t, bad) => { upMsg.hidden = !t; upMsg.textContent = t; upMsg.className = "startmsg" + (bad ? " bad" : ""); };
     let saved = "";      // the server may change a name a little, for example its spaces
+    if (code && working()) return toast("It’s changing the app right now. Wait for it, or stop it first.");
+    let version = null;
     for (const f of list) {
       say(`Uploading ${f.name}…`);
-      try { ({ name: saved } = await sendFile(`${at}/files`, f, (x) => say(`Uploading ${f.name}, ${Math.round(100 * x)}%`))); }
+      try { ({ name: saved, version } = await sendFile(code ? `${at}/source?more=${f !== list[list.length - 1]}` : `${at}/files`, f, (x) => say(`Uploading ${f.name}, ${Math.round(100 * x)}%`))); }
       catch (e) { say(`${f.name} was not added. ${e.message}`, true); refresh(); return; }
       if (!alive) return;
       await autoName(nameFromFile(f.name));
     }
-    say(""); toast(list.length === 1 ? `Added ${saved}.` : `Added ${list.length} files.`);
+    say(""); toast(code ? (version ? `Your code is in, as version ${version}.` : "That’s the same code it already has.") : list.length === 1 ? `Added ${saved}.` : `Added ${list.length} files.`);
     files.list = null; refresh();
   }
   const ask = (() => {
@@ -338,7 +357,7 @@ async function renderProject(pid, runId, tab) {
         poll();
       } catch (e) { toast(e.message); fit(); }
     }
-    return { node: el("div", { class: "ask" }, el("div", { class: "askw" }, upMsg, sugs, el("div", { class: "askb" }, iconb("clip", "Add files", () => picker.click()), q, go), picker)), fit,
+    return { node: el("div", { class: "ask" }, el("div", { class: "askw" }, upMsg, sugs, el("div", { class: "askb" }, iconb("clip", "Add files", () => picker.click()), q, go), picker, codePicker)), fit,
       put: (t) => { toTab("main"); q.value = t; fit(); q.focus(); q.setSelectionRange(t.length, t.length); },
       hints: (list, busy) => {
         fill(sugs, list.map(([t, full]) => el("button", { type: "button", class: "pill", text: t, onclick: () => ask.put(full) })));
@@ -470,13 +489,13 @@ async function renderProject(pid, runId, tab) {
     const ups = t.filter((f) => f.upload_id), out = t.filter((f) => !f.upload_id && f.path.startsWith("out/")), dev = t.filter((f) => !f.upload_id && f.path.startsWith("hardware/")), rest = t.filter((f) => !f.upload_id && !/^(out|hardware)\//.test(f.path));
     const zip = out.length > 1 || (app && out.length) ? el("a", { class: "btn small quiet", href: `${at}/app.zip` }, ic("down", "s"), "All as .zip") : null, addB = btn("Add files", () => picker.click(), { cls: "small", icon: "plus" });
     const added = [part(app ? "Files you gave it" : "You added", ups, addB), ups.length ? null : el("p", { class: "soft", text: app ? "Sample files or a description can help." : "No files yet." })];
-    fill(at_, app ? [part("The app", out, zip, 4), added] : [added, part("It made", out, zip, 4)], part("Copied from hardware", dev, null, 9),
+    const mine = app && !p.rebuild && el("p", { class: "fine" }, out.length ? "Changed the code yourself? " : "Have code already? ", link(out.length ? "Put your version in" : "Put your code in", () => codePicker.click()), ". One zip takes the place of the whole app, single files go next to what’s there.");
+    fill(at_, app ? [part("The app", out, zip, 4), mine, added] : [added, part("It made", out, zip, 4)], part("Copied from hardware", dev, null, 9),
       rest.length ? el("details", { class: "det" }, el("summary", {}, ic("chev", "s"), plural(rest.length, "file") + (app ? " it works with" : " it unpacked")), rest.slice(0, 500).map((f) => row(f))) : null);
   }
 
   // ---- hardware
   async function drawHardware() {
-    if (app && p.platform !== "android") return;
     let hw, al;
     try { [hw, al] = await Promise.all([hardware(), api("GET", `${at}/hardware`)]); } catch { return; }
     if (!alive || !(hw.configured || al.allowed.length)) return;
@@ -501,7 +520,7 @@ async function renderProject(pid, runId, tab) {
     shownVersion = n;
     if (!v) return fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: "Nothing built yet" }), el("p", { class: "soft", text: "The first version shows up here when its tests pass." })));
     if (p.platform === "web") return fill(bodies.prev, el("iframe", { class: "frame", src: `${at}/app/index.html?v=${n}`, sandbox: "allow-scripts allow-modals allow-downloads allow-forms", referrerpolicy: "no-referrer", title: "The app, sealed off and offline" }));
-    const how = { cli: "It runs in a terminal. README.md in the download says how.", desktop: "It’s a program with its own window, for Linux. The download has a .deb package and a README.md.", android: "The download has an .apk file. You can also have it installed on a phone that is plugged in, under Hardware." }[p.platform];
+    const how = { cli: "It runs in a terminal. README.md in the download says how.", server: "It runs on your server with Docker. Unpack the download there and start it with “docker compose up -d”. README.md has the details.", desktop: "It’s a program with its own window, for Linux. The download has a .deb package and a README.md.", android: "The download has an .apk file. You can also have it installed on a phone that is plugged in, under Hardware." }[p.platform];
     fill(bodies.prev, el("div", { class: "blank side" }, el("h3", { class: "h2", text: `Version ${n} is ready` }), el("p", { class: "soft", text: how }), el("a", { class: "btn main", href: `${at}/app.zip` }, ic("down", "s"), "Download it")));
   }
 

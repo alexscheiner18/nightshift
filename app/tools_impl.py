@@ -3,6 +3,7 @@
 
 Each tool gets: pid, args, out (a job-private dir that mirrors the project dir; files
 written there are copied into the project by the app afterwards), work (scratch)."""
+import contextlib
 import hashlib
 import json
 import math
@@ -2117,6 +2118,12 @@ def _app_prepare(pid, a, work):
     if a.get("_platform") == "android" and (src / "dist" / "debug.keystore").is_file():
         (app / "dist").mkdir(exist_ok=True)   # same signing key every build, so updates install over the old app
         shutil.copy2(src / "dist" / "debug.keystore", app / "dist" / "debug.keystore")
+    ups = work / "uploads"      # next to the app: files the user added (sample data, pictures), read-only
+    ups.mkdir()
+    for n in a.get("_uploads") or []:
+        f = (proj(pid) / n).resolve()
+        if proj(pid).resolve() in f.parents and f.is_file():
+            (ups / f.name).symlink_to(f)
     site = work / "site"
     notes = []
     req = app / "requirements.txt"
@@ -2134,8 +2141,16 @@ def _app_prepare(pid, a, work):
     env = {"PATH": f"{site}/bin:/venv/bin:/usr/lib/go/bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(work),
            "PYTHONPATH": str(site), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
            "TMPDIR": "/tmp", "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1",
-           "GOPATH": str(work / "go"), "GOCACHE": "/tmp/gocache", "GOFLAGS": "-mod=mod", "GOPROXY": "off",
+           "GOPATH": str(work / "go"), "GOCACHE": "/tmp/gocache", "GOFLAGS": "-mod=mod -modcacherw", "GOPROXY": "off",
            "GOTOOLCHAIN": "local", "GOTELEMETRY": "off", "CGO_ENABLED": "0"}
+    quiet = work / ".config/go/telemetry"     # else go leaves a helper running that still writes here while we clean up
+    quiet.mkdir(parents=True)
+    (quiet / "mode").write_text("off")
+    mods = proj(pid) / "deps" / "gomod"       # Go modules fetched with deps_fetch, laid out like a module proxy
+    if mods.is_dir():
+        env.update(GOPROXY=f"file://{mods}", GOSUMDB="off")
+    if shutil.disk_usage("/tmp").free < 400 << 20:     # /tmp is small: Go's build cache must not fill it up for everyone
+        shutil.rmtree("/tmp/gocache", ignore_errors=True)
     plat = a.get("_platform") or "cli"
     if plat == "desktop":   # the system Python has GTK 4 (python3-gi) and pytest; the venv does not
         env["PATH"] = f"{site}/bin:/usr/local/bin:/usr/bin:/bin:/usr/lib/go/bin"
@@ -2190,11 +2205,16 @@ def t_app_test(pid, a, out, work):
     if plat == "desktop":
         with _Display() as dsp:
             env.update(dsp.env(work))
-            return _app_exec(app, env, notes, cmd, a, out, work, gui=True)
-    return _app_exec(app, env, notes, cmd, a, out, work)
+            return _app_exec(pid, app, env, notes, cmd, a, out, work, gui=True)
+    if re.search(r"\bwine(64)?\b", cmd):       # trying the app's Windows build
+        with _wine(work):
+            env.update({k: v for k, v in _wine_env(work, False).items() if k.startswith(("WINE", "XDG"))})
+            env.pop("TMPDIR")       # this Wine crashes at the start when it is set
+            return _app_exec(pid, app, env, notes, cmd, a, out, work)
+    return _app_exec(pid, app, env, notes, cmd, a, out, work)
 
 
-def _app_exec(app, env, notes, cmd, a, out, work, gui=False):
+def _app_exec(pid, app, env, notes, cmd, a, out, work, gui=False):
     t = clamp(a.get("timeout"), 5, 600, 180)
     t0 = time.time()
     argv = ["dbus-run-session", "--", "sh", "-c", cmd] if gui else ["sh", "-c", cmd]
@@ -2218,6 +2238,13 @@ def _app_exec(app, env, notes, cmd, a, out, work, gui=False):
         if files:
             shutil.copytree(app / "dist", out / "out" / "dist", dirs_exist_ok=True)
             kept = ["out/dist/" + x.relative_to(app / "dist").as_posix() for x in files[:30]]
+    src = proj(pid) / "out"
+    for n in ("go.mod", "go.sum"):        # Go completes these while it builds; without them the user's own build fails
+        if not a.get("_originals") and (app / n).is_file() and not (app / n).is_symlink() and (
+                not (src / n).is_file() or (src / n).read_bytes() != (app / n).read_bytes()):
+            (out / "out").mkdir(exist_ok=True)
+            shutil.copyfile(app / n, out / "out" / n)
+            kept.append(f"out/{n}")
     head = (f"TIMED OUT after {t}s (killed): a test or the program never finished" if rc is None
             else f"exit code {rc}") + f" · {time.time() - t0:.1f}s"
     parts = [head] + notes
@@ -2290,27 +2317,40 @@ def _wine_env(work: Path, trace: bool) -> dict:
             "WINEARCH": "win64"}
 
 
-def _run_wine(pid, p: Path, a: dict, work: Path) -> str:
-    """Windows PE under Wine: one shared prefix (created on first use); its registry is restored after
-    every run so programs cannot leave changes behind; leftover Wine processes are killed."""
+@contextlib.contextmanager
+def _wine(work: Path):
+    """The one shared Wine prefix (made on first use), for one program at a time. Afterwards its registry is put back, so
+    programs cannot leave changes behind, and leftover Wine processes are stopped. -> True if it was just made"""
     import fcntl
     (STATE / "home").mkdir(parents=True, exist_ok=True)
     WINE_PREFIX.parent.mkdir(parents=True, exist_ok=True)
-    trace = bool(a.get("trace"))
-    env = _wine_env(work, trace)
-    note = ""
+    env, snap = _wine_env(work, False), WINE_PREFIX / ".clean"
     with open(WINE_PREFIX.parent / "lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        if not (WINE_PREFIX / "system.reg").exists() or not (WINE_PREFIX / ".clean").exists():
+        new = not (WINE_PREFIX / "system.reg").exists() or not snap.exists()
+        if new:
             shutil.rmtree(WINE_PREFIX, ignore_errors=True)
-            run(["wine64", "wineboot", "-i"], timeout=180, cwd=str(work), env=dict(env, WINEDEBUG="-all"), allow_fail=True)
+            run(["wine64", "wineboot", "-i"], timeout=180, cwd=str(work), env=env, allow_fail=True)
             run([WINESERVER, "-w"], timeout=60, env=env, allow_fail=True)
-            snap = WINE_PREFIX / ".clean"
             snap.mkdir(exist_ok=True)
             for r in WINE_REGS:
                 if (WINE_PREFIX / r).exists():
                     shutil.copy(WINE_PREFIX / r, snap / r)
-            note = "(created the Wine prefix: first run takes longer)\n"
+        try:
+            yield new
+        finally:
+            run([WINESERVER, "-k"], timeout=30, env=env, allow_fail=True)
+            for r in WINE_REGS:
+                if (snap / r).exists():
+                    shutil.copy(snap / r, WINE_PREFIX / r)
+
+
+def _run_wine(pid, p: Path, a: dict, work: Path) -> str:
+    """Windows PE under Wine."""
+    trace = bool(a.get("trace"))
+    env = _wine_env(work, trace)
+    with _wine(work) as new:
+        note = "(created the Wine prefix: first run takes longer)\n" if new else ""
         exe = work / p.name
         shutil.copy(p, exe)
         for sib in p.parent.iterdir():  # DLLs and config next to it
@@ -2323,11 +2363,6 @@ def _run_wine(pid, p: Path, a: dict, work: Path) -> str:
                            stdin=(a.get("stdin") or "").encode(), env=env, allow_fail=True)
         except ToolError as err:
             rc, o, e = -1, "", str(err)
-        finally:
-            run([WINESERVER, "-k"], timeout=30, env=env, allow_fail=True)
-            for r in WINE_REGS:
-                if (WINE_PREFIX / ".clean" / r).exists():
-                    shutil.copy(WINE_PREFIX / ".clean" / r, WINE_PREFIX / r)
     err_lines = [l for l in e.splitlines() if not re.search(r"XDG_RUNTIME_DIR|nodrv_CreateWindow|Make sure that your display|"
                                                             r"fixme:|elf_search_auxv", l)]
     if trace:  # keep what the program itself does: DLLs, files outside C:\windows, registry writes, processes
@@ -3026,28 +3061,51 @@ def t_demangle(pid, a, out, work):
 # ---------------------------------------------------------------- browser_test
 
 _BROWSER_PY = r"""
-import json, sys, time
+import json, os, sys, time
 from playwright.sync_api import sync_playwright
-a = json.loads(sys.argv[1])
-res = {"console": [], "errors": [], "blocked": []}
-with sync_playwright() as p:
-    b = p.chromium.launch(args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"])
-    pg = b.new_page()
+a = json.loads(open(sys.argv[1]).read())
+LAYOUT = '''() => {
+  const W = document.documentElement.clientWidth, name = (e) => e.tagName.toLowerCase() + (e.id ? '#' + e.id :
+    typeof e.className === 'string' && e.className.trim() ? '.' + e.className.trim().split(/\\s+/)[0] : '');
+  const seen = (e) => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' ? r : null; };
+  const out = {width: W, full: Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0), wide: [], small: [],
+    meta: !!document.querySelector('meta[name=viewport]')};
+  if (out.full > W + 1) for (const e of document.querySelectorAll('body *')) {
+    const r = seen(e); if (r && r.right > W + 1 && out.wide.length < 4 && !out.wide.some((x) => x[2].contains(e))) out.wide.push([name(e), Math.round(r.right), e]);
+  }
+  out.wide = out.wide.map((x) => x.slice(0, 2));
+  if (W < 600) for (const e of document.querySelectorAll('button, a[href], input, select, [role=button]')) {
+    const r = seen(e); if (r && (r.height < 24 || r.width < 24) && out.small.length < 4) out.small.push([name(e), Math.round(r.width), Math.round(r.height)]);
+  }
+  return out;
+}'''
+SIZES = {"desktop": {"viewport": {"width": 1280, "height": 800}},
+         "phone": {"viewport": {"width": 390, "height": 844}, "device_scale_factor": 2, "is_mobile": True, "has_touch": True}}
+own = tuple(a["own"]) + ("data:", "blob:", "about:")
+
+def visit(b, size):
+    res = {"size": size, "console": [], "errors": [], "blocked": [], "dialogs": [], "downloads": []}
+    c, saved = b.new_context(**SIZES[size]), []
     def route(r):
-        u = r.request.url
-        if u.startswith(("file:", "data:", "blob:", "about:")):
+        if r.request.url.startswith(own):
             r.continue_()
         else:
-            res["blocked"].append(u[:200]); r.abort()
-    pg.route("**/*", route)
+            res["blocked"].append(r.request.url[:200])
+            r.abort()
+    def dialog(d):
+        res["dialogs"].append(f"{d.type}: {d.message}"[:300])
+        d.accept()
+    c.route("**/*", route)
+    pg = c.new_page()
     pg.on("console", lambda m: res["console"].append(f"[{m.type}] {m.text}"[:500]))
     pg.on("pageerror", lambda e: res["errors"].append(str(e)[:800]))
+    pg.on("dialog", dialog)
+    pg.on("download", lambda d: saved.append(d))
     pg.set_default_timeout(a["wait"] * 1000 + 5000)
     t0 = time.time()
-    pg.goto("file://" + a["page"], wait_until="load")
+    pg.goto(a["url"], wait_until="load")
     if a.get("upload"):
-        sel = a.get("selector") or "input[type=file]"
-        pg.set_input_files(sel, a["upload"])
+        pg.set_input_files(a.get("selector") or "input[type=file]", a["upload"])
     pg.wait_for_timeout(a["wait"] * 1000)
     if a.get("script"):
         try:
@@ -3055,30 +3113,108 @@ with sync_playwright() as p:
             res["script_result"] = json.dumps(v)[:6000] if v is not None else "undefined"
         except Exception as e:
             res["script_error"] = str(e)[:1500]
+        pg.wait_for_timeout(300)
+    for d in saved[:5]:
+        try:
+            f = d.path()
+            res["downloads"].append(f"{d.suggested_filename} ({os.path.getsize(f)} bytes) starts with {open(f, 'rb').read(120)!r}")
+        except Exception as e:
+            res["downloads"].append(f"{d.suggested_filename}: {str(e)[:200]}")
     res["title"] = pg.title()
     res["text"] = pg.evaluate("() => document.body ? document.body.innerText : ''")
+    res["layout"] = pg.evaluate(LAYOUT)
+    try:
+        pg.screenshot(path=f"{a['shot']}-{size}.png", animations="disabled", timeout=8000)
+    except Exception as e:
+        res["no_picture"] = str(e)[:200]
     res["seconds"] = round(time.time() - t0, 1)
+    c.close()
+    return res
+
+with sync_playwright() as p:
+    b = p.chromium.launch(args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"])
+    done = [visit(b, size) for size in a["sizes"]]
     b.close()
-print(json.dumps(res))
+print(json.dumps(done))
 """
 
 
+class _AppServer:
+    """The app's own web server, started on a scratch copy of the app; stopped again afterwards."""
+
+    def __init__(self, cmd: str, port: int, app: Path, env: dict, work: Path):
+        self.cmd, self.port, self.app, self.env, self.log = cmd, port, app, env, work / "server.log"
+
+    def __enter__(self):
+        import socket
+        with open(self.log, "wb") as f:
+            self.p = subprocess.Popen(["sh", "-c", self.cmd], cwd=str(self.app), env=self.env, stdin=subprocess.DEVNULL,
+                                      stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            with socket.socket() as s:
+                s.settimeout(1)
+                if s.connect_ex(("127.0.0.1", self.port)) == 0:
+                    return self
+            if self.p.poll() is not None:
+                break
+            time.sleep(0.2)
+        why = (f"it ended right away (exit code {self.p.returncode})" if self.p.poll() is not None
+               else f"nothing answers on 127.0.0.1:{self.port} after 60 s")
+        self.__exit__()
+        raise ToolError(f"the app's server did not start: {why}.\n--- its output ---\n{self.text()}")
+
+    def text(self) -> str:
+        return _tail(self.log.read_text(errors="replace"), 3000).strip() or "(nothing)"
+
+    def __exit__(self, *exc):
+        try:
+            os.killpg(self.p.pid, 9)
+        except ProcessLookupError:
+            pass
+        self.p.wait()
+
+
 def t_browser_test(pid, a, out, work):
-    page = resolve(pid, a.get("path") or "")
-    if page.suffix.lower() not in (".html", ".htm"):
-        raise ToolError("path must be an .html file in the project (write it with write_file first)")
-    wait = clamp(a.get("wait"), 0, 30, 2)
-    args = {"page": str(page), "wait": wait, "script": a.get("script") or "",
-            "selector": a.get("selector") or ""}
+    size = a.get("size") or "desktop"
+    args = {"sizes": ["desktop", "phone"] if size == "both" else [size], "wait": clamp(a.get("wait"), 0, 30, 2),
+            "script": a.get("script") or "", "selector": a.get("selector") or "", "shot": str(work / "shot"), "own": ["file:"]}
     if a.get("upload"):
         args["upload"] = str(resolve(pid, a["upload"]))
+    path, start = str(a.get("path") or ""), str(a.get("start") or "").strip()
+    if not start:
+        own = proj(pid) / "out" / path.lstrip("/")      # "index.html" instead of "out/index.html"
+        page = resolve(pid, path if (proj(pid) / path.lstrip("/")).exists() or not own.is_file() else f"out/{path.lstrip('/')}")
+        if page.suffix.lower() not in (".html", ".htm"):
+            raise ToolError("path must be an .html file in the project (write it with write_file first), or give start= "
+                            "(the command that starts the app's own server) and path='http://127.0.0.1:8000/'")
+        return _browse({**args, "url": page.as_uri()}, out, work)
+    m = re.match(r"(?:https?://(?:127\.0\.0\.1|localhost)(?::(\d{2,5}))?)?(/.*)?$", path)
+    if not m:
+        raise ToolError("with start, path is the address of the page, e.g. 'http://127.0.0.1:8000/' (only the app itself can be reached)")
+    port = int(m[1] or 8000)
+    try:
+        app, env, notes, _ = _app_prepare(pid, a, work)
+    except _DepsFailed as e:
+        return str(e)
+    env.setdefault("PORT", str(port))
+    with _AppServer(start, port, app, env, work) as srv:
+        res = _browse({**args, "url": f"http://127.0.0.1:{port}{m[2] or '/'}",
+                       "own": [f"http://127.0.0.1:{port}/", f"http://localhost:{port}/", f"ws://127.0.0.1:{port}/", f"ws://localhost:{port}/"]}, out, work)
+        ended = srv.p.poll()
+        return "\n".join(notes + [res, "--- the app's server " + ("(still running, now stopped)" if ended is None else
+                                  f"STOPPED BY ITSELF, exit code {ended}") + " ---", srv.text()])
+
+
+def _browse(args: dict, out: Path, work: Path) -> str:
     (work / "b.py").write_text(_BROWSER_PY)
+    (work / "b.json").write_text(json.dumps(args))
     env = {"PATH": "/venv/bin:/usr/bin:/bin", "HOME": str(work), "PLAYWRIGHT_BROWSERS_PATH": "/opt/pw",
            "TMPDIR": "/tmp"}
-    hard = wait + 60
+    hard = (args["wait"] + 45) * len(args["sizes"])
     # own process group so a hung page's chromium processes are all killed (no RLIMIT_AS: chromium
     # reserves huge address space; the container's memory limit applies)
-    pr = subprocess.Popen(["/venv/bin/python", "-I", str(work / "b.py"), json.dumps(args)], cwd=str(work),
+    pr = subprocess.Popen(["/venv/bin/python", "-I", str(work / "b.py"), str(work / "b.json")], cwd=str(work),
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
         ob, eb = pr.communicate(timeout=hard)
@@ -3092,26 +3228,59 @@ def t_browser_test(pid, a, out, work):
         os.killpg(pr.pid, 9)  # leftovers, if any
     except ProcessLookupError:
         pass
-    if pr.returncode != 0 or not o.strip().startswith("{"):
+    if pr.returncode != 0 or not o.strip().startswith("["):
         tail = (e or o)[-2500:]
         if "Timeout" in tail:
             return ("PAGE HUNG: the page did not finish loading in time (a script or self-test on the page "
                     "blocks it, e.g. an infinite loop). Details:\n" + tail)
         raise ToolError("browser run failed:\n" + tail)
-    r = json.loads(o)
-    parts = [f"title: {r.get('title')!r}   ({r.get('seconds')}s)"]
+    parts, first = [], None
+    for r in json.loads(o):
+        parts += _browser_report(r, first)
+        first = first or r
+        shot = work / f"shot-{r['size']}.png"
+        if shot.is_file():
+            name = f"page-{time.strftime('%Y%m%d-%H%M%S')}-{r['size']}.png"
+            (out / "screens").mkdir(parents=True, exist_ok=True)
+            shutil.copy(shot, out / "screens" / name)
+            parts.append(f"[image: screens/{name}]")
+        elif r.get("no_picture"):
+            parts.append("(no picture: " + r["no_picture"] + ")")
+    return "\n".join(parts)
+
+
+def _browser_report(r: dict, first: dict | None) -> list[str]:
+    """What the page did at one size. first: the same page at the size before; only what differs is said again."""
+    lay = r.get("layout") or {}
+    parts = [("\n" if first else "") + f"== {r['size']} ({lay.get('width')} px wide) · title: {r.get('title')!r}   ({r.get('seconds')}s)"]
     parts.append("uncaught errors: " + ("none" if not r["errors"] else "\n  " + "\n  ".join(r["errors"][:15])))
+    bad = []
+    if lay.get("full", 0) > lay.get("width", 0) + 1:
+        bad.append(f"the page is wider than the screen ({lay['full']} px on {lay['width']} px), so it scrolls sideways"
+                   + ("; too wide: " + ", ".join(f"{n} (ends at {x} px)" for n, x in lay["wide"]) if lay.get("wide") else ""))
+    if r["size"] == "phone" and not lay.get("meta"):
+        bad.append("no <meta name=viewport content='width=device-width, initial-scale=1'>: phones show the page tiny")
+    if lay.get("small"):
+        bad.append("too small to tap: " + ", ".join(f"{n} ({w}x{h} px)" for n, w, h in lay["small"]))
+    parts.append("layout: " + ("; ".join(bad) if bad else "fits the screen"))
     if r["blocked"]:
         parts.append("blocked network requests (the page must work offline): " + ", ".join(r["blocked"][:10]))
-    parts.append("console (" + str(len(r["console"])) + " lines):" +
-                 ("\n  " + "\n  ".join(r["console"][-60:]) if r["console"] else " none"))
+    for k, what in (("dialogs", "dialogs (answered with OK)"), ("downloads", "files the page saved")):
+        if r[k]:
+            parts.append(f"{what}: " + " | ".join(r[k][:8]))
+    if not first or r["console"] != first["console"]:
+        parts.append("console (" + str(len(r["console"])) + " lines):" +
+                     ("\n  " + "\n  ".join(r["console"][-60:]) if r["console"] else " none"))
     if "script_result" in r:
         parts.append("script result: " + r["script_result"])
     if "script_error" in r:
         parts.append("script error: " + r["script_error"])
     txt = r.get("text") or ""
-    parts.append(f"visible page text ({len(txt)} chars):\n" + txt[:4000] + ("\n[...]" if len(txt) > 4000 else ""))
-    return "\n".join(parts)
+    if first and txt == first.get("text"):
+        parts.append("visible page text: the same")
+    else:
+        parts.append(f"visible page text ({len(txt)} chars):\n" + txt[:4000] + ("\n[...]" if len(txt) > 4000 else ""))
+    return parts
 
 
 # ---------------------------------------------------------------- self-test (for the UI, not the model)

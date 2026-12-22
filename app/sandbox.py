@@ -128,6 +128,14 @@ def alive() -> bool:
         return False
 
 
+def _ready(result: Path) -> bool:
+    """The runner's result is a plain file; a tool may have put something else in its place, which the runner clears."""
+    try:
+        return stat.S_ISREG(os.lstat(result).st_mode)
+    except OSError:
+        return False
+
+
 def call(pid: int, tool: str, args: dict, timeout: int) -> str:
     if not alive():
         raise SandboxError("the analysis sandbox (rebench-sandbox container) is not running")
@@ -140,7 +148,7 @@ def call(pid: int, tool: str, args: dict, timeout: int) -> str:
     os.replace(tmp, d / "job.json")
     deadline = time.time() + timeout
     try:
-        while not (d / "result.json").exists():
+        while not _ready(d / "result.json"):
             if time.time() > deadline:
                 raise SandboxError(f"{tool} did not finish within {timeout}s")
             if not alive():

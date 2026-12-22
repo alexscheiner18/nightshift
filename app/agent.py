@@ -24,6 +24,8 @@ OLLAMA = os.environ.get("OLLAMA_URL", "http://host.docker.internal:11434")
 KEEP_ALIVE = os.environ.get("KEEP_ALIVE", "30m")
 NUM_THREAD = int(os.environ.get("NUM_THREAD", "8"))
 MAX_TURNS = int(os.environ.get("MAX_TURNS", "80"))
+APP_TURNS = int(os.environ.get("APP_TURNS", "120"))   # building takes more steps than looking: write, test, fix, look again
+ROOM = 0.7        # of the context: from here on older tool results are shortened (get_output shows them in full again)
 MAX_GLITCHES = 3  # malformed model output (e.g. broken tool-call XML) retried per run
 VRAM_GB = float(os.environ.get("VRAM_GB", "12"))      # usable GPU memory across both cards
 RESERVE_GB = float(os.environ.get("RESERVE_GB", "6"))  # RAM always left for other services
@@ -183,7 +185,7 @@ def system_prompt(pid: int, task: str = "") -> str:
                "passwords, tokens or personal data in a query or URL.\n\n") if web.enabled(pid) else ""
     web_txt += mcp_client.prompt(pid)
     if creator.is_app(pid):
-        return creator.prompt(pid, task, web_txt, memory.prompt_block(pid, task))
+        return creator.prompt(pid, task, web_txt + hw, memory.prompt_block(pid, task))
     return f"""You are a careful reverse-engineering analyst. You examine files the user uploaded, \
 and you can only see them through your tools.
 
@@ -292,6 +294,20 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
     live(run_id, ctx_used=ctx_used, num_ctx=num_ctx, last_stats=stats)
     return {"thinking": thinking, "content": content, "tool_calls": calls, "stats": stats}
 
+def make_room(messages: list[dict], num_ctx: int, keep: int = 16) -> tuple[int, int]:
+    """Shortens older, long tool results in what the model sees. -> (how many, about how many tokens that freed)
+    All or nothing: a changed history has to be read again from the start, so it must be worth it."""
+    old = [m for m in messages[:-keep] if m["role"] == "tool" and len(m["content"]) > 1500 and m["content"].startswith("[step ")]
+    freed = sum(len(m["content"]) - 700 for m in old) // 4
+    if freed < 0.08 * num_ctx:
+        return 0, 0
+    for m in old:
+        sid = m["content"][6:m["content"].index("]")]
+        m["content"] = (m["content"][:600].rstrip()
+                        + f"\n[the rest was left out to make room: get_output(step_id={sid}) shows it again]")
+    return len(old), freed
+
+
 # ---------------------------------------------------------------- the run
 
 VISION: dict[str, bool] = {}
@@ -344,15 +360,22 @@ async def run_agent(run_id: int):
         db.add_step(run_id, "status", f"Tools: core + {', '.join(cats)} "
                                       f"({len(registry.RUN_TOOLS[run_id])} of {len(tools.schemas(run_id))}; the model can load more)")
         wrap_up_sent, empty_nudges, gen_total, glitches = False, 0, 0, 0
-        for turn in range(MAX_TURNS):
+        turns = APP_TURNS if creator.is_app(pid) else MAX_TURNS
+        for turn in range(turns + 2):      # two more, only for the answer, when it still asks for a tool on its last turn
             check_cancel(run_id)
-            last = turn == MAX_TURNS - 1
+            last = turn >= turns - 1
             ctx_used = LIVE.get(run_id, {}).get("ctx_used", 0)
-            if not wrap_up_sent and (ctx_used > 0.8 * num_ctx or turn >= MAX_TURNS - 4):
+            if ctx_used > ROOM * num_ctx:
+                n, freed = make_room(messages, num_ctx)
+                if n:
+                    ctx_used = max(0, ctx_used - freed)
+                    db.add_step(run_id, "status", f"Shortened {n} older results to make room for more work.")
+            if not wrap_up_sent and (ctx_used > 0.8 * num_ctx or turn >= turns - 4):
                 why = "context is nearly full" if ctx_used > 0.8 * num_ctx else "step limit is near"
-                messages.append({"role": "user", "content":
-                                 f"[system] The {why}. Record any remaining findings now with "
-                                 f"record_finding, then give your final answer."})
+                messages.append({"role": "user", "content": f"[system] The {why}. " + (
+                    "Make sure every file is saved and works, then give your final answer: what works, what does "
+                    "not yet, and what to do next (the user can ask you to carry on)." if creator.is_app(pid) else
+                    "Record any remaining findings now with record_finding, then give your final answer.")})
                 db.add_step(run_id, "status", f"Asked the model to wrap up ({why}).")
                 wrap_up_sent = True
             try:
@@ -384,6 +407,16 @@ async def run_agent(run_id: int):
                 messages.append({"role": "user", "content":
                                  "[system] Continue: call a tool, or give your final answer."})
                 continue
+            if last:                       # no tools were offered, it asked for one all the same
+                if turn == turns + 1 and res["content"].strip():
+                    answer = res["content"].strip()
+                    db.add_step(run_id, "answer", answer, meta=res["stats"])
+                    break
+                messages.append({"role": "assistant", "content": res["content"], "tool_calls": calls})
+                messages += [{"role": "tool", "tool_name": c.get("function", {}).get("name", "?"), "content":
+                              "[not run] No steps are left, so no more tools. Write your final answer now, in plain text."} for c in calls]
+                db.add_step(run_id, "status", "No steps are left: asked the model for its answer.")
+                continue
             if res["content"].strip():
                 db.add_step(run_id, "assistant", res["content"].strip(), meta=res["stats"])
             messages.append({"role": "assistant", "content": res["content"], "tool_calls": calls})
@@ -410,9 +443,7 @@ async def run_agent(run_id: int):
                     if "__unparsed__" in args:
                         raise tools.ToolError("your arguments were not valid JSON; send a JSON object")
                     if name not in registry.RUN_TOOLS.get(run_id, set()):
-                        cat = (registry.category_of(name) or ["?"])[0]
-                        registry.load(run_id, cat, tools.schemas(run_id))
-                        note += f"(loaded the '{cat}' category for {name})\n"
+                        note += f"({registry.load_for(run_id, name, tools.schemas(run_id))})\n"
                     try:
                         args = registry.validate(name, args, tools.schemas(run_id))
                     except ValueError as e:
@@ -439,11 +470,7 @@ async def run_agent(run_id: int):
                                   meta={"ok": ok, "ms": ms, "chars": len(out), **({"repeat_of": prior} if prior else {})})
                 if not prior:
                     registry.remember(run_id, name, args, sid, ok)
-                shown = out[:tools.MODEL_CAP]
-                if len(out) > tools.MODEL_CAP:
-                    shown += (f"\n[truncated: {len(out)} chars total. Call get_output(step_id={sid}, "
-                              f"offset={tools.MODEL_CAP}) for more, or use a narrower command.]")
-                messages.append({"role": "tool", "tool_name": name, "content": f"[step {sid}]\n{shown}"})
+                messages.append({"role": "tool", "tool_name": name, "content": f"[step {sid}]\n{tools.shown(name, out, sid)}"})
                 pics += images_in(pid, out) if vision else []
             if pics:   # screenshots go to the model as images; only the newest are kept in the context
                 for m in messages:
@@ -455,7 +482,7 @@ async def run_agent(run_id: int):
                 messages.append({"role": "user", "content": hint})
                 db.add_step(run_id, "status", "Several tool calls failed in a row; nudged the model to rethink.")
         else:
-            raise RunError(f"reached the {MAX_TURNS}-turn limit without a final answer")
+            raise RunError(f"reached the {turns}-turn limit without a final answer")
     except Cancelled:
         status, error = "cancelled", "cancelled by user"
         db.add_step(run_id, "status", "Cancelled.")
@@ -471,7 +498,7 @@ async def run_agent(run_id: int):
     finally:
         db.ex("UPDATE runs SET status=?, error=?, answer=?, finished=? WHERE id=?",
               status, error, answer, time.time(), run_id)
-        if status in ("done", "failed") and creator.is_app(pid):
+        if creator.is_app(pid):     # also when it was stopped: what it changed until then is in the app folder
             try:
                 n = creator.snapshot(pid, run_id, creator.summary(answer, run["prompt"]))
                 if n:

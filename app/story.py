@@ -234,9 +234,25 @@ def phrase(tool: str, args: dict | None) -> tuple[str, str]:
     if tool == "diff":
         return "compare", f" {_base(a.get('path_a'))} and {_base(a.get('path_b'))}"
     if tool == "deps_fetch":
-        pk = a.get("packages")
-        names = [re.split(r"[=<>~!\[ ]", str(x))[0] for x in (pk if isinstance(pk, list) else [pk]) if x]
-        return "get", " Python packages" + (": " + cut(", ".join(names), 40) if names else "")
+        pk, kind = a.get("packages"), a.get("kind")
+        names = [str(x) for x in (pk if isinstance(pk, list) else [pk]) if x]
+        if kind == "go" or not kind and any(re.match(r"[a-z0-9.-]+\.[a-z]{2,}/", x) for x in names):
+            kind, names = "go", [_base(re.sub(r"(/v\d+)?(@.*)?$", "", x)) for x in names]
+        else:
+            names = [re.split(r"[=<>~!\[ ]", x)[0] for x in names]
+            names = [x[:1] + x[1:].split("@")[0] for x in names]
+        what = {"go": " Go modules", "js": " web libraries"}.get(str(kind), " Python packages" if kind == "python" else " libraries")
+        return "get", what + (": " + cut(", ".join(names), 40) if names else "")
+    if tool == "manage_file":
+        act, to = a.get("action"), str(a.get("to") or "")
+        if act == "rename":
+            return "rename", f" {f} to {_base(to, 'another name')}"
+        if act == "copy":
+            return "copy", f" {f}" + (" into the app" if not str(a.get("path") or "").startswith("out/") else "")
+        return "delete", f" {f}"
+    if tool == "browser_test":
+        what = "the app" if has("start") else f
+        return "try", f" {what} " + {"phone": "at phone size", "both": "at phone and desktop size"}.get(str(a.get("size")), "in a browser")
     if tool == "web_read":
         host = re.sub(r"^https?://(www\.)?", "", str(a.get("url") or "")).split("/")[0]
         return "read", f" {cut(host or 'a web page', 40)}{look}"
@@ -260,7 +276,6 @@ def phrase(tool: str, args: dict | None) -> tuple[str, str]:
         "read_file": lambda: ("read", f" {f}"),
         "write_file": lambda: ("add", f" to {f}") if a.get("append") else ("write", f" {f}"),
         "edit_file": lambda: ("change", f" {f}"),
-        "browser_test": lambda: ("try", f" {f} in a browser"),
         "app_gui": lambda: ("try", " the app on a screen"),
         "hw_devices": lambda: ("list", " what’s plugged in"),
         "hw_job": lambda: ("stop", " the long job") if a.get("cancel") else ("check", " on the long job"),
@@ -328,6 +343,13 @@ def line(tool: str, text: str | None, ok: bool = True) -> str:
         best = next((x for x in reversed(rows) if re.search(r"\b\d+ (passed|failed)|^(ok|FAIL|PASS)\b", x)), None)
         if best:
             return cut(best.strip("= "), 180)
+    if tool == "browser_test":
+        errs = next((rows[i + 1] for i, x in enumerate(rows[:-1]) if x == "uncaught errors:"), None)
+        lay = next((x[8:] for x in rows if x.startswith("layout: ") and x != "layout: fits the screen"), None)
+        if errs or lay:
+            return cut(errs or _cap(lay), 180)
+        if "uncaught errors: none" in rows:
+            return "No errors" + (", and it fits the screen" if "layout: fits the screen" in rows else "")
     if tool == "file_info":
         best = next((x for x in rows if x.startswith("type:")), None)
         if best:

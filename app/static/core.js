@@ -160,10 +160,10 @@ function nameFromText(text) {
   if (out.length < line.length) while (small.test(out)) out = out.replace(small, "");   // cut short: don't end on "the"
   return capital(out.replace(/[\s.,:;?!"'“”]+$/, "").replace(/^["'“”]+/, ""));
 }
-const PLATFORMS = { web: "Web app", cli: "Command line", desktop: "Linux desktop", android: "Android" };
+const PLATFORMS = { web: "Web app", cli: "Command line", server: "For my server", desktop: "Linux desktop", android: "Android" };
 const isBench = (p) => p.name.startsWith("bench ");
 function iconFor(p) {
-  if (p.kind === "app") return { web: "window", android: "phone", desktop: "window" }[p.platform] || "term";
+  if (p.kind === "app") return { web: "window", server: "window", android: "phone", desktop: "window" }[p.platform] || "term";
   const name = p.name || p.project || "";
   if (/iphone|android|phone|\bapk\b/i.test(name)) return "phone";
   if (/\b(drive|disk|usb|ssd|sd card|stick)\b/i.test(name)) return "disk";

@@ -2,7 +2,10 @@
 
 Only list_files, get_output, record_finding, write_file and edit_file run in this (networked) app container.
 Every other tool is sent to the rebench-sandbox container (no network) via sandbox.py."""
+import difflib
 import json
+import re
+import shutil
 
 import addons
 import db
@@ -15,6 +18,22 @@ import sandbox
 import web
 
 MODEL_CAP = 6000  # chars of a tool result the model sees per call
+# More for these: a page get_output or web_read hands out (with its line on how to go on), a whole source file, test results.
+CAPS = {"get_output": MODEL_CAP + 300, "web_read": 12500, "read_file": 16000, "app_test": 12000, "app_gui": 9000}
+ENDS = {"app_test"}  # the result stands at the end: the middle is left out instead
+
+
+def shown(name: str, out: str, step_id: int) -> str:
+    """The part of a tool result the model sees, and how it gets the rest."""
+    cap = CAPS.get(name, MODEL_CAP)
+    if len(out) <= cap:
+        return out
+    if name in ENDS:
+        head = cap // 4
+        return (f"{out[:head]}\n[... {len(out) - cap} chars left out here: get_output(step_id={step_id}, offset={head}) "
+                f"shows them ...]\n{out[head - cap:]}")
+    return (f"{out[:cap]}\n[truncated: {len(out)} chars total. Call get_output(step_id={step_id}, offset={cap}) "
+            "for more, or use a narrower command.]")
 
 
 class ToolError(Exception):
@@ -251,16 +270,22 @@ SCHEMAS = [
         "small fixes to a big file use edit_file instead of rewriting it.",
         {"path": {"type": "string", "description": "File name or path inside out/"},
          "content": S, "append": {"type": "boolean"}}, ["path", "content"]),
-    _fn("edit_file", "Replace one exact piece of text in a file under out/ (it must occur exactly once). Use for "
-        "fixes to a file you wrote, instead of rewriting the whole file.",
-        {"path": S, "old": S, "new": S}, ["path", "old", "new"]),
+    _fn("edit_file", "Replace one exact piece of text in a file under out/ (it must occur exactly once, or give "
+        "all=true to replace every one). Use for fixes to a file you wrote, instead of rewriting the whole file. An "
+        "empty new takes the text out.",
+        {"path": S, "old": S, "new": S, "all": {"type": "boolean"}}, ["path", "old", "new"]),
     _fn("browser_test", "Open an HTML file from the project in a real headless browser (Chromium, offline) and "
-        "report uncaught JS errors, console output, the visible page text, and whether the page hangs. "
-        "upload: a project file to put into the page's file input (selector, default the first "
+        "report uncaught JS errors, console output, the visible page text, layout problems (too wide for the screen, "
+        "too small to tap), whether the page hangs, and a picture of the page you can see. size: desktop (default), "
+        "phone or both. upload: a project file to put into the page's file input (selector, default the first "
         "input[type=file]), as if the user picked it. wait: seconds to let it run after loading (default 2). "
-        "script: JavaScript run in the page afterwards; use return to get a value back, e.g. "
-        "\"return document.querySelector('#out').textContent\". Use it to prove an HTML tool works.",
-        {"path": P, "upload": S, "selector": S, "wait": I, "script": S}, ["path"]),
+        "script: JavaScript run in the page afterwards, before the picture; use return to get a value back, e.g. "
+        "\"document.querySelector('#add').click(); return document.querySelector('#out').textContent\". "
+        "start: for an app with its own web server, the command that starts it (run like app_test, e.g. "
+        "'python3 server.py'); path is then the address, e.g. 'http://127.0.0.1:8000/'.",
+        {"path": {"type": "string", "description": "HTML file in the project, e.g. 'out/index.html'; with start: the address"},
+         "size": {"type": "string", "enum": ["desktop", "phone", "both"]}, "upload": S, "selector": S, "wait": I, "script": S,
+         "start": S}, ["path"]),
     # ---- tool registry
     _fn("tool_catalog", "List the tool categories, which tools each has and which are loaded. Give objective "
         "(e.g. 'Go binary', 'router firmware', 'build an HTML decoder') to get a suggestion. Only call it when "
@@ -308,6 +333,10 @@ SCHEMAS = [
     _fn("read_file", "Read a text file (source code, config, README) with line numbers; offset/limit in lines. "
         "In an app project, paths are inside the app folder (e.g. 'main.py').",
         {"path": S, "offset": I, "limit": I}, ["path"]),
+    _fn("manage_file", "Delete, rename or copy a file or folder of the app. copy can also bring a file the user added "
+        "to the project (a picture, sample data) into the app: path 'logo.png', to 'assets/logo.png'.",
+        {"action": {"type": "string", "enum": ["delete", "rename", "copy"]}, "path": S,
+         "to": {"type": "string", "description": "rename and copy: the new path in the app folder"}}, ["action", "path"]),
     _fn("app_test", "Run a shell command on a scratch copy of the app in the offline sandbox: tests "
         "('python3 -m pytest -q', 'go test ./...', 'node tests.js'), a build ('go build -o dist/tool .'), or "
         "the program itself ('python3 main.py --help'). Installs requirements.txt from packages fetched with "
@@ -324,9 +353,13 @@ SCHEMAS = [
          "actions": {"type": "array", "items": {"type": "object"}},
          "wait": {"type": "number", "description": "seconds to wait after the actions before reading, default 1"}},
         ["command"]),
-    _fn("deps_fetch", "Download Python packages from PyPI (pre-built wheels only, with their dependencies) so "
-        "app_test can install them offline. Give exact pins when you can, e.g. ['rich==13.9.4', 'click'].",
-        {"packages": {"type": "array", "items": {"type": "string"}}}, ["packages"]),
+    _fn("deps_fetch", "Download libraries for the app, so it can use them offline. kind python (default): PyPI packages "
+        "(pre-built wheels only, with their dependencies), e.g. ['rich==13.9.4', 'click']; app_test installs them from "
+        "requirements.txt. kind go: Go modules, e.g. ['github.com/spf13/cobra@v1.8.1']; go.mod and go.sum are updated for "
+        "you. kind js: libraries for a web page from npm, e.g. ['chart.js@4.4.4']; copy the file you need into the app "
+        "with manage_file.",
+        {"packages": {"type": "array", "items": {"type": "string"}},
+         "kind": {"type": "string", "enum": ["python", "go", "js"]}}, ["packages"]),
 ]
 
 SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypto", "r2", "decompile", "decompile_managed",
@@ -334,7 +367,7 @@ SANDBOXED = {"file_info", "strings", "hexdump", "search", "entropy", "find_crypt
              "yara", "binwalk_scan", "extract", "pcap", "sigrok", "python", "run", "gdb", "browser_test",
              "capa", "floss", "goresym", "demangle", "xrefs", "annotate", "svd", "disk", "metadata", "pdf_text", "app_test", "app_gui"}
 TIMEOUTS = {"decompile": 2500, "decompile_managed": 1300, "extract": 1000, "diff": 700, "pcap": 400, "sigrok": 700, "python": 320,
-            "run": 140, "gdb": 200, "browser_test": 140, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "disk": 1900, "metadata": 620, "pdf_text": 200, "app_test": 900, "app_gui": 400, "binwalk_scan": 320, "yara": 320}
+            "run": 140, "gdb": 200, "browser_test": 520, "capa": 960, "floss": 1260, "goresym": 660, "demangle": 60, "xrefs": 3200, "annotate": 3200, "svd": 300, "disk": 1900, "metadata": 620, "pdf_text": 200, "app_test": 900, "app_gui": 400, "binwalk_scan": 320, "yara": 320}
 
 
 
@@ -425,17 +458,89 @@ def t_write_file(pid, run_id, path, content, append=False, **_):
     return f"{'appended to' if append else 'wrote'} {rel} ({p.stat().st_size} bytes). Test it before you call it done."
 
 
-def t_edit_file(pid, run_id, path, old, new, **_):
+def t_edit_file(pid, run_id, path, old, new, **more):
+    every = bool(more.get("all"))
     p = _out_path(pid, path)
     creator.check_write(pid, str(path))
     if not p.is_file():
         raise ToolError(f"no such file under out/: {path}")
     t = p.read_text(encoding="utf-8")
+    if old not in t:
+        if all(re.match(r" {0,4}\d+  ", x) for x in old.splitlines() if x.strip()):   # copied with read_file's line numbers
+            old, new = (re.sub(r"(?m)^ {0,4}\d+  ", "", x) for x in (old, new))
+        old = _same_lines(t, old) or old
     n = t.count(old)
-    if n != 1:
-        raise ToolError(f"'old' text occurs {n} times; it must occur exactly once (include more surrounding text)")
+    if not n:
+        raise ToolError(f"'old' is not in {path} exactly like that. {_closest(t, old)}")
+    if n > 1 and not every:
+        at = [t.count("\n", 0, m.start()) + 1 for m in re.finditer(re.escape(old), t)]
+        raise ToolError(f"'old' occurs {n} times, on lines {', '.join(map(str, at[:12]))}{' and more' if n > 12 else ''}. Put more "
+                        "of the lines around the one you mean into 'old', or give all=true to replace every one.")
     p.write_text(t.replace(old, new), encoding="utf-8", newline="")
-    return f"edited {p.relative_to(db.project_dir(pid).resolve()).as_posix()} ({p.stat().st_size} bytes)"
+    return (f"edited {p.relative_to(db.project_dir(pid).resolve()).as_posix()} ({p.stat().st_size} bytes"
+            + (f", {n} places)" if n > 1 else ")"))
+
+
+def _same_lines(text: str, old: str) -> str | None:
+    """The piece of text that differs from old only in spaces at line ends, if there is exactly one."""
+    want, lines = [x.rstrip() for x in old.strip("\n").splitlines()], text.splitlines()
+    if not any(want):
+        return None
+    hits = [i for i in range(len(lines) - len(want) + 1) if lines[i].rstrip() == want[0]
+            and [x.rstrip() for x in lines[i:i + len(want)]] == want]
+    return "\n".join(lines[hits[0]:hits[0] + len(want)]) if len(hits) == 1 else None
+
+
+def _closest(text: str, old: str) -> str:
+    """For an edit that matched nothing: the lines in the file that look most like it."""
+    want, lines = [x.strip() for x in old.strip("\n").splitlines()], text.splitlines()
+    have = [x.strip() for x in lines[:20000]]
+    if not lines or not any(want):
+        return "Read the file with read_file and copy the text from there."
+    key = max(range(len(want)), key=lambda i: len(want[i]))      # its longest line says best where it belongs
+    near = difflib.get_close_matches(want[key], set(have), 1, 0.6)
+    if not near:
+        return "Nothing in the file looks like it: read it with read_file first."
+    i = max(0, have.index(near[0]) - key)
+    return "The closest lines are (copy them exactly, without the numbers):\n" + "\n".join(
+        f"{k:5}  {x[:300]}" for k, x in enumerate(lines[i:i + min(len(want), 30)], i + 1))
+
+
+def t_manage_file(pid, run_id, action, path, to="", **_):
+    base, p = db.project_dir(pid).resolve(), None
+    if action == "copy":           # from anywhere in the project, a file the user added included
+        rel = str(path).strip().lstrip("/")
+        p = next((x for x in ((base / "out" / rel).resolve(), (base / rel).resolve()) if base in x.parents and x.exists()), None)
+        if p and creator.is_app(pid) and creator.has_original(pid) and p.relative_to(base).parts[0] not in ("out", "deps"):
+            raise ToolError("clean room: nothing of the original app may be copied into the new one")
+    else:
+        p = _out_path(pid, path)
+        creator.check_write(pid, str(path))
+    if not p or not p.exists():
+        raise ToolError(f"no such file '{path}' (call list_files)")
+    name = p.relative_to(base).as_posix()
+    if action == "delete":
+        n = sum(1 for x in p.rglob("*") if x.is_file()) if p.is_dir() else 1
+        shutil.rmtree(p) if p.is_dir() else p.unlink()
+        return f"deleted {name}" + (f" ({n} files)" if n != 1 else "")
+    if not str(to or "").strip():
+        raise ToolError(f"{action} needs to=<the new path in the app folder>")
+    creator.check_write(pid, str(to))
+    q = _out_path(pid, to)
+    if q.is_dir() and not p.is_dir():
+        q = q / p.name
+    if q == p or p in q.parents:
+        raise ToolError("that is the same place")
+    if q.exists():
+        raise ToolError(f"there already is a {q.relative_to(base).as_posix()}: delete it first or take another name")
+    q.parent.mkdir(parents=True, exist_ok=True)
+    if action == "rename":
+        p.rename(q)
+    elif p.is_dir():
+        shutil.copytree(p, q)
+    else:
+        shutil.copyfile(p, q)
+    return f"{'renamed' if action == 'rename' else 'copied'} {name} to {q.relative_to(base).as_posix()}"
 
 
 def t_tool_catalog(pid, run_id, objective="", **_):
@@ -453,7 +558,7 @@ def t_load_tools(pid, run_id, category, **_):
 
 LOCAL = {"list_files": t_list_files, "get_output": t_get_output, "record_finding": t_record_finding,
          "tool_catalog": t_tool_catalog, "load_tools": t_load_tools,
-         "write_file": t_write_file, "edit_file": t_edit_file,
+         "write_file": t_write_file, "edit_file": t_edit_file, "manage_file": t_manage_file,
          "hw_devices": hardware.t_hw_devices, "hw_read": hardware.t_hw_read, "hw_write": hardware.t_hw_write,
          "hw_job": hardware.t_hw_job, "recall": memory.t_recall, "remember": memory.t_remember,
          "web_search": web.t_web_search, "web_read": web.t_web_read,
@@ -489,10 +594,12 @@ def execute(pid: int, run_id: int, name: str, args: dict) -> str:
     if name in SANDBOXED:
         if name == "python" and (site := addons.site_dirs()):
             args = {**args, "_site": site}
-        if name in ("app_test", "app_gui"):  # the sandbox needs the app's platform (it cannot read the database)
+        if name in ("app_test", "app_gui", "browser_test"):  # the sandbox can't read the database, so tell it about the app
             args = {**args, "_platform": creator.platform(pid)}
             if creator.stage(pid) == "spec":   # the analyst runs the ORIGINAL app (the uploads)
                 args["_originals"] = [f["name"] for f in db.q("SELECT name FROM files WHERE project_id=?", pid)]
+            else:
+                args["_uploads"] = [f["name"] for f in creator.added(pid)]
         try:
             return sandbox.call(pid, name, args, TIMEOUTS.get(name, 200))
         except sandbox.SandboxError as e:
