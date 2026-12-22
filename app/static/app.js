@@ -1393,14 +1393,16 @@ async function renderHardware() {
   const devBox = el("div");
   const logBox = el("div", { class: "hwlog" });
   const addMsg = el("span", { class: "small" });
-  const addName = el("input", { placeholder: "name, e.g. thinkpad", style: "width:11em" });
-  const addUrl = el("input", { type: "url", placeholder: "http://100.x.y.z:8765", style: "min-width:16em" });
-  const addTok = el("input", { type: "password", placeholder: "token from the installer", style: "min-width:16em", autocomplete: "off" });
+  const addName = el("input", { placeholder: "e.g. thinkpad" });
+  const addUrl = el("input", { type: "url", placeholder: "http://100.x.y.z:8765" });
+  const addTok = el("input", { type: "password", placeholder: "from the installer", autocomplete: "off" });
+  const fields = (name, url, tok) => el("div", { class: "hwfields" },
+    [["Name", name], ["Address", url], ["Token", tok]].map(([t, inp]) => el("label", {}, el("span", { class: "dim small", text: t }), inp)));
 
   function bridgeRow(b) {
-    const name = el("input", { value: b.name, style: "width:11em" });
-    const url = el("input", { type: "url", value: b.url, style: "min-width:16em" });
-    const tok = el("input", { type: "password", placeholder: "(saved; type to replace)", style: "min-width:16em", autocomplete: "off" });
+    const name = el("input", { value: b.name });
+    const url = el("input", { type: "url", value: b.url });
+    const tok = el("input", { type: "password", placeholder: "(saved; type to replace)", autocomplete: "off" });
     const msg = el("span", { class: "small" });
     const save = async () => {
       msg.textContent = "Saving…";
@@ -1414,26 +1416,30 @@ async function renderHardware() {
       catch (e) { msg.textContent = e.message; }
     };
     const h = b.health;
+    const edit = el("div", { hidden: true, class: "hwedit" }, fields(name, url, tok),
+      el("div", { class: "row" }, el("button", { text: "Save", onclick: save }), el("button", { class: "danger", text: "Remove", onclick: remove }), msg),
+      b.error ? "" : el("p", { class: "dim small", text: `${h.host} · bridge ${h.version} · Tools: ` + Object.entries(h.tools)
+        .map(([k, v]) => (v ? "✓ " : "✗ ") + k).join("  ") }));
     return el("div", { class: "hwbridge" },
-      el("div", { class: "row" }, name, url, tok, el("button", { text: "Save", onclick: save }),
-        el("button", { class: "ghost", text: "Remove", onclick: remove }), msg),
-      b.error ? el("p", { class: "err small", text: b.error })
-        : el("p", { class: "small" }, "✅ ", el("b", { text: h.host }), ` · bridge ${h.version}`,
-            h.test_mode ? el("b", { class: "bad", text: " · TEST MODE (emulated devices)" }) : "",
-            h.allow_writes ? "" : " · read-only", ` · ${gb(h.free_bytes)} free for images`,
-            el("div", { class: "dim small", text: "Tools: " + Object.entries(h.tools)
-              .map(([k, v]) => (v ? "✓ " : "✗ ") + k).join("  ") })));
+      el("div", { class: "row nowrap" }, el("span", { class: "sdot " + (b.error ? "bad" : "ok") }),
+        el("div", { class: "grow" }, el("b", { text: b.name }), h && h.test_mode ? el("span", { class: "dim", text: " (pretend devices for testing)" }) : "",
+          b.error ? el("div", { class: "err small", text: b.error })
+            : el("div", { class: "dim small", text: `Connected · ${b.devices.length} device${b.devices.length === 1 ? "" : "s"} · ${gb(h.free_bytes)} free for images` +
+                (h.allow_writes ? "" : " · read-only") })),
+        el("button", { class: "ghost small", text: "Edit", "aria-expanded": "false", onclick: (e) => {
+          edit.hidden = !edit.hidden; e.target.setAttribute("aria-expanded", String(!edit.hidden)); } })), edit);
   }
 
   function draw() {
-    bridgeBox.replaceChildren(...(hw.bridges.length ? hw.bridges.map(bridgeRow)
+    const testing = (b) => !!(b.health && b.health.test_mode);
+    bridgeBox.replaceChildren(...(hw.bridges.length ? [...hw.bridges].sort((a, b) => testing(a) - testing(b)).map(bridgeRow)
       : [el("p", { class: "dim", text: "No bridges yet. Add one below." })]));
-    const byBridge = hw.bridges.filter((b) => !b.error);
+    const byBridge = hw.bridges.filter((b) => !b.error).sort((a, b) => testing(a) - testing(b));
     devBox.replaceChildren(...(byBridge.length ? byBridge.flatMap((b) => [
       el("h3", { class: "small", text: `${b.name} (${b.health.host})` }),
-      ...(b.devices.length ? b.devices : [{ id: "", label: "nothing plugged in", ops: [] }]).map((d) => el("div", { class: "hwdev" },
-        el("span", { class: "mono small", text: d.id }), el("span", { class: "grow small", text: d.label }),
-        el("span", { class: "dim small", text: d.ops.join(", ") }),
+      ...(b.devices.length ? b.devices : [{ id: "", label: "nothing plugged in", ops: [] }]).map((d) => el("div", { class: "hwdev stack" },
+        el("span", { text: d.label || d.id }), d.id && el("span", { class: "mono dim", text: d.id }),
+        d.ops.length ? el("span", { class: "dim small", text: "Can do: " + d.ops.join(", ") }) : "",
         d.protected ? el("span", { class: "dim small", title: d.why_protected, text: "🔒 " + (d.why_protected || "protected") }) : ""))])
       : [el("p", { class: "dim", text: "No bridge is reachable right now." })]));
   }
@@ -1479,8 +1485,8 @@ async function renderHardware() {
         "freely, and must ask you before anything that changes or disturbs a device. Disks are imaged through " +
         "read-only access; flash and microcontrollers are backed up before any write." }),
       bridgeBox,
-      el("h3", { class: "small", text: "Add a bridge" }),
-      el("div", { class: "row" }, addName, addUrl, addTok, el("button", { text: "Add", onclick: add }), addMsg)),
+      el("details", { open: !hw.configured, style: "margin-top:12px" }, el("summary", { text: "Add a bridge" }), fields(addName, addUrl, addTok),
+        el("div", { class: "row" }, el("button", { text: "Add", onclick: add }), addMsg))),
     el("div", { class: "card" }, el("h2", { text: "Devices" }), devBox,
       el("p", { class: "dim small", text: "Disks with anything mounted are locked to health checks: unmount them to image. " +
         "On a Windows bridge, USB devices appear after you attach them (rebench-usb.ps1)." })),
@@ -1570,7 +1576,7 @@ async function renderMemory() {
         "writes down what's worth knowing next time: facts about that project's target, and general lessons. New runs " +
         "start with the relevant notes, and can search all earlier runs and findings with the recall tool " +
         `(${m.indexed} indexed). Fix or delete anything wrong here; a wrong note would mislead every later run.` }),
-      el("label", { class: "row", style: "margin:8px 0" }, onoff,
+      el("label", { class: "row check", style: "margin:8px 0" }, onoff,
         el("span", { text: "Use memory (off: runs neither read nor write notes, and recall is disabled)" }))),
     el("div", { class: "card" }, el("h2", { text: "Add a note" }), addBox,
       el("div", { class: "row", style: "margin-top:6px" }, scope, el("button", { text: "Add", onclick: add }), msg)),

@@ -139,6 +139,7 @@ input[type=file]::file-selector-button { font: inherit; background: var(--panel2
 .approval .decided { font-weight: 600; }
 .hwdev { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; border-bottom: 1px solid var(--line); }
 .hwdev:last-child { border-bottom: 0; }
+.hwdev.stack { flex-direction: column; gap: 2px; padding: 9px 0; overflow-wrap: anywhere; }
 .hwlog { max-height: 420px; overflow: auto; font-size: 12px; }
 .hwlog div { padding: 3px 0; border-bottom: 1px solid var(--line); }
 a.btn { display: inline-block; padding: 3px 12px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
@@ -182,7 +183,9 @@ header#top { flex-wrap: wrap; }
   .toolrow summary { flex-wrap: wrap; }
 }
 .engine { display: inline-block; color: var(--text); background: var(--panel2); border-radius: 6px; padding: 0 6px; margin-right: 8px; font-size: 11.5px; }
-.hwbridge { padding: 6px 0 4px; border-bottom: 1px solid var(--line); }
+.hwfields { display: grid; grid-template-columns: 1fr 2fr 2fr; gap: 10px; margin: 12px 0; }
+.hwfields span { display: block; margin-bottom: 4px; } .hwfields input { width: 100%; min-width: 0; }
+.hwbridge { padding: 10px 0; border-bottom: 1px solid var(--line); }
 .hwbridge:last-child { border-bottom: 0; }
 .memnote { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .memnote textarea { min-height: 44px; }
@@ -389,7 +392,8 @@ button.link:hover { text-decoration: underline; }
 @media (max-width: 600px) {
   header#top { gap: 0; padding-top: max(0px, env(safe-area-inset-top)); padding-bottom: 0; }
   .brand { padding: 12px 4px 12px 0; } .brand span { display: none; }
-  nav { flex: 1 0 calc(100% - 60px); margin: 0; }
+  nav { flex: 1 0 calc(100% - 60px); min-width: 0; margin: 0; }
+  .navlink.on, .more.on > summary { font-weight: 400; }   /* bold would push the menu onto a second line */
   .navlink { padding: 12px 9px; line-height: 20px; font-size: 14px; }
   .hostbar { order: 5; flex: 1 0 60%; }
   #jumpbtn { order: 6; border: 0; padding: 8px 12px; }
@@ -397,11 +401,13 @@ button.link:hover { text-decoration: underline; }
   button.link { min-height: 32px; } .answer button.link { min-height: 0; }
   #alerts { padding-bottom: 8px; }
   select, textarea, input:not([type=checkbox]):not([type=file]) { font-size: 16px; }
+  select { max-width: 100%; min-width: 0; }
+  .hwfields { grid-template-columns: minmax(0, 1fr); }
   button, .btn, select { min-height: 44px; }
   a.btn { display: inline-flex; align-items: center; }
   .prow { gap: 0; padding: 0; } .prow a { padding: 13px 4px; } .prow .tile { display: none; }
   body.home main { padding: 18px 12px 40px; } .hello { font-size: 25px; margin-bottom: 14px; }
-  .startbox input[type=text] { order: -1; flex-basis: 100%; } .startbox > .row > button { flex: 1; padding-inline: 8px; }
+  .startbox input[type=text] { order: -1; flex-basis: 100%; } .startbox > .row > button { flex: 1; } .startbox > .row > button:last-child { flex-basis: 100%; }
   .check { min-height: 44px; }
   .pick { min-width: 44px; margin-left: 0; }
   .pick input { width: 22px; height: 22px; }
