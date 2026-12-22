@@ -1,6 +1,6 @@
 """Checks vm/rebench_vm.py against the throwaway machine from make_guest.sh. Never point it at a machine you care about.
 
-  python3 check_vm.py /vm/sock [part ...]      parts: basics run files screen net power desktop
+  python3 check_vm.py /vm/sock [part ...]      parts: basics run shell files screen net power desktop
 """
 import json
 import os
@@ -11,7 +11,8 @@ import time
 import httpx
 
 SOCKET, ONLY = sys.argv[1], sys.argv[2:]
-N = "rebench-selftest"
+N = os.environ.get("MACHINE", "rebench-selftest")
+assert N.startswith("rebench-selftest"), "only ever a throwaway machine"
 C = httpx.Client(transport=httpx.HTTPTransport(uds=SOCKET), base_url="http://vm", timeout=200)
 good = bad = 0
 
@@ -73,10 +74,10 @@ def commands():
     t = time.time()
     x = run("(sleep 300; echo x) & echo started")
     ok("a program left in the background doesn't hold things up", x["out"] == "started\n" and time.time() - t < 3, x)
-    ok("... and is still running", run("pgrep -c -x sleep")["out"].strip() == "1")
+    ok("... and is still running", run("pgrep -c -f '^sleep 300$'")["out"].strip() == "1")
     post("end")
     time.sleep(0.5)
-    ok("ending everything ends it", run("pgrep -c -x sleep")["out"].strip() == "0")
+    ok("ending everything ends it", run("pgrep -c -f '^sleep 300$'")["out"].strip() == "0")
     x = run("head -c 3000000 /dev/zero | tr '\\0' x; echo END")
     ok("very long output: the end is kept", x["out"].endswith("xEND\n") and len(x["out"]) == 400_000 and x["left_out"][0] > 2_500_000, (len(x["out"]), x["left_out"]))
     ok("binary output doesn't break it", run("head -c 2000 /dev/urandom")["code"] == 0)
@@ -91,6 +92,15 @@ def commands():
                 out[i] = x["out"].strip()
     ok("several at once", [out.get(i) for i in ids] == list("12345"), out)
     ok("an unknown job is an error", C.get(f"/vm/{N}/run", params={"id": "99999-abcdefabcdef"}).status_code == 409)
+
+
+def shell():
+    """The command reaches the shell exactly as it was written, for both users."""
+    x = r"""a=one.txt; b='$HOME ${HOME} $$'; echo "${a%.txt} ${a#one} ${#a} $b" '${a}' "\$a" \\ $((2 + 3)) ${none:-other}; for i in 1 2; do printf '%s-%s;' "$i" "${i}x"; done; echo; echo é “q” `echo t` $(basename /x/y)"""
+    want = "one .txt 7 $HOME ${HOME} $$ ${a} $a \\ 5 other\n1-1x;2-2x;\né “q” t y\n"
+    ok("a command arrives as it was written", (r := run(x))["out"] == want and r["err"] == "", r)
+    desk_ready()
+    ok("... for the person who is logged in too", (r := run(x, desktop=True))["out"] == want and r["err"] == "", r)
 
 
 def files():
@@ -120,6 +130,29 @@ def desk_ready():
     time.sleep(1)
 
 
+# notes what the buttons do, and moves while one is held, until it is ended
+MOUSE = """
+import glob, os, select, struct, time
+f = [os.open(p, os.O_RDONLY | os.O_NONBLOCK) for p in glob.glob('/dev/input/event*')]
+out, held, end = open('/tmp/mouse', 'w', buffering=1), 0, time.time() + 20
+names = {272: 'left', 273: 'right', 274: 'middle', 29: 'ctrl', 42: 'shift'}
+while time.time() < end:
+    for d in select.select(f, [], [], 0.2)[0]:
+        data, moved = os.read(d, 24 * 64), 0
+        for i in range(0, len(data), 24):
+            kind, code, value = struct.unpack('HHi', data[i + 16:i + 24])
+            if kind == 1 and code in names: held = value if code > 99 else held; print(names[code] + str(value), file=out)
+            elif kind == 3 and code == 0 and held: print('moved', file=out)
+"""
+
+
+def mouse_does(*actions) -> list[str]:
+    """What arrives in the machine when these are done."""
+    run("rm -f /tmp/mouse; nohup python3 -c \"$P\" >/dev/null 2>&1 & while [ ! -e /tmp/mouse ]; do sleep 0.05; done".replace("$P", MOUSE), timeout=30)
+    post("act", actions=[*actions, {"wait": 0.6}])
+    return run("cat /tmp/mouse; pkill -x python3")["out"].split()
+
+
 def screen():
     desk_ready()
     t = time.time()
@@ -128,10 +161,9 @@ def screen():
     ok(f"a picture of {w} x {h} in {time.time() - t:.2f} s", r.content[:8] == b"\x89PNG\r\n\x1a\n" and w >= 640)
     run("rm -f /tmp/typed*")
     chars = "".join(map(chr, range(32, 127)))
-    post("act", actions=[{"click": [22, 16]}])
-    t = time.time()
-    while not run("pgrep -u tester bash")["out"].strip() and time.time() - t < 20:
-        time.sleep(0.5)
+    t = time.time()                  # the panel may not be there yet when the desktop is
+    while not run("pgrep -u tester bash")["out"].strip() and time.time() - t < 40:
+        post("act", actions=[{"click": [22, 16]}, {"wait": 2}])
     r = post("act", actions=[{"wait": 1.5}, {"type": "cat > /tmp/typed\n" + chars + "\nüa€\n"}, {"key": "ctrl+d"}, {"wait": 0.5}])
     ok("letters a US keyboard doesn't have are named", r["skipped"] == "ü€", r)
     t = time.time()
@@ -143,6 +175,13 @@ def screen():
     post("act", actions=[{"scroll": [w // 3, h // 3, -5]}, {"wait": 0.7}])
     b = call("GET", "screen").content
     ok("the mouse wheel scrolls", a != b)
+    # what the mouse did, as the machine's own input devices see it: three buttons, and a drag that holds the button on its way
+    seen = mouse_does({"move": [300, 200]}, {"right": [300, 200]}, {"key": "Escape"}, {"middle": [310, 210]}, {"drag": [100, 100, 500, 300]})
+    ok("the right and the middle button, and a drag from one place to the other", seen[:4] == ["right1", "right0", "middle1", "middle0"] and seen[4] == "left1" and seen[-1] == "left0" and seen[5:-1].count("moved") >= 10, seen)
+    seen = [x for x in mouse_does({"triple": [300, 200]}, {"click": [310, 210], "hold": "ctrl+shift"}) if x != "moved"]
+    ok("three clicks, and a click with two keys held", seen == ["left1", "left0"] * 3 + ["ctrl1", "shift1", "left1", "left0", "shift0", "ctrl0"], seen)
+    ok("a key that can't be held is refused", C.post(f"/vm/{N}/act", json={"actions": [{"click": [10, 10], "hold": "a"}]}).status_code == 400 == C.post(f"/vm/{N}/act", json={"actions": [{"type": "x", "hold": "ctrl"}]}).status_code)
+    ok("a drag that ends outside the screen is refused before it begins", C.post(f"/vm/{N}/act", json={"actions": [{"drag": [10, 10, w + 5, 5]}]}).status_code == 400)
     ok("a click outside the screen is refused", C.post(f"/vm/{N}/act", json={"actions": [{"click": [w + 5, 5]}]}).status_code == 400)
     ok("an unknown key is refused", C.post(f"/vm/{N}/act", json={"actions": [{"key": "Hyper"}]}).status_code == 400)
     ok("an unknown action is refused", C.post(f"/vm/{N}/act", json={"actions": [{"shell": "id"}]}).status_code == 400)
@@ -154,7 +193,9 @@ def reach(where, port):
 
 def net():
     post("net", net="open")
-    time.sleep(3)
+    t = time.time()                  # its network cable was only just plugged in
+    while not run("ip route show default")["out"].strip() and time.time() - t < 20:
+        time.sleep(0.3)
     # 1.1.1.1 stands for the internet, 192.168.122.1 for this server, 192.168.0.x/10.x for things at home
     home = run("ip route show default")["out"].split()[2]
     ok("open: reaches the internet and the server", (reach("1.1.1.1", 443), reach(home, 22)) == ("yes", "yes"), (reach("1.1.1.1", 443), reach(home, 22)))
@@ -169,7 +210,9 @@ def net():
     s = post("net", net="off")
     ok("off: nothing at all", s["net"] == "off" and reach("1.1.1.1", 443) == "no", s)
     s = post("net", net="open")
-    time.sleep(3)
+    t = time.time()
+    while reach("1.1.1.1", 443) == "no" and time.time() - t < 20:
+        time.sleep(0.3)
     ok("open again", s["net"] == "open" and reach("1.1.1.1", 443) == "yes" and reach(home, 22) == "yes", s)
     if lan:
         print("       (from an open network, for comparison: " + ", ".join(f"{reach(*a.split(':'))}" for a in lan) + ")")
@@ -233,9 +276,14 @@ def desktop():
     before = C.get(f"/vm/{N}/screen").content
     x = run("weston-flower >/dev/null 2>&1 & sleep 1.5; pgrep -c weston-flower", desktop=True)
     ok("a window opens on its desktop", x["out"].strip() == "1" and C.get(f"/vm/{N}/screen").content != before, x)
+    # right after the start, when the desktop is there but has not told anyone which screen is theirs
+    run("pkill weston-flower; systemctl --user unset-environment WAYLAND_DISPLAY; systemctl --user show-environment | grep -c WAYLAND_DISPLAY", desktop=True)
+    x = run("echo $WAYLAND_DISPLAY; weston-flower >/dev/null 2>&1 & sleep 1.5; pgrep -c weston-flower", desktop=True)
+    ok("... also while the desktop is still starting", x["out"].split() == ["wayland-1", "1"], x)
+    run("pkill weston-flower; WAYLAND_DISPLAY=wayland-1 systemctl --user import-environment WAYLAND_DISPLAY", desktop=True)
 
 
-ALL = {"basics": basics, "run": commands, "files": files, "screen": screen, "net": net, "power": power, "desktop": desktop}
+ALL = {"basics": basics, "run": commands, "shell": shell, "files": files, "screen": screen, "net": net, "power": power, "desktop": desktop}
 print(f"ready after {up()} s")
 for name in ONLY or ALL:
     print(name)

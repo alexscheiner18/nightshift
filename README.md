@@ -85,8 +85,9 @@ They are kept in the data volume (`app/addons.py`) and run only in the offline s
 **MCP servers** (Setup > Connected servers): connect servers that have a web address and tick the tools the model may use. Each project
 opts in; tools not marked read-only ask first. Addresses and tokens stay in the secrets volume (`app/mcp_client.py`).
 
-**Virtual machines**: a project can run things in one of the server's own virtual machines, after your OK. The machine's state is
-saved first and put back afterwards. See [virtual machines](docs/virtual-machines.md).
+**Virtual machines**: a project can work in one of the server's own virtual machines, after your OK: commands, installers, programs
+with windows, mouse and keyboard. The machine's state is saved first, and nothing is undone by itself: you go in, look at what it
+did, and put it back if you want. See [virtual machines](docs/virtual-machines.md).
 
 The system prompt requires the model to use `python` for any byte math and to **verify** recovered
 passwords/keys by running the binary before recording them. The first test showed why: the model found

@@ -16,6 +16,7 @@ services:
       RESERVE_GB: "6"      # RAM the pre-flight check always leaves for other services
       KEEP_ALIVE: "30m"    # unload the model after 30 min idle
       SEARX_URL: http://rebench-searxng:8080
+      COCKPIT_PORT: "${COCKPIT_PORT-9090}"   # where the button "Go in and look" leads; empty: no Cockpit here
     volumes:
       - rebench-data:/data
       - rebench-secrets:/secrets   # the Discord link; never mounted in the sandbox

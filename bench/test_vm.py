@@ -1,5 +1,5 @@
-"""Checks for the connection to virtual machines, RE Bench's side: asking, saving, putting back, the four tools, the pages'
-calls, and everything that can go wrong. The machine is a pretend one made here (its "disk" is a folder, its commands run
+"""Checks for the connection to virtual machines, RE Bench's side: asking, saving, what the user decides afterwards, the
+four tools, the pages' calls, and everything that can go wrong. The machine is a pretend one made here (its "disk" is a folder, its commands run
 for real); vm/test/ checks the real helper. Needs no network, model or live data:
 docker run --rm --network none --tmpfs /data:uid=10001 --tmpfs /jobs:uid=10001 --tmpfs /tmp:exec -v <repo>/app:/app:ro \\
   -v <repo>/bench:/b:ro -w /app rebench:latest python3 /b/test_vm.py"""
@@ -61,7 +61,9 @@ class Box:
         (self.disk / "etc/hostname").write_text("box\n")
         self.old.mkdir()
         self.on, self.since, self.net, self.saved, self.jobs = on, 0, "open", [], {}
+        self.starting = False               # is its desktop still starting?
         self.log, self.fail, self.has_agent, self.boot, self.desktop, self.size, self.skipped = [], {}, True, 0.3, True, (1280, 800), ""
+        self.ending, self.dark, self.locked = 0, False, False
 
     def state(self):
         up = self.on and self.has_agent and time.time() - self.since > self.boot
@@ -72,6 +74,17 @@ class Box:
         if on and not self.on:
             self.since = time.time()
         self.on = on
+
+    def goes_down(self, again, after=0.8):
+        """Like a real one: whoever asked for it is answered, and a moment later it is gone."""
+        self.ending = time.time()
+
+        def now():
+            self.jobs.clear()
+            self.on = self.ending = 0
+            self.turn(again)
+            self.since += 0.7               # it takes a little longer than being turned on
+        threading.Timer(after, now).start()
 
     def path(self, p):
         return self.disk / p.lstrip("/")
@@ -138,7 +151,7 @@ class Helper(http.server.BaseHTTPRequestHandler):
                 if not b.on:
                     raise No("the machine is off", 409)
                 f = io.BytesIO()
-                Image.new("RGB", b.size, (30, 60, 90)).save(f, "PNG")
+                Image.new("RGB", b.size, (0, 0, 0) if b.dark else (200, 0, 0) if b.locked else (30, 60, 90)).save(f, "PNG")
                 return self.answer(f.getvalue(), kind="image/png")
             if op == "state":
                 return self.answer(b.state())
@@ -157,6 +170,7 @@ class Helper(http.server.BaseHTTPRequestHandler):
                 return self.answer({"id": self.start(b, body)})
             if op == "act":
                 b.log.append(json.dumps(body["actions"]))
+                b.dark = b.dark == "for good" and b.dark
                 return self.answer({"did": len(body["actions"]), "skipped": b.skipped})
             if op == "end":
                 for j in b.jobs.values():
@@ -179,6 +193,8 @@ class Helper(http.server.BaseHTTPRequestHandler):
                                 "current": True, "disk": b.old / name})
             elif op in ("back", "forget"):
                 s = next((s for s in b.saved if s["name"] == body["name"]), None)
+                if not s and op == "forget":        # like the real one: gone is gone
+                    return self.answer(b.state())
                 if not s:
                     raise No("that saved state is gone", 404)
                 if op == "forget":
@@ -197,8 +213,15 @@ class Helper(http.server.BaseHTTPRequestHandler):
         here.mkdir(parents=True, exist_ok=True)
         b.path("/var/tmp").mkdir(parents=True, exist_ok=True)
         cmd = body["command"]
+        if "loginctl unlock-session" in cmd:
+            cmd, b.locked = "echo unlocked" if b.locked else "true", False
+        elif "is-system-running" in cmd:
+            cmd = "echo stopping; false" if b.ending else "echo running"
+        elif word := next((w for w in ("systemctl reboot", "poweroff") if w in cmd), None):
+            b.goes_down("reboot" in word)
+            cmd = cmd.replace(word, "true")
         if body.get("desktop") and not b.desktop:
-            cmd = "echo nobody is logged in >&2; exit 98"
+            cmd = f"echo 'nobody is logged in to the desktop of the machine{', but it has only just started' * b.starting}' >&2; exit 98"
         for d in ("/srv/rebench", "/var/tmp", "/home/"):
             cmd = cmd.replace(d, f"{b.disk}{d}")
         o, e = f"/tmp/box/{b.name}/o{n}", f"/tmp/box/{b.name}/e{n}"
@@ -233,12 +256,12 @@ def helper(on=True):
 
 # ---------------------------------------------------------------- made-up projects, runs and answers
 
-def project(kind="re", vm_name="box", **more):
+def project(kind="re", vm_name="box", after="back", **more):
     cols = {"name": "Test project", "created": time.time(), "model": "m", "num_ctx": 32768, "kind": kind, "platform": "cli" if kind == "app" else None, **more}
     pid = db.ex(f"INSERT INTO projects({','.join(cols)}) VALUES({','.join('?' * len(cols))})", *cols.values())
     db.project_dir(pid).mkdir(parents=True, exist_ok=True)
     if vm_name:
-        vm.save_settings(pid, vm_name)
+        vm.save_settings(pid, vm_name, after=after)
     return pid
 
 
@@ -291,7 +314,7 @@ def fresh(on=False):
     db.ex("DELETE FROM approvals")
     db.ex("UPDATE runs SET status='done' WHERE status='running'")
     box.fresh(on), other.fresh()
-    vm._since.clear(), vm._zoom.clear()
+    vm._zoom.clear()
 
 
 def last_use():
@@ -310,8 +333,9 @@ def test_settings():
     check("... and a call is refused", not ok and "no virtual machine is switched on" in tools_error(pid, r1), t)
     check("an unknown program gets no network, an own app the internet", vm.settings(pid)["net"] == "off" and vm.settings(app)["net"] == "internet")
     s = vm.save_settings(pid, "box")
-    check("switched on", s == {"vm": "box", "net": "off", "after": "back", "ask": True, "clean": False}, s)
-    check("the run has the four tools now, and is told about them", set(vm.TOOLS) <= names(r1) and "'box'" in vm.prompt(pid) and "no network" in vm.prompt(pid), vm.prompt(pid))
+    check("switched on: it stays as it is after a run, unless the user says otherwise", s == {"vm": "box", "net": "off", "after": "keep", "ask": True, "clean": False}, s)
+    check("the run has its tools now, and is told about them", set(vm.TOOLS) & names(r1) == {"vm_run", "vm_copy", "vm_screen"} and "'box'" in vm.prompt(pid) and "no network" in vm.prompt(pid)
+          and "the user goes in, looks at what you did" in vm.prompt(pid) and "leave the passwords in it alone" in vm.prompt(pid) and "vm_reset" not in vm.prompt(pid), vm.prompt(pid))
     check("another project still has none", not names(run(app)) & set(vm.TOOLS))
     for bad in ({"vm": "nope"}, {"vm": "box", "net": "wifi"}, {"vm": "box", "after": "later"}):
         try:
@@ -319,14 +343,15 @@ def test_settings():
             check(f"refused: {bad}", False)
         except vm.VmError as e:
             check(f"refused: {bad}", vm.settings(pid) == s, e)
-    s = vm.save_settings(pid, "box", net="open", after="keep", ask=False)
-    check("choices are kept", s == {"vm": "box", "net": "open", "after": "keep", "ask": False, "clean": False} and "never scan" in vm.prompt(pid) and "stays" in vm.prompt(pid), s)
+    s = vm.save_settings(pid, "box", net="open", after="back", ask=False)
+    check("choices are kept", s == {"vm": "box", "net": "open", "after": "back", "ask": False, "clean": False} and "never scan" in vm.prompt(pid) and "it is put back as it was" in vm.prompt(pid), s)
+    check("the model can only put it back where that happens by itself anyway", set(vm.TOOLS) <= names(r1) and "vm_reset" in vm.prompt(pid))
     check("switched off again", vm.save_settings(pid, None)["vm"] is None and not names(r1) & set(vm.TOOLS))
     re_ = project("app", rebuild=1, vm_name="box")
     (db.project_dir(re_) / "old.exe").write_bytes(b"MZ")
     db.ex("INSERT INTO files(project_id,name,size,sha256,created) VALUES(?,?,?,?,?)", re_, "old.exe", 2, "", time.time())
-    s = vm.save_settings(re_, "box", after="keep")
-    check("a clean-room rebuild always puts the machine back", s["after"] == "back" and s["clean"], s)
+    s = vm.save_settings(re_, "box")
+    check("a clean-room rebuild is one", s["clean"] and s["after"] == "back", s)
     helper(False)
     check("the helper is gone: no tools, no crash", not vm.schemas(re_) and vm.status() == {"set_up": False, "vms": [], "error": None})
     helper()
@@ -373,7 +398,7 @@ def test_use():
     u = last_use()
     check("when nobody asks more it is put back: off, and the new file is gone", u["state"] == "done" and u["note"] == "put back as it was" and not box.on and not box.path("/srv/rebench/made.txt").exists() and box.saved == [], (u, box.saved))
     log = pages.hardware_log()[0]
-    check("the log says so in plain words", log["say"] == "Worked in box" and "3 actions; put back as it was" in log["exact"] and len([x for x in pages.hardware_log() if x["project_id"] == pid]) == 1, log)
+    check("the log says so in plain words", log["say"] == "Worked in box" and log["how"] == "it was put back" and "3 actions; put back as it was" in log["exact"] and len([x for x in pages.hardware_log() if x["project_id"] == pid]) == 1, log)
     pid2 = project()
     vm.save_settings(pid2, "box", ask=False)
     r3 = run(pid2)
@@ -405,6 +430,20 @@ def test_answers():
         ok, t = use(pid, r2, "vm_run", command="id")
     agent.CANCEL.discard(r2)
     check("stopped while the question waits", not ok and time.time() - t0 < 4 and box.log == [], (t, time.time() - t0))
+    # the third answer: yes, and it may use the internet
+    fresh()
+    r5 = run(pid)
+    with Answer("approve", then=lambda: vm.save_settings(pid, "box", net="internet")) as user:
+        ok, t = use(pid, r5, "vm_run", command="id")
+    steps = [s["content"] for s in db.q("SELECT content FROM steps WHERE run_id=? AND kind='status'", r5)]
+    check("allowed with internet: that is what it gets, at once", ok and user.asked[0]["can_net"] and len(user.asked) == 1 and box.net == "internet" and "with internet, but cut off from the home network" in t
+          and steps == ["You approved the use of box.", "You changed its network: with internet, but cut off from your home network."], (t, steps, box.net))
+    vm.save_settings(pid, "box", net="off")
+    with Answer("approve", then=lambda: vm.save_settings(pid, None)):
+        over(r5), vm._finished(), vm._end_ready("1")
+        ok, t = use(pid, run(pid), "vm_run", command="id")
+    check("switched off for the project while the question waits: it isn't used", not ok and "no virtual machine is switched on" in t and not box.on, t)
+    vm.save_settings(pid, "box", after="back")
     # somebody turns the machine on while the question waits: that changes what the answer means
     fresh()
     r3 = run(pid)
@@ -486,8 +525,9 @@ def test_keep():
         over(rid)
         vm._finished()
         vm._end_ready("1")
-    check("changes stay, the machine is off", box.path("/srv/rebench/log.txt").read_text().split() == list("01234") and not box.on and last_use()["note"] == "what changed was kept, and it was turned off", last_use())
-    check("the newest three states from before are kept", len(box.saved) == 3 and [s["name"] for s in box.saved] == [f"rebench-{last_use()['id'] - k}" for k in (2, 1, 0)], box.saved)
+    check("changes stay, the machine is off", box.path("/srv/rebench/log.txt").read_text().split() == list("01234") and not box.on and last_use()["note"] == "what changed is still in it, and it was turned off", last_use())
+    check("the newest three states from before are kept, and the very first as long as it isn't decided", [s["name"] for s in box.saved] == [f"rebench-{last_use()['id'] - k}" for k in (4, 2, 1, 0)], box.saved)
+    check("... the user is asked about those that can still be undone", [x["id"] for x in vm.left("box")] == [last_use()["id"] - k for k in (0, 1, 2, 4)], vm.left("box"))
     box.saved.insert(0, {"name": "mine", "title": "by hand", "at": 1, "was": "off", "ours": False, "current": False, "disk": box.disk})
     box.saved.insert(0, {"name": "rebench-m123", "title": "Saved by you", "at": 1, "was": "off", "ours": True, "current": False, "disk": box.disk})
     rid = run(pid)
@@ -495,7 +535,12 @@ def test_keep():
     over(rid), vm._finished()
     box.fail["won't stop"] = True
     vm._end_ready("1")
-    check("what the user saved is never cleared away", {"mine", "rebench-m123"} <= {s["name"] for s in box.saved} and len(box.saved) == 5, box.saved)
+    check("what the user saved is never cleared away", {"mine", "rebench-m123"} <= {s["name"] for s in box.saved} and len(box.saved) == 6, box.saved)
+    vm.by_hand("box", "keep", {})
+    rid = run(pid)
+    use(pid, rid, "vm_run", command="true")
+    over(rid), vm._finished(), vm._end_ready("1")
+    check("once the user said it may stay, the first one goes the way of the others", len(box.saved) == 5 and len(vm.left("box")) == 1, (box.saved, vm.left("box")))
     check("a machine that doesn't shut down is turned off", not box.on and box.log.count("stop") >= 2, box.log[-6:])
     # the choice can still be changed while it is kept on
     fresh()
@@ -505,6 +550,246 @@ def test_keep():
     vm.save_settings(pid, "box", after="back")
     vm._end_ready("1")
     check("'put it back' chosen afterwards counts", last_use()["note"] == "put back as it was" and not box.path("/srv/rebench/new.txt").exists(), last_use())
+
+
+def _set_state(st):
+    db.ex("UPDATE vm_use SET state=? WHERE id=?", st, last_use()["id"])
+
+
+def end_of(rid, late=False):
+    """The run is over; late: and nobody came for as long as the machine waits."""
+    over(rid), vm._finished()
+    if late:
+        db.ex("UPDATE vm_use SET until=? WHERE state='ready' AND until IS NOT NULL", time.time() - 1)
+        vm._waited()
+
+
+def test_yours():
+    """What happens by default: the machine stays as the run left it, the user goes in, looks, and decides."""
+    has = lambda *files: [f for f in ("a", "b", "c", "mine") if box.path(f"/srv/rebench/{f}").exists()] == list(files)
+    page = lambda pid: {r["id"]: r["vm"] for r in main.get_project(pid)["runs"]}
+    import main
+    fresh()
+    pid = project(after="keep", name="Router")
+    r1 = run(pid)
+    with Answer("approve") as user:
+        ok, t = use(pid, r1, "vm_run", command="echo 1 > a")
+    check("the question says that nothing is undone, and that the user can", ok and user.asked[0]["facts"] == ["Its state is saved first. Afterwards nothing is undone: you can go in, look at what it did, and put it back if you want.",
+          "It has no network while the run uses it.", "Your OK covers this whole run, and what you ask next while it’s still on."], user.asked)
+    check("the model isn't told that it goes back", "Its state was saved.)" in t, t)
+    try:
+        tools.execute(pid, r1, "vm_reset", {})
+        t = "it did"
+    except tools.ToolError as e:
+        t = str(e)
+    check("the model can't put it back", "only the user puts this machine back" in t and has("a"), t)
+    for op in ("undo", "keep", "stop", "back"):
+        try:
+            vm.by_hand("box", op, {"use": last_use()["id"], "name": box.saved[0]["name"]})
+            check(f"{op} while the run works in it", False)
+        except vm.VmError as e:
+            check(f"{op} while the run works in it: not now", "stop the run first" in str(e) and has("a") and box.on, e)
+    end_of(r1)
+    u = last_use()
+    check("the run is done: it stays on for two hours, as it is", u["state"] == "ready" and 7190 < u["until"] - time.time() <= 7200 and box.on and box.net == "off" and has("a"), u)
+    v = page(pid)[r1]
+    check("the run's page can offer to go in, to put it back or to keep it", v["vm"] == "box" and v["state"] == "ready" and v["saved"] and not v["undone"] and not v["kept"] and v["cockpit"] == "9090", v)
+    check("... and the Hardware page too", [(x["project"], x["run_id"]) for x in vm.status()["vms"][0]["left"]] == [("Router", r1)], vm.status()["vms"][0])
+    # the next task
+    r2 = run(pid)
+    vm.run_starts(r2, pid)
+    ok, t = use(pid, r2, "vm_run", command="cat a; echo 2 > b")
+    check("the next task goes on right there, without a question", ok and "1" in t and not db.q("SELECT id FROM approvals WHERE run_id=?", r2), t)
+    check("... and the page shows it under the newest answer", page(pid)[r1] is None and page(pid)[r2]["state"] == "on", page(pid))
+    end_of(r2, late=True)
+    u = last_use()
+    check("two hours later it is turned off, nothing is undone", u["state"] == "done" and not box.on and has("a", "b") and len(box.saved) == 1 and u["undone"] is None and u["note"] == "what changed is still in it, and it was turned off", (u, box.saved))
+    check("the model knows that its work is still there", "in earlier runs is still in it" in vm.prompt(pid))
+    # the user goes in, much later
+    vm.by_hand("box", "look", {})
+    u = last_use()
+    check("'Go in and look' turns it on, with no more network than the run had", box.on and box.net == "off" and box.log[-1] == "start:off" and u["state"] == "ready" and u["looked"] and u["until"] is None, (u, box.log[-2:]))
+    vm._waited()
+    check("it isn't turned off while the user is in it", box.on and last_use()["state"] == "ready")
+    box.path("/srv/rebench/mine").write_text("by hand")
+    r3 = run(pid)
+    vm.run_starts(r3, pid)
+    ok, t = use(pid, r3, "vm_run", command="cat mine")
+    check("a task given meanwhile: goes on in it, no question", ok and "by hand" in t and not db.q("SELECT id FROM approvals WHERE run_id=?", r3), t)
+    end_of(r3, late=True)
+    check("... and afterwards it still stays on", box.on and last_use()["state"] == "ready" and last_use()["until"] is None, last_use())
+    check("a model that needs the memory doesn't take it from the user", vm.give_memory_back() == 0 and box.on and "box is on and holds 1 GB" in vm.memory_held(), vm.memory_held())
+    # another project wants it too
+    other_ = project(after="keep", name="Installer")
+    vm.save_settings(other_, "box", ask=False)
+    r4 = run(other_)
+    vm.run_starts(r4, other_)
+    check("a run of another project doesn't touch it", box.on and last_use()["state"] == "ready")
+    with Answer("deny") as user:
+        ok, t = use(other_, r4, "vm_run", command="echo 3 > c")
+    check("it wants to use it: always asked, and told what is in it", not ok and user.asked[0]["facts"][:2] == ["box is on right now and stays on. Its state is saved first. Afterwards nothing is undone: you can look at what it did, and put it back if you want.",
+          "What was done in it for “Router” is still there."], user.asked)
+    check("... a no leaves everything as it is", box.on and last_use()["state"] == "ready" and last_use()["run_id"] == r3 and len(box.saved) == 1, last_use())
+    over(r4)
+    r5 = run(other_)
+    with Answer("approve"):
+        ok, t = use(other_, r5, "vm_run", command="echo 3 > c")
+    first, second = db.q("SELECT * FROM vm_use ORDER BY id")
+    check("... a yes: saved as it is, while it is on", ok and box.saved[1]["was"] == "on" and first["state"] == "done" and first["undone"] is None and second["was_on"] and has("a", "b", "c", "mine"), (first, second, box.saved))
+    end_of(r5, late=True)
+    check("it was on before, so it stays on, with its normal network", box.on and box.net == "open" and last_use()["state"] == "done", (box.state(), last_use()))
+    check("both can be undone, the newest first", [x["project"] for x in vm.left("box")] == ["Installer", "Router"])
+    # the user decides
+    vm.by_hand("box", "undo", {"use": second["id"]})
+    check("the second is undone: the first one's work and the user's own are still there", has("a", "b", "mine") and box.on and [x["project"] for x in vm.left("box")] == ["Router"], (box.state(), vm.left("box")))
+    check("... the pages say so", page(other_)[r5]["undone"] and not page(pid)[r3]["undone"] and pages.hardware_log()[0]["how"] == "it was put back", (page(other_), pages.hardware_log()[0]))
+    check("... and its model is told", "is gone, it was put back since" in vm.prompt(other_) and "is still in it" in vm.prompt(pid))
+    vm.by_hand("box", "undo", {"use": first["id"]})
+    check("the first is undone: the machine is as it was before RE Bench used it", has() and not box.on and vm.left("box") == [], (box.state(), vm.left("box")))
+    vm.by_hand("box", "back", {"name": f"rebench-{second['id']}"})
+    check("changed your mind: the states are still there, and what comes back counts again", has("a", "b", "mine") and [x["project"] for x in vm.left("box")] == ["Router"], (box.saved, vm.left("box")))
+    vm.by_hand("box", "keep", {})
+    check("'Keep it like this': no more question, everything stays, its states too", has("a", "b", "mine") and vm.left("box") == [] and len(box.saved) == 2 and page(pid)[r3]["kept"], (box.state(), box.saved))
+
+    # decided right after the run, while it is still on
+    fresh()
+    rid = run(pid)
+    with Answer("approve"):
+        use(pid, rid, "vm_run", command="echo 1 > a")
+    end_of(rid)
+    vm.by_hand("box", "keep", {})
+    check("kept right after the run: turned off, like before it", has("a") and not box.on and last_use()["state"] == "done" and last_use()["kept"] and pages.hardware_log()[0]["how"] == "you kept what it did", (last_use(), pages.hardware_log()[0]))
+    rid = run(pid)
+    with Answer("approve") as user:
+        use(pid, rid, "vm_run", command="echo 2 > b")
+    check("the next run asks and saves again, and has nothing to say about kept things", len(user.asked) == 1 and len(box.saved) == 2 and len(user.asked[0]["facts"]) == 3, user.asked)
+    end_of(rid)
+    vm.by_hand("box", "look", {})
+    vm.by_hand("box", "keep", {})
+    check("kept while the user is in it: it stays on and gets its network back", box.on and box.net == "open" and last_use()["state"] == "done", (box.state(), last_use()))
+    rid = run(pid)
+    with Answer("approve"):
+        use(pid, rid, "vm_run", command="echo 3 > c")
+    end_of(rid)
+    vm.by_hand("box", "undo", {"use": last_use()["id"]})
+    check("put back right after the run", has("a", "b") and box.on and last_use()["state"] == "done" and last_use()["undone"] and vm.in_use() == [], last_use())
+
+    # kept on for the user to look, and another project asks for it
+    fresh()
+    rid = run(pid)
+    with Answer("approve"):
+        use(pid, rid, "vm_run", command="echo 1 > a")
+    end_of(rid)
+    r4 = run(other_)
+    vm.run_starts(r4, other_)
+    with Answer("approve") as user:
+        ok, t = use(other_, r4, "vm_run", command="cat a")
+    check("it waits for the user's look: asked first, then turned off and saved", ok and "1" in t and user.asked[0]["facts"][:3] == ["It is still on from an earlier run, for you to look at. It is turned off first, so programs that are open in it end.",
+          "Its state is saved first. Afterwards nothing is undone: you can go in, look at what it did, and put it back if you want.", "What was done in it for “Router” is still there."]
+          and [x.split(":")[0] for x in box.log if x[0] != "$" and x != "run"][-3:] == ["stop", "save", "start"], (user.asked, box.log))
+    end_of(r4)
+    # somebody turns it off, or on, by hand
+    box.turn(False)
+    vm._waited()
+    check("turned off from inside: RE Bench notices", last_use()["state"] == "done" and vm.in_use() == [], last_use())
+    vm.by_hand("box", "start", {})
+    check("turned on by hand before anything is decided: still without the network", box.on and box.net == "off", box.state())
+    vm.by_hand("box", "net", {})
+    check("... until the user gives it back", box.net == "open")
+    vm.by_hand("box", "stop", {})
+    rid = run(pid)
+    with Answer("approve"):
+        use(pid, rid, "vm_run", command="echo 2 > b")
+    end_of(rid)
+    vm.by_hand("box", "save", {"title": "After b"})
+    mine = box.saved[-1]["name"]
+    check("saved by hand right after a run: from there on it is the user's", last_use()["state"] == "done" and box.on and mine.startswith("rebench-m"), last_use())
+    vm.by_hand("box", "stop", {})
+    check("... turned off by hand too", not box.on and has("a", "b"))
+    time.sleep(0.01)
+    rid = run(pid)
+    with Answer("approve"):
+        use(pid, rid, "vm_run", command="echo 3 > c")
+    end_of(rid)
+    b, c = db.q("SELECT id FROM vm_use ORDER BY id DESC LIMIT 2")[::-1]
+    vm.by_hand("box", "back", {"name": mine})
+    check("back to a state saved by hand: only what came after it is undone", has("a", "b") and b["id"] in [x["id"] for x in vm.left("box")] and c["id"] not in [x["id"] for x in vm.left("box")], vm.left("box"))
+    vm.by_hand("box", "undo", {"use": b["id"]})
+    check("... back further", has("a") and b["id"] not in [x["id"] for x in vm.left("box")])
+    vm.by_hand("box", "back", {"name": mine})
+    check("... and forward again: its work is in the machine, so it counts again", has("a", "b") and b["id"] in [x["id"] for x in vm.left("box")] and c["id"] not in [x["id"] for x in vm.left("box")], vm.left("box"))
+    box.saved = [s for s in box.saved if s["name"] != f"rebench-{b['id']}"]
+    try:
+        vm.by_hand("box", "undo", {"use": b["id"]})
+        t = ""
+    except vm.VmError as e:
+        t = str(e)
+    check("its saved state was deleted elsewhere: said once, then no longer offered", "gone" in t and has("a", "b") and b["id"] not in [x["id"] for x in vm.left("box")], (t, vm.left("box")))
+
+    # a project that puts it back by itself, and the user wants to see it first
+    fresh()
+    back = project()
+    vm.save_settings(back, "box", ask=False)
+    rid = run(back)
+    use(back, rid, "vm_run", command="echo 1 > a")
+    end_of(rid)
+    check("nothing is asked about what is put back by itself", vm.left("box") == [])
+    vm.by_hand("box", "look", {})
+    end_of(rid, late=True)
+    vm.run_starts(run(pid), pid)
+    check("the user went in: it isn't put back under their hands", box.on and has("a") and [x["id"] for x in vm.left("box")] == [last_use()["id"]], last_use())
+    vm.by_hand("box", "undo", {"use": last_use()["id"]})
+    check("... until they say so", not box.on and has() and last_use()["undone"], last_use())
+    # it can't be turned off
+    fresh()
+    rid = run(pid)
+    with Answer("approve"):
+        use(pid, rid, "vm_run", command="echo 1 > a")
+    box.fail["stop"] = (1, "the server is busy", 409)
+    end_of(rid, late=True)
+    check("something goes wrong at the end: said, not hidden", last_use()["state"] == "stuck" and last_use()["note"] == "the server is busy" and vm.in_use()[0]["state"] == "stuck", last_use())
+    vm.by_hand("box", "release", {})
+    check("... the button tries again, and nothing was lost", last_use()["state"] == "done" and not box.on and has("a") and len(vm.left("box")) == 1, last_use())
+    # it never came to anything
+    fresh()
+    box.fail["start"] = (1, "broken", 409)
+    with Answer("approve"):
+        ok, t = use(pid, run(pid), "vm_run", command="id")
+    check("it never started: no question afterwards, no state left behind", not ok and vm.left("box") == [] and box.saved == [] and last_use()["state"] == "done", (t, box.saved, last_use()))
+
+    # a clean-room rebuild
+    fresh()
+    re_ = project("app", after="keep", rebuild=1, name="New app")
+    vm.save_settings(re_, "box", ask=False)
+    (db.project_dir(re_) / "old.exe").write_bytes(b"MZ")
+    (db.project_dir(re_) / "out").mkdir()
+    (db.project_dir(re_) / "out/new.py").write_text("1")
+    db.ex("INSERT INTO files(project_id,name,size,sha256,created) VALUES(?,?,?,?,?)", re_, "old.exe", 2, "", time.time())
+    r1 = run(re_)
+    creator.STAGE[re_] = "spec"
+    ok, t = use(re_, r1, "vm_copy", to_vm=["old.exe"])
+    check("clean room, first step: used without a question", ok and box.path("/srv/rebench/old.exe").exists(), t)
+    end_of(r1)
+    r2 = run(re_)
+    vm.run_starts(r2, re_)
+    creator.STAGE[re_] = "build"
+    check("... the machine still waits for the user to look", box.on and last_use()["state"] == "ready" and last_use()["run_id"] == r1)
+    with Answer("deny") as user:
+        ok, t = use(re_, r2, "vm_copy", to_vm=["new.py"])
+    check("second step: it has to be put back, so it asks", not ok and user.asked[0]["facts"][0] == "box is put back first to how it was before the first step, so nothing of the original is left in it. What was done in it since then is lost."
+          and "still there" not in " ".join(user.asked[0]["facts"]) and box.path("/srv/rebench/old.exe").exists(), (user.asked, t))
+    over(r2)
+    r3 = run(re_)
+    with Answer("approve"):
+        ok, t = use(re_, r3, "vm_copy", to_vm=["new.py"])
+    check("... with a yes the original is gone and the new app is in it", ok and not box.path("/srv/rebench/old.exe").exists() and box.path("/srv/rebench/new.py").exists() and last_use()["run_id"] == r3, t)
+    end_of(r3)
+    vm.by_hand("box", "keep", {})
+    box.saved.clear()
+    with Answer("approve", "approve") as user:
+        ok, t = use(re_, run(re_), "vm_run", command="id")
+        ok2, t2 = use(re_, db.one("SELECT max(id) AS id FROM runs")["id"], "vm_run", command="id")
+    check("what can't be undone any more keeps the next step out", not ok and not ok2 and "clean room" in t2, (t, t2))
 
 
 def test_trouble():
@@ -545,7 +830,7 @@ def test_trouble():
     check("it can't be put back: that is said, not hidden", u["state"] == "stuck" and u["note"] == "the disk is full" and vm.in_use()[0]["state"] == "stuck", u)
     box.fail["back"] = (1, "the disk is full", 409)
     ok, t = use(pid, run(pid), "vm_run", command="id")
-    check("... and no run uses it in that state", not ok and "could not be put back" in t, t)
+    check("... and no run uses it in that state", not ok and "something went wrong after its last use (the disk is full)" in t, t)
     out = vm.by_hand("box", "release", {})
     check("the button tries again", out["vms"][0]["use"] is None and last_use()["state"] == "done" and not box.on and not box.path("/srv/rebench/a.txt").exists(), out)
     fresh()
@@ -569,27 +854,31 @@ def test_trouble():
     check("the machine itself is gone: stuck, not 'done'", last_use()["state"] == "stuck", last_use())
     BOXES.update({"box": gone}), BOXES.update({"other": BOXES.pop("other")})
     # RE Bench is restarted in the middle
-    for st in ("getting", "on", "ready", "ending", "stuck"):
+    async def restarted(until):
+        t = asyncio.create_task(vm.watch())
+        for _ in range(60):
+            await asyncio.sleep(0.1)
+            if last_use()["state"] == until:
+                break
+        t.cancel()
+    for st in ("getting", "ending", "stuck", "on", "ready"):
         fresh()
         rid = run(pid)
         use(pid, rid, "vm_run", command="echo a > a.txt")
         over(rid, "failed")
-        db.ex("UPDATE vm_use SET state=?, until=?", st, time.time() + 500)
-
-        async def restarted():
-            t = asyncio.create_task(vm.watch())
-            for _ in range(60):
-                await asyncio.sleep(0.1)
-                if last_use()["state"] == "done":
-                    break
-            t.cancel()
-        asyncio.run(restarted())
-        check(f"restarted while '{st}': put back", last_use()["state"] == "done" and not box.on and box.saved == [], (last_use(), box.state()))
+        db.ex("UPDATE vm_use SET state=?, until=?", st, time.time() + 500 if st == "ready" else None)
+        asyncio.run(restarted("ready" if st in ("on", "ready") else "done"))
+        u = last_use()
+        if st in ("on", "ready"):
+            check(f"restarted while '{st}': waits its time, as after any run", u["state"] == "ready" and box.on and u["until"] - time.time() > 400, (u, box.state()))
+        else:
+            check(f"restarted while '{st}': put back", u["state"] == "done" and not box.on and box.saved == [], (u, box.state()))
     fresh()
     rid = run(pid)
     use(pid, rid, "vm_run", command="true")
     helper(False)
     over(rid)
+    _set_state("ending")
 
     async def no_helper():
         t = asyncio.create_task(vm.watch())
@@ -641,14 +930,58 @@ def test_commands():
     threading.Timer(0.7, restart).start()
     ok, t = use(pid, rid, "vm_run", command="sleep 3")
     check("it restarted meanwhile: waits until it is up, and says so", ok and "restarted" in t, t)
-    box.boot, box.desktop = 0.3, False
-    vm._since["box"] = time.time() - 100
-    ok, t = use(pid, rid, "vm_run", command="gedit &", desktop=True)
-    check("nobody logged in to the desktop: says what the user can do", not ok and "automatic login" in t, t)
-    vm._since["box"] = time.time() - 50
-    threading.Timer(2, setattr, [box, "desktop", True]).start()
+    box.boot = 0.3
+    # a restart or poweroff answers at once and happens a moment later: the call lasts until it has
+    use(pid, rid, "vm_run", command="echo 7 > kept; sleep 60 & echo $! > pid")
+    ok, t = use(pid, rid, "vm_run", command="echo done with it; systemctl reboot")
+    check("it restarts the machine: what it printed, and that it is up again", ok and "exit code: 0" in t and "done with it" in t and t.endswith("It is up again; programs started before are gone.") and box.on and not box.ending, t)
+    t0, (ok, t) = time.time(), use(pid, rid, "vm_run", command="cat kept")
+    check("... and the next command goes on, on the same disk", ok and t.endswith("--- stdout ---\n7") and "turned off" not in t and time.time() - t0 < 2, t)
+    ok, t = use(pid, rid, "vm_run", command="poweroff")
+    check("it turns the machine off: said, without 'no output'", ok and "turned itself off" in t and "The next command turns it on again" in t and "(no output)" not in t and not box.on, t)
+    check("... in the story too", story.line("vm_run", t, True).startswith("The machine turned itself off"), story.line("vm_run", t, True))
+    ok, t = use(pid, rid, "vm_run", command="cat kept")
+    check("... which it does", ok and "(box had been turned off; it is on again" in t and t.endswith("7") and box.on, t)
+    t0, (ok, t) = time.time(), use(pid, rid, "vm_run", command="echo shutdown -r +60; exit 3")
+    check("nothing is waited for when it isn't going down", ok and "exit code: 3" in t and "restarted" not in t and time.time() - t0 < 2, t)
+    # a program restarts it on its own, and the next command comes in that moment
+    box.goes_down(True, 0.4)
+    box.fail["run"] = (1, "the guest agent in the machine does not answer", 424)
+    n = len([x for x in box.log if x == "$ cat kept"])
+    ok, t = use(pid, rid, "vm_run", command="cat kept")
+    check("a command that came while it was going down runs once it is up again, once", ok and t.startswith("(box had just restarted. Programs that ran in it are gone.)\n") and t.endswith("7") and len([x for x in box.log if x == "$ cat kept"]) == n + 1, (t, box.log[-6:]))
+    box.goes_down(False, 0.4)
+    box.fail["run"] = (1, "the guest agent in the machine does not answer", 424)
+    ok, t = use(pid, rid, "vm_run", command="cat kept")
+    check("... the same when it was turning itself off", ok and "(box had been turned off; it is on again" in t and t.endswith("7") and box.on, t)
+    box.has_agent = False                   # no agent any more, still on
+    box.goes_down(False, 0.6)
+    threading.Timer(0.9, setattr, [box, "has_agent", True]).start()
+    ok, t = use(pid, rid, "vm_run", command="cat kept")
+    check("... and when its agent had gone first", ok and "(box had been turned off; it is on again" in t and t.endswith("7") and box.on, t)
+    box.goes_down(False, 0.5)
+    box.has_agent = False
+    threading.Timer(0.8, setattr, [box, "has_agent", True]).start()
+    ok, t = use(pid, rid, "vm_copy", from_vm=["/srv/rebench/kept"])
+    check("... copying waits too", ok and "copied /srv/rebench/kept" in t, t)
+    box.fail["run"] = (1, "the guest agent in the machine is set up to refuse guest-exec", 403)
+    t0, (ok, t) = time.time(), use(pid, rid, "vm_run", command="cat kept")
+    check("a refusal is told as it is", not ok and "set up to refuse guest-exec" in t and time.time() - t0 < 2, t)
+    box.fail.clear()
+    box.desktop = False
+    t0, (ok, t) = time.time(), use(pid, rid, "vm_run", command="gedit &", desktop=True)
+    check("nobody logged in to the desktop: says at once what to do about it", not ok and "automatic login" in t and "AutomaticLogin=<user>" in t and time.time() - t0 < 2, t)
+    box.starting = True
+    threading.Timer(2.5, setattr, [box, "desktop", True]).start()
     ok, t = use(pid, rid, "vm_run", command="echo window", desktop=True)
     check("the desktop is still starting: waits for it", ok and "window" in t, t)
+    ok, t = use(pid, rid, "vm_run", command="echo mine >&2; exit 98", desktop=True)
+    check("... a program that ends with the same code is no such thing", ok and "exit code: 98" in t and "mine" in t, t)
+    threading.Timer(1.2, setattr, [box, "desktop", False]).start(), threading.Timer(3.2, setattr, [box, "starting", False]).start()
+    time.sleep(1.4)
+    t0, (ok, t) = time.time(), use(pid, rid, "vm_run", command="gedit &", desktop=True)
+    check("... and nobody came after all", not ok and "automatic login" in t and 1 < time.time() - t0 < 8, t)
+    box.desktop = True
     ok, t = use(pid, rid, "vm_reset")
     check("reset: a clean machine again, on", ok and "back to how it was" in t and box.on and not box.path("/srv/rebench/x").exists() and box.net == "off" and len(box.saved) == 1, (t, box.state()))
     use(pid, rid, "vm_run", command="echo 1 > x")
@@ -661,7 +994,9 @@ def test_commands():
           and say("vm_reset") == ("Put the virtual machine back to its start", "Putting the virtual machine back to its start"), [say("vm_run", command="apt install nano"), say("vm_copy", to_vm=["out/dist/a.deb"]), say("vm_screen"), say("vm_reset")])
     for actions, want in (([{"click": [1, 2]}, {"wait": 1}], "Clicked in the virtual machine"), ([{"click": [1, 2]}, {"double_click": [3, 4]}, {"key": "Return"}], "Clicked 2 times in the virtual machine"),
                           ([{"click": [1, 2]}, {"type": "North 3"}, {"key": "Return"}], "Typed “North 3” in the virtual machine"), ([{"key": "ctrl+s"}, {"key": "Return"}], "Pressed ctrl+s, Enter in the virtual machine"),
-                          ([{"scroll": [1, 2, 5]}], "Scrolled in the virtual machine"), ([{"wait": 5}], "Looked at the virtual machine’s screen"), ([1, None, "x", {}], "Looked at the virtual machine’s screen"),
+                          ([{"hotkey": ["ctrl", "s"]}], "Pressed ctrl+s in the virtual machine"), ([{"click": [1, 2], "hold": "ctrl"}, {"triple_click": [1, 2]}], "Clicked 2 times in the virtual machine"),
+                          ([{"scroll": [1, 2, 5]}], "Scrolled in the virtual machine"), ([{"drag": [1, 2, 3, 4]}, {"wait": 1}], "Dragged something in the virtual machine"), ([{"hover": [1, 2]}], "Moved the mouse in the virtual machine"),
+                          ([{"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [3, 4]}, {"scroll": [1, 2, 3]}], "Dragged something in the virtual machine"), ([{"middle_click": [1, 2]}], "Clicked in the virtual machine"), ([{"wait": 5}], "Looked at the virtual machine’s screen"), ([1, None, "x", {}], "Looked at the virtual machine’s screen"),
                           ([{"action": "type", "text": "ls"}], "Typed “ls” in the virtual machine"), ([{"action": "left_click", "coordinate": [1, 2]}], "Clicked in the virtual machine"),
                           ([{"type": "click", "x": 1, "y": 2}], "Clicked in the virtual machine"), ([{"x": 1, "y": 2}], "Clicked in the virtual machine"), ({"type": " "}, "Looked at the virtual machine’s screen")):
         check(f"in words: {actions}", say("vm_screen", actions=actions)[0] == want, say("vm_screen", actions=actions))
@@ -779,10 +1114,39 @@ def test_screen():
                                                  {"type": "click", "x": 5, "y": 5}, {"action": "wait"}, {"double_click": {"x": 1, "y": 2}}], wait=0)
     sent = json.loads(box.log[-1])
     check("a large screen is shown smaller, and clicks still land", "1600 x 900" in t and sent == [{"click": [160, 80]}, {"click": [16, 32]}, {"scroll": [1280, 720, 3]}, {"scroll": [2, 2, 5]}, {"type": "a"}, {"click": [8, 8]}, {"wait": 1.0}, {"double": [2, 3]}], (t, sent))
+    ok, t = use(pid, rid, "vm_screen", actions=[{"drag": [100, 100, 200, 300]}, {"drag": [[1, 2], [3, 4]]}, {"drag": {"to": [30, 40], "from": [10, 20]}}, {"action": "left_click_drag", "coordinate": [30, 40], "start_coordinate": [10, 20]},
+                                                 {"action": "drag", "x1": 10, "y1": 20, "x2": 30, "y2": 40}, {"middle_click": [5, 5]}, {"hover": [10, 10]}, {"action": "mouse_move", "coordinate": [100, 50]}, {"drag": [100, 100, 800, 450]}], wait=0)
+    sent = json.loads(box.log[-1])
+    check("dragging in every way a model may write it, hovering, the middle button", ok and sent == [{"drag": [160, 160, 320, 480]}, {"drag": [2, 3, 5, 6]}, *[{"drag": [16, 32, 48, 64]}] * 3, {"middle": [8, 8]}, {"move": [16, 16]}, {"move": [160, 80]}, {"drag": [160, 160, 1280, 720]}], (t, sent))
+    img = Image.open(next(iter(sorted((db.project_dir(pid) / "screens").glob("*"), key=lambda p: -p.stat().st_mtime_ns))))
+    check("... the ring is where the drag ended", any(img.getpixel((800 + d, 450))[0] > 150 for d in range(5, 12)), (img.size, [img.getpixel((800 + d, 450)) for d in range(5, 12)]))
+    ok, t = use(pid, rid, "vm_screen", actions=[{"triple_click": [5, 5]}, {"click": [5, 5], "hold": "ctrl"}, {"drag": [5, 5, 10, 10], "hold": ["Shift", "alt"]}, {"action": "click", "x": 5, "y": 5, "modifiers": "ctrl+shift"},
+                                                 {"scroll": [5, 5, -3], "hold": "ctrl"}, {"hotkey": ["ctrl", "s"]}, {"action": "press_key", "key": "F5"}, {"click": [5, 5], "hold": None}, {"key": "ctrl+a"}], wait=0)
+    sent = json.loads(box.log[-1])
+    check("three clicks, and a key held meanwhile", ok and sent == [{"triple": [8, 8]}, {"click": [8, 8], "hold": "ctrl"}, {"drag": [8, 8, 16, 16], "hold": "shift+alt"}, {"click": [8, 8], "hold": "ctrl+shift"},
+                                                                    {"scroll": [8, 8, -3], "hold": "ctrl"}, {"key": "ctrl+s"}, {"key": "F5"}, {"click": [8, 8]}, {"key": "ctrl+a"}], (t, sent))
     n = len(box.log)
-    for bad in ([{"click": "Save"}], [{"jump": 1}], ["x"], [{"click": [1, "b"]}], [{"wait": "long"}], [{"key": "a"}] * 41):
+    for bad in ([{"click": "Save"}], [{"click": [1, 2], "hold": "a"}], [{"type": "x", "hold": "ctrl"}], [{"click": [1, 2], "right_click": [1, 2]}], [{"drag": [1, 2]}], [{"drag": [1, 2, 3, "x"]}], [{"jump": 1}], ["x"], [{"click": [1, "b"]}], [{"wait": "long"}], [{"key": "a"}] * 41):
         ok, t = use(pid, rid, "vm_screen", actions=bad)
         check(f"told what is wrong: {json.dumps(bad)[:40]}", not ok and ("Actions look like" in t or "at most 40" in t) and len(box.log) == n, t)
+    # left alone it went dark and locked itself: the model gets it lit and open
+    box.size = (1280, 800)
+    lit = lambda: (lambda im: im.getpixel((5, 5)))(Image.open(next(iter(sorted((db.project_dir(pid) / "screens").glob("*"), key=lambda p: -p.stat().st_mtime_ns)))))
+    acts = lambda: [json.loads(x) for x in box.log if x.startswith("[")]
+    box.locked, box.log = True, []
+    ok, t = use(pid, rid, "vm_screen")
+    check("a locked screen is unlocked first", ok and lit() == (30, 60, 90) and not box.locked and acts() == [], (t, lit(), acts()))
+    box.dark, box.log = True, []
+    ok, t = use(pid, rid, "vm_screen", actions=[{"click": [10, 10]}], wait=0)
+    check("a dark one is woken up, before the click", ok and lit() == (30, 60, 90) and acts() == [[{"key": "shift"}], [{"click": [10, 10]}]], (t, lit(), acts()))
+    box.dark, box.log = "for good", []
+    t0, (ok, t) = time.time(), use(pid, rid, "vm_screen")
+    check("... one that stays dark is shown as it is", ok and lit() == (0, 0, 0) and acts() == [[{"key": "shift"}]] and time.time() - t0 < 6, (t, lit(), acts()))
+    box.dark = False
+    box.fail["run"] = (1, "the guest agent in the machine is set up to refuse guest-exec", 403)
+    ok, t = use(pid, rid, "vm_screen")
+    check("... the screen can be seen without the agent's help", ok and lit() == (30, 60, 90), t)
+    box.fail.clear()
     box.size = (1600, 1200)
     noise = Image.frombytes("RGB", (1600, 1200), os.urandom(1600 * 1200 * 3))
     real, vm.picture = vm.picture, lambda name: (lambda f: (noise.save(f, "PNG"), f.getvalue())[1])(io.BytesIO())
@@ -814,7 +1178,7 @@ def test_pages():
             r = (await ask("PUT", f"/api/projects/{pid}/vm", vm="box", ask=False)).json()
             check("switched on by the page", r["vm"] == "box" and r["ask"] is False, r)
             r = (await ask("PUT", f"/api/projects/{pid}/vm", net="internet")).json()
-            check("one choice changed, the rest stays", r == {"vm": "box", "net": "internet", "after": "back", "ask": False, "clean": False}, r)
+            check("one choice changed, the rest stays", r == {"vm": "box", "net": "internet", "after": "keep", "ask": False, "clean": False}, r)
             await ask("GET", "/api/projects/99999/vm", 404)
             r = await ask("POST", "/api/vm/box/start")
             check("turned on by hand: with its normal network", r.json()["vms"][0]["state"] == "on" and box.net == "open" and box.log[-1] == "start:open", box.log)
@@ -845,8 +1209,16 @@ def test_pages():
             r = (await ask("GET", "/api/vm")).json()["vms"][0]["use"]
             check("... and by whom", r["project"] == "Router" and r["state"] == "on" and r["run_id"] == rid, r)
             over(rid)
-            r = (await ask("POST", "/api/vm/box/release")).json()
-            check("released by hand: put back", r["vms"][0]["use"] is None and r["vms"][0]["state"] == "off", r["vms"][0])
+            p = (await ask("GET", f"/api/projects/{pid}")).json()["runs"][0]["vm"]
+            check("the run's page knows the machine", p["vm"] == "box" and p["saved"] == 1 and p["undone"] == 0 and p["state"] in ("on", "ready"), p)
+            r = (await ask("POST", "/api/vm/box/look")).json()
+            check("the user goes in", r["cockpit"] == "9090" and r["vms"][0]["use"]["looked"] == 1 and r["vms"][0]["use"]["until"] is None and r["vms"][0]["left"][0]["project"] == "Router", r["vms"][0])
+            await ask("POST", "/api/vm/box/undo", 404)
+            await ask("POST", "/api/vm/other/undo", 404, use=p["id"])
+            await ask("POST", "/api/vm/box/undo", 422, use="x")
+            r = (await ask("POST", "/api/vm/box/undo", use=p["id"])).json()
+            check("... and puts it back", r["vms"][0]["use"] is None and r["vms"][0]["state"] == "off" and r["vms"][0]["left"] == [], r["vms"][0])
+            check("... the run's page says so", (await ask("GET", f"/api/projects/{pid}")).json()["runs"][0]["vm"]["undone"] == 1)
             r = (await ask("GET", "/api/tools")).json()["tools"]
             check("the Tools page lists them", {t["name"] for t in r} >= set(vm.TOOLS) and next(t for t in r if t["name"] == "vm_run")["where"] == "app", [t["name"] for t in r if t["name"].startswith("vm")])
             check("not checked yet: nothing is claimed about them", (await ask("GET", "/api/tools")).json()["results"] is None)
@@ -920,7 +1292,7 @@ def test_run():
     db.ex("DELETE FROM approvals WHERE id=?", due)
 
 
-TESTS = {"settings": test_settings, "use": test_use, "answers": test_answers, "on": test_on_already, "keep": test_keep, "trouble": test_trouble,
+TESTS = {"settings": test_settings, "use": test_use, "answers": test_answers, "on": test_on_already, "keep": test_keep, "yours": test_yours, "trouble": test_trouble,
          "commands": test_commands, "copy": test_copy, "screen": test_screen, "pages": test_pages, "run": test_run}
 helper()
 for name, fn in TESTS.items():

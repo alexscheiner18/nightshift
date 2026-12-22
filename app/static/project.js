@@ -198,7 +198,16 @@ async function renderProject(pid, runId, tab) {
     const clockT = setInterval(words_, 1000);
     const end = () => { over = true; clearInterval(clockT); clearTimeout(timer); if (es) es.close(); };
     cleanup.push(end);
-    const reload = async () => { timer = null; try { s = await getStory(r.id); } catch { return; } if (over) return; Object.assign(r, { status: s.run.status, started: s.run.started, ctx_used: s.run.ctx_used }); if (sv) sv.set(s); draw(); };
+    const finish = () => { end(); stories.delete(r.id); refresh(); setTimeout(() => { if (alive) refresh(); }, 5000); };   // a rebuild queues its second run just after
+    const reload = async () => {
+      timer = null;
+      try { s = await getStory(r.id); } catch { return; }
+      if (over) return;
+      Object.assign(r, { status: s.run.status, started: s.run.started, ctx_used: s.run.ctx_used });
+      if (!active(r)) return finish();
+      if (sv) sv.set(s);
+      draw();
+    };
     (async () => {
       await reload();
       if (over || !alive) return;
@@ -213,11 +222,13 @@ async function renderProject(pid, runId, tab) {
         live = d.live || {}; words = d.say || "";
         if (active(d.run)) { Object.assign(r, d.run); if (began && !timer) timer = setTimeout(reload, 250); words_(); }
       });
-      es.addEventListener("end", () => { end(); stories.delete(r.id); refresh(); setTimeout(() => { if (alive) refresh(); }, 5000); });   // a rebuild queues its second run just after
+      es.addEventListener("end", finish);
     })();
     draw();
     return { id: r.id, node, draw, end };
   }
+
+  const machine = (r) => (r.vm && !active(r) ? vmAfter(r.vm, refresh) : null);       // the virtual machine it worked in, to look at
 
   // ---------------------------------------------------------------- the main column
   const col = el("div", { class: "col" });
@@ -254,7 +265,7 @@ async function renderProject(pid, runId, tab) {
       fill(below, !active(r) && work ? el("a", { class: "card nextq", href: `#/p/${pid}/r/${work.id}` }, el("span", { class: "pad on" }), el("span", { class: "grow" }, el("b", { text: "It’s on your next question now" }), el("small", { class: "cut", text: work.prompt })), ic("chev", "s"))
         : !active(r) ? other(later, plural(later.length, "newer question")) : null);
       if (now) now.draw();
-      else { const sig = JSON.stringify([r.answer, r.error, r.head, Object.keys(p.refs).length, p.findings.map((f) => f.id)]); if (sig !== view_.sig) { view_.sig = sig; fill(body, answer(r)); } }
+      else { const sig = JSON.stringify([r.answer, r.error, r.head, r.vm, Object.keys(p.refs).length, p.findings.map((f) => f.id)]); if (sig !== view_.sig) { view_.sig = sig; fill(body, answer(r), machine(r)); } }
     } };
     if (active(r)) { now = nowView(r, sv); body.append(now.node); } else sv.load().catch(() => {});
     fill(col, top, youAsked(r), below, body, sv.node);
@@ -273,7 +284,8 @@ async function renderProject(pid, runId, tab) {
     if (!w && now) { now.end(); now = null; vsig = ""; }
     if (w && (!now || now.id !== w.id)) { if (now) now.end(); now = null; vsig = ""; }
     const items = [...p.runs.filter((r) => !active(r)).map((r) => ({ at: r.finished || r.created, r, v: byRun.get(r.id) })), ...vs.filter((v) => !v.run_id).map((v) => ({ at: v.created, v }))].sort((a, b) => b.at - a.at);
-    const sig = JSON.stringify([items.map((x) => [x.r && x.r.id, x.v && x.v.n, x.r && x.r.status]), w && w.id]);
+    const vmRun = w ? null : p.runs.filter((r) => r.vm && !active(r)).sort((a, b) => b.id - a.id)[0];
+    const sig = JSON.stringify([items.map((x) => [x.r && x.r.id, x.v && x.v.n, x.r && x.r.status]), w && w.id, vmRun && vmRun.vm]);
     if (now) now.draw();
     if (sig === vsig) return;
     vsig = sig;
@@ -300,7 +312,7 @@ async function renderProject(pid, runId, tab) {
       if (opened.has(id)) d.open = true;
       return d;
     });
-    fill(col, live, rows.length ? el("section", { class: "versions" }, el("div", { class: "sect" }, el("h2", { class: "h2", text: "Versions" })), rows) : w ? null : empty());
+    fill(col, live, vmRun && machine(vmRun), rows.length ? el("section", { class: "versions" }, el("div", { class: "sect" }, el("h2", { class: "h2", text: "Versions" })), rows) : w ? null : empty());
   }
 
   /* Which files a version changed, and line by line how. */
@@ -581,7 +593,14 @@ async function renderProject(pid, runId, tab) {
     if (again) { again = false; refresh(); }
   }
   const seen = () => api("POST", `${at}/seen`).catch(() => {});
-  onBench = (h) => { if (vmLook) vmLook(); const mine = h.busy.some((b) => b.project_id === pid); if (mine !== p.runs.some((r) => r.status === "running")) refresh(); };
+  let vmWas = null, ranWas = null;       // what the machine is doing for this project: when that changes, the page does too
+  onBench = (h) => {
+    if (vmLook) vmLook();
+    const mine = h.busy.some((b) => b.project_id === pid), vm = JSON.stringify((h.vm || []).filter((u) => u.project_id === pid)), other = vmWas !== null && vm !== vmWas;
+    const ran = h.busy.map((b) => b.run_id).join(), turn = (!ran || ran !== ranWas) && p.runs.some((r) => r.status === "queued");      // it may have had its turn between two looks
+    vmWas = vm; ranWas = ran;
+    if (other || turn || mine !== p.runs.some((r) => r.status === "running")) refresh();
+  };
   const esc = (e) => { if (e.key === "Escape" && picked && !$("dialog[open]")) { picked = null; drawSide(); } };
   addEventListener("keydown", esc);
   const resized = () => { const d = $("dialog.sheet"); if (d) d.close(); drawSide(); };

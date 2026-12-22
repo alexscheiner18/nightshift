@@ -195,10 +195,10 @@ async function decide(a, decision, scope = "once") {
 /* The question a run waits on. big: on the project's own page, with everything there is to know. */
 function askCard(a, big) {
   const left = el("span", { class: "left" }), tick = () => { left.textContent = minutesLeft(a.until); };
-  const go = (decision, scope) => async (e) => {
+  const go = (decision, scope, first) => async (e) => {
     const all = node.querySelectorAll("button");
     all.forEach((b) => { b.disabled = true; });
-    try { await decide(a, decision, scope); } catch (err) { toast(err.message); all.forEach((b) => { b.disabled = false; }); }
+    try { if (first) await first(); await decide(a, decision, scope); if (first) toast("Allowed, with internet from now on. The project’s Hardware tab can change that."); } catch (err) { toast(err.message); all.forEach((b) => { b.disabled = false; }); }
   };
   const what = a.keys.length ? el("div", { class: "cmd mono" }, a.keys.map((k) => (k.key ? el("span", { class: "key", text: k.key }) : el("span", { text: k.text }))))
     : a.args ? el("pre", { class: "cmd mono", text: a.args, tabindex: 0 }) : null;
@@ -209,6 +209,7 @@ function askCard(a, big) {
     a.reason && el("p", { class: "fine", text: `Its reason: “${a.reason}”` }),
     el("div", { class: "acts" }, btn("Don’t allow", go("deny")), btn(a.yes || "Allow once", go("approve"), { cls: "ok" })),
     a.can_run && el("p", { class: "fine more" }, link(a.risk === "mcp" ? "Allow this tool for the whole run" : "Allow this port for the whole run", go("approve", "run"))),
+    a.can_net && el("p", { class: "fine more" }, link("Allow it, with internet to download what it needs", go("approve", "once", () => api("PUT", `/api/projects/${a.project_id}/vm`, { net: "internet" })))),
     el("details", { class: "det" }, el("summary", {}, ic("chev", "s"), "Exact details"), el("pre", { class: "exact", text: a.exact })),
     big && el("p", { class: "fine", text: "If you don’t answer, it carries on without it." }));
   tick();

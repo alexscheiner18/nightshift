@@ -15,7 +15,7 @@ IRREGULAR = {"run": ("ran", "running"), "read": ("read", "reading"), "find": ("f
              "keep": ("kept", "keeping"), "make": ("made", "making"), "copy": ("copied", "copying"),
              "try": ("tried", "trying"), "step": ("stepped", "stepping"), "map": ("mapped", "mapping"),
              "program": ("programmed", "programming"), "build": ("built", "building"),
-             "stop": ("stopped", "stopping"), "put": ("put", "putting")}
+             "stop": ("stopped", "stopping"), "put": ("put", "putting"), "drag": ("dragged", "dragging")}
 
 
 def _past(verb: str) -> str:
@@ -175,17 +175,17 @@ def _hw(tool: str, a: dict) -> tuple[str, str]:
 
 def _screen(actions) -> tuple[str, str]:
     """What it did with the machine's mouse and keyboard. The text it typed says most, then the clicks, then the keys."""
-    clicks, texts, keys, scrolled = 0, [], [], False
+    clicks, texts, keys, did = 0, [], [], set()
     for x in actions if isinstance(actions, list) else [actions]:
         x = _dict(x)
         kind = str(x.get("action") or ((x.get("type") or "click") if {"x", "y"} <= set(x) else next(iter(x), "")))
         v = x[kind] if kind in x else x.get("text") or x.get("key") or ""
         if kind in ("type", "text"):
             texts.append(str(v).strip())
-        elif kind in ("key", "keys", "press"):
-            keys.append("Enter" if str(v).lower() in ("return", "enter") else str(v))
-        elif kind == "scroll":
-            scrolled = True
+        elif kind in ("key", "keys", "press", "hotkey", "press_key"):
+            keys.append("Enter" if str(v).lower() in ("return", "enter") else "+".join(map(str, v)) if isinstance(v, list) else str(v))
+        elif kind in ("drag", "left_click_drag", "drag_and_drop", "move", "mouse_move", "hover", "scroll"):
+            did.add("drag" if "drag" in kind else "scroll" if kind == "scroll" else "move")
         elif kind not in ("wait", "sleep", ""):
             clicks += 1
     said, where = " ".join(t for t in texts if t), " in the virtual machine"
@@ -195,7 +195,9 @@ def _screen(actions) -> tuple[str, str]:
         return "click", (f" {clicks} times" if clicks > 1 else "") + where
     if keys:
         return "press", f" {cut(', '.join(keys), 30)}{where}"
-    return ("scroll", where) if scrolled else ("look", " at the virtual machine’s screen")
+    if "drag" in did:
+        return "drag", " something" + where
+    return ("scroll", where) if "scroll" in did else ("move", " the mouse" + where) if did else ("look", " at the virtual machine’s screen")
 
 
 def _vm(tool: str, a: dict) -> tuple[str, str]:
@@ -740,11 +742,11 @@ ASKS = {"i2c_scan": "It wants to check which I2C addresses answer. That can upse
 
 VM_NET = {"off": "It has no network while the run uses it.", "internet": "It can reach the internet, but not your home network.",
           "open": "It uses its normal network, so it can reach the other devices in your home."}
-VM_WORDS = {      # (is it on now, do changes stay)
+VM_WORDS = {      # (is it on now, does the user decide afterwards)
     (False, False): "Its state is saved first. It is turned on, and put back as it was afterwards.",
-    (False, True): "Its state is saved first, so you can go back to it. It is turned on, and turned off again afterwards. What the run changes in it stays.",
+    (False, True): "Its state is saved first. Afterwards nothing is undone: you can go in, look at what it did, and put it back if you want.",
     (True, False): "{} is on right now. It is saved as it is and put back to that point afterwards, so anything you do in it meanwhile is lost. Finish your own work in it first.",
-    (True, True): "{} is on right now and stays on. Its state is saved first, so you can go back to it. What the run changes in it stays."}
+    (True, True): "{} is on right now and stays on. Its state is saved first. Afterwards nothing is undone: you can look at what it did, and put it back if you want."}
 
 
 def device(label: str, full_id: str) -> str:
@@ -779,8 +781,16 @@ def ask(a: dict) -> dict:
     if a["risk"] == "vm":
         name = cut(a["device"], 60)
         out.update(say=f"It wants to use your virtual machine {name}. First it would:", args=str(params.get("first") or "")[:4000], reason="", yes="Allow")
-        out["facts"] = [VM_WORDS[bool(params.get("on")), params.get("after") == "keep"].format(name), VM_NET.get(params.get("net"), ""),
-                        "Your OK covers this whole run and what you ask right after it."]
+        waits, back, keep = params.get("waits"), params.get("back"), params.get("after") == "keep"
+        before = [f"“{cut(str(x), 40)}”" for x in params.get("before") or []]
+        out["facts"] = [f"{name} is put back first to how it was before the first step, so nothing of the original is left in it. What was done in it since then is lost." if back else
+                        "It is still on from an earlier run, for you to look at. It is turned off first, so programs that are open in it end." if waits else "",
+                        VM_WORDS[bool(params.get("on")) and not waits and not back, keep].format(name),
+                        f"What was done in it for {' and '.join([', '.join(before[:-1])] * (len(before) > 1) + before[-1:])} is still there." if before and not back else "",
+                        VM_NET.get(params.get("net"), ""),
+                        "Your OK covers this whole run, and what you ask next while it’s still on." if keep else "Your OK covers this whole run and what you ask right after it."]
+        out["facts"] = [x for x in out["facts"] if x]
+        out["can_net"] = params.get("net") == "off"
         return out
     label = device(re.sub(r"\s+\(\S+\)$", "", get("Device:")) or a["device"], a["device"])
     if a["op"] == "serial_send":

@@ -466,6 +466,10 @@ p.chg{display:flex;align-items:baseline}
 .vbody p+p,.vbody .how{margin-top:9px}
 .vbody .codebox{margin-bottom:10px;max-width:460px}
 .vacts{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.vacts:empty{display:none}
+.vleft{border-radius:12px;background:var(--raised);padding:14px 16px;margin-top:14px}.vleft .vacts{margin-top:12px}.vleft>b{display:block}
+.vleft .vstate:first-of-type{margin-top:8px}.vleft .vstate .link{display:block;width:fit-content;line-height:1.35}.vleft+p{margin-top:13px}
+.vleft.card{display:flex;gap:15px;align-items:flex-start;background:var(--panel);padding:16px 18px;margin:20px 0 4px}.vleft.card p{margin-top:3px}
+.vline{display:flex;gap:9px;align-items:center;margin:18px 0 4px}
 .vpic{flex:none;width:320px;border-radius:10px;overflow:hidden;border:1px solid var(--line);background:var(--deep);cursor:zoom-in}
 .vpic img{display:block;width:100%}
 .vm .fold{margin:0 -18px}

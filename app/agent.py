@@ -152,7 +152,7 @@ async def ensure_loaded(run_id: int, model: str, num_ctx: int):
             raise RunError(
                 f"not enough free RAM to load {model}: needs ~{gb(need)} "
                 f"(incl. {RESERVE_GB:.0f} GB kept for other services), only {gb(avail)} available. "
-                f"Try a smaller context or model.")
+                f"Try a smaller context or model.{await asyncio.to_thread(vm.memory_held)}")
         db.add_step(run_id, "status", f"Loading {model} ({gb(size)}) at {num_ctx // 1024}K context…")
     live(run_id, phase="loading model", detail=model)
     t0 = time.time()

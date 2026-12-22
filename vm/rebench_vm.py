@@ -110,10 +110,10 @@ def agent(dom, command: str, timeout=20, **arguments):
             return json.loads(libvirt_qemu.qemuAgentCommand(dom, json.dumps(msg), timeout, 0))["return"]
         except libvirt.libvirtError as e:
             code, text = e.get_error_code(), e.get_error_message() or str(e)
-            if code == libvirt.VIR_ERR_AGENT_UNRESPONSIVE or "not connected" in text or "not configured" in text:
+            if code == libvirt.VIR_ERR_AGENT_UNRESPONSIVE or "not connected" in text or "not configured" in text or "disappeared" in text:
                 raise Refused("the guest agent in the machine does not answer", 424)
             if "disabled" in text or "CommandNotFound" in text:
-                raise Refused(f"the guest agent in the machine is set up to refuse {command}", 424)
+                raise Refused(f"the guest agent in the machine is set up to refuse {command}", 403)
             raise Refused(re.sub(r"^.*QEMU agent command '[\w-]+': ", "", text))
 
 
@@ -229,7 +229,9 @@ def set_network(dom, mode: str):
 # ---------------------------------------------------------------- on, off, saved states
 
 def start(dom, net=None):
-    st = state(dom)
+    t0 = time.time()
+    while (st := state(dom)) == "stopping" and time.time() - t0 < 20:       # the last moment of being turned off
+        time.sleep(0.2)
     if st == "on":
         if net:
             set_network(dom, net)
@@ -324,15 +326,28 @@ export HOME=/root LANG=C.UTF-8 TERM=dumb NO_COLOR=1 PAGER=cat SYSTEMD_PAGER=cat 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 sh=$(command -v bash || echo sh); in=
 [ -d /run/systemd/system ] && command -v systemd-run >/dev/null && in="systemd-run --scope --quiet --collect --unit=rebench-$id"
+# newer versions would fill in ${…} themselves, before the shell sees it
+[ -n "$in" ] && systemd-run --help 2>/dev/null | grep -q -e --expand-environment && in="$in --expand-environment=no"
 if [ "$how" = desktop ]; then
   u=$(for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
     eval "$(loginctl show-session "$s" -p Name -p Type -p Class -p State | sed 's/=\(.*\)/="\1"/')"
     case "$Type:$Class:$State" in wayland:user:active|x11:user:active) echo "$Name"; break;; esac; done)
   n=$(id -u "${u:-nobody}"); set -- /run/user/$n/wayland-* /tmp/.X11-unix/X*      # is there a screen to open a window on yet?
-  if [ -z "$u" ] || ! { [ -e "$1" ] || [ -e "${2:-}" ] || [ -e "${3:-}" ]; }; then rm -rf "$d"; echo "nobody is logged in to the desktop of the machine" >&2; exit 98; fi
+  if [ -z "$u" ] || ! { [ -e "$1" ] || [ -e "${2:-}" ] || [ -e "${3:-}" ]; }; then
+    rm -rf "$d"; new=                                # is somebody about to be, because it has only just started?
+    at=$(systemctl show display-manager -p ActiveEnterTimestampMonotonic --value 2>/dev/null); up=$(cut -d. -f1 /proc/uptime)
+    [ $((up - ${at:-0} / 1000000)) -lt 60 ] && new=", but it has only just started"
+    [ "$(systemctl show display-manager -p LoadState --value 2>/dev/null)" = loaded ] || new=      # it has no desktop
+    case $(systemctl show display-manager -p Id --value 2>/dev/null) in gdm*)
+      grep -qsiE '^\s*(Automatic|Timed)LoginEnable\s*=\s*(true|1|yes)' /etc/gdm3/custom.conf /etc/gdm3/daemon.conf /etc/gdm/custom.conf || new=;; esac
+    echo "nobody is logged in to the desktop of the machine$new" >&2; exit 98; fi
   export XDG_RUNTIME_DIR=/run/user/$n DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$n/bus
   chmod 755 "$d"
-  $in runuser -u "$u" -- bash -c 'set -a; eval "$(systemctl --user show-environment)"; set +a; exec timeout -k 5 "$1" bash -c "$2"' x "$t" "$cmd" >"$d/o" 2>"$d/e" </dev/null; rc=$?
+  # a desktop that has just started has not told its programs yet which screen is theirs: then it is the one that is there
+  $in runuser -u "$u" -- bash -c 'set -a; eval "$(systemctl --user show-environment)"
+    for s in "$XDG_RUNTIME_DIR"/wayland-*; do [ -n "$WAYLAND_DISPLAY" ] || [ ! -S "$s" ] || WAYLAND_DISPLAY=${s##*/}; done
+    for s in /tmp/.X11-unix/X*; do [ -n "$DISPLAY" ] || [ ! -S "$s" ] || DISPLAY=:${s##*X}; done
+    set +a; exec timeout -k 5 "$1" bash -c "$2"' x "$t" "$cmd" >"$d/o" 2>"$d/e" </dev/null; rc=$?
 else
   $in timeout -k 5 "$t" "$sh" -c "$cmd" >"$d/o" 2>"$d/e" </dev/null; rc=$?
 fi
@@ -481,34 +496,70 @@ def chord(dom, name: str):
     press(dom, codes)
 
 
-def mouse(dom, size, x: int, y: int, button="left", times=1):
-    w, h = size
-    if not (0 <= x < w and 0 <= y < h):
-        raise Refused(f"{x},{y} is outside the screen ({w} x {h})", 400)
+BUTTONS = {"click": ("left", 1), "double": ("left", 2), "triple": ("left", 3), "right": ("right", 1), "middle": ("middle", 1), "move": ("", 0)}
+HOLD = {"ctrl": "ctrl", "control": "ctrl", "shift": "shift", "alt": "alt", "super": "meta_l", "meta": "meta_l", "win": "meta_l"}
 
+
+def place(size, v) -> tuple[int, int]:
+    x, y = int(v[0]), int(v[1])
+    if not (0 <= x < size[0] and 0 <= y < size[1]):
+        raise Refused(f"{x},{y} is outside the screen ({size[0]} x {size[1]})", 400)
+    return x, y
+
+
+def pointer(dom, size):
+    """The mouse: go(x, y) moves it, button(name, down) presses one or lets it go; key(name, down) does the same with a key that is held meanwhile."""
     def send(*events):
         libvirt_qemu.qemuMonitorCommand(dom, json.dumps({"execute": "input-send-event", "arguments": {"events": list(events)}}), 0)
         time.sleep(0.04)
-    send(*({"type": "abs", "data": {"axis": a, "value": round(v * 32767 / max(1, n - 1))}} for a, v, n in (("x", x, w), ("y", y, h))))
-    for _ in range(times):
-        for down in (True, False):
-            send({"type": "btn", "data": {"down": down, "button": button}})
+    return (lambda x, y: send(*({"type": "abs", "data": {"axis": a, "value": round(v * 32767 / max(1, n - 1))}} for a, v, n in (("x", x, size[0]), ("y", y, size[1])))),
+            lambda name, down: send({"type": "btn", "data": {"down": down, "button": name}}),
+            lambda name, down: send({"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}))
+
+
+def drag(go, button, start, end):
+    go(*start)
+    button("left", True)
+    try:
+        for i in range(1, 13):              # on the way too, or programs don't take it for a drag
+            go(*(round(a + (b - a) * i / 12) for a, b in zip(start, end)))
+        time.sleep(0.1)
+    finally:
+        button("left", False)
 
 
 def act(dom, actions: list) -> dict:
-    """[{"click": [x, y]}, {"double": [x, y]}, {"right": [x, y]}, {"scroll": [x, y, 5]}, {"type": "text"}, {"key": "ctrl+s"}, {"wait": 1.5}]"""
+    """[{"click": [x, y]}, {"double": [x, y]}, {"triple": [x, y]}, {"right": [x, y]}, {"middle": [x, y]}, {"move": [x, y]}, {"drag": [x, y, to x, to y]},
+    {"scroll": [x, y, 5]}, {"type": "text"}, {"key": "ctrl+s"}, {"wait": 1.5}]; those with a place may have "hold": "ctrl" (or "ctrl+shift")"""
     if not isinstance(actions, list) or len(actions) > 60:
         raise Refused("at most 60 actions", 400)
     if state(dom) != "on":
         raise Refused("the machine is off")
     size = struct.unpack(">II", screen(dom)[16:24])
-    skipped = set()
+    skipped, (go, button, key) = set(), pointer(dom, size)
+
+    def by_mouse(k, v):
+        if k == "drag":
+            return drag(go, button, place(size, v[:2]), place(size, v[2:]))
+        name, times = BUTTONS[k] if k != "scroll" else ("wheel-down" if int(v[2]) > 0 else "wheel-up", min(30, abs(int(v[2]))))
+        go(*place(size, v))
+        for _ in range(times):
+            button(name, True)
+            button(name, False)
     for a in actions:
-        k, v = next(iter(a.items())) if isinstance(a, dict) and len(a) == 1 else (None, None)
-        if k in ("click", "double", "right") and isinstance(v, list) and len(v) == 2:
-            mouse(dom, size, int(v[0]), int(v[1]), "right" if k == "right" else "left", 2 if k == "double" else 1)
-        elif k == "scroll" and isinstance(v, list) and len(v) == 3:
-            mouse(dom, size, int(v[0]), int(v[1]), "wheel-down" if int(v[2]) > 0 else "wheel-up", min(30, abs(int(v[2]))))
+        held = [HOLD.get(x.strip().lower()) for x in str(a["hold"]).split("+")] if isinstance(a, dict) and "hold" in a else []
+        rest = {k: v for k, v in a.items() if k != "hold"} if isinstance(a, dict) else {}
+        k, v = next(iter(rest.items())) if len(rest) == 1 else (None, None)
+        if isinstance(v, list) and len(v) == {"scroll": 3, "drag": 4, **dict.fromkeys(BUTTONS, 2)}.get(k) and None not in held:
+            try:
+                for x in held:
+                    key(x, True)
+                by_mouse(k, v)
+            finally:
+                for x in reversed(held):
+                    key(x, False)
+        elif held:
+            raise Refused(f"unknown action {json.dumps(a)[:120]}", 400)
         elif k == "type":
             for ch in str(v)[:4000]:
                 codes = codes_of(ch)

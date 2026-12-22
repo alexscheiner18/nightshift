@@ -9,6 +9,7 @@ import agent
 import db
 import hardware
 import story
+import vm
 
 APPROVAL_SECONDS = 30 * 60
 STEP_CAP = 300_000        # characters of one step's output sent to the page; "Download" gives the rest
@@ -121,8 +122,10 @@ def project(p: dict) -> dict:
         f["unsure"] = f["confidence"] != "high"
         f["proof"] = {**pr, **num.get(pr["step"], {})} if pr else None
         f["also"] = [{"step": i, **num[i]} for i in f["evidence"] if i in num and not (pr and i == pr["step"])]
+    machine = vm.of_runs(p["id"])
     for r in p["runs"]:
         r.update(words(r))
+        r["vm"] = machine.get(r["id"])
         if r["answer"] and not r["head"]:      # no line of the answer sums it up: its first finding does
             r["head"] = next((f["title"] for f in p["findings"] if f["run_id"] == r["id"]), None)
     text = " ".join([r["answer"] or "" for r in p["runs"]] + [f["detail"] for f in p["findings"]])
@@ -243,12 +246,14 @@ def hardware_log() -> list[dict]:
     names = "p.name AS project FROM {} a LEFT JOIN projects p ON p.id=a.project_id AND p.trashed IS NULL ORDER BY a.id DESC LIMIT {}"
     questions = db.q("SELECT a.*, " + names.format("approvals", 200))
     jobs, used, out = {}, set(), []
+    since = {f"vm/{u['id']}": "it was put back" if u["undone"] else "you kept what it did"
+             for u in db.q("SELECT id, undone FROM vm_use WHERE undone IS NOT NULL OR kept=1")}
     for a in db.q("SELECT a.*, " + names.format("hw_audit", 500)):
         jobs.setdefault(a["job"] or a["id"], []).append(a)         # how it ended, then how it began
     for rows in jobs.values():
         end, first = rows[0], rows[-1]
         if end["op"] == "vm":
-            out.append({**_log_row(end), "say": f"Worked in {story.cut(end['device'], 60)}", "how": "", "exact": f"virtual machine {end['device']}, {end['job']}: {end['detail']}"})
+            out.append({**_log_row(end), "say": f"Worked in {story.cut(end['device'], 60)}", "how": since.get(end["job"], ""), "exact": f"virtual machine {end['device']}, {end['job']}: {end['detail']}"})
             continue
         read = hardware.OPS.get(first["op"], ("read",))[0] == "read"
         ask = None if read else next((x for x in questions if x["status"] == "approved" and x["created"] <= first["created"] and

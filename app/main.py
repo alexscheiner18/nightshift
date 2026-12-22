@@ -963,11 +963,12 @@ def hw_project_set(pid: int, body: AllowedDevices):
 class VmProject(BaseModel):
     vm: str | None = None        # None: this project may not use one
     net: str | None = None       # off | internet | open
-    after: str | None = None     # back | keep
+    after: str | None = None     # keep | back
     ask: bool | None = None
 
 
 class VmButton(BaseModel):
+    use: int | None = None       # undo: back to how it was before this use
     name: str | None = None      # of a saved state
     title: str | None = None
     force: bool = False
