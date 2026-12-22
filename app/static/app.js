@@ -884,14 +884,27 @@ async function renderProject(pid, runId, tab) {
   let curTab = null;
   const setHash = () => history.replaceState(null, "", `#/p/${pid}${runId ? "/r/" + runId : ""}${curTab ? "/" + curTab : ""}`);
   const start = known ? tab : wideScreen.matches ? sideFirst : "chat";
-  const tabs = tabStrip(defs, start, (id) => { work.dataset.tab = curTab = id; setHash(); });
+  const tabs = tabStrip(defs, start, (id) => { work.dataset.tab = curTab = id; setHash(); fold(false); });
   work.dataset.tab = start;
-  const onWidth = () => { if (wideScreen.matches && work.dataset.tab === "chat") tabs.pick(sideFirst); };
+  // On a computer the side panel folds into a slim strip of its tabs; picking a tab (or a finding link) opens it.
+  const folded = () => { try { return localStorage.getItem("side-folded") === "1"; } catch { return false; } };
+  const foldBtn = el("button", { class: "foldbtn", onclick: () => fold(!work.classList.contains("folded")) });
+  function fold(on, save = true) {
+    work.classList.toggle("folded", on);
+    foldBtn.textContent = on ? "«" : "»";
+    foldBtn.title = on ? "Open the side panel" : "Hide the side panel";
+    foldBtn.setAttribute("aria-label", foldBtn.title); foldBtn.setAttribute("aria-expanded", String(!on));
+    if (save && wideScreen.matches) { try { localStorage.setItem("side-folded", on ? "1" : "0"); } catch {} }
+  }
+  fold(folded(), false);
+  const onWidth = () => {
+    if (wideScreen.matches && work.dataset.tab === "chat") { const f = folded(); tabs.pick(sideFirst); fold(f); }
+  };
   wideScreen.addEventListener("change", onWidth);
   cleanup.push(() => wideScreen.removeEventListener("change", onWidth));
 
   work.append(rail.box, el("section", { class: "chat" }, head, log, compose),
-    el("aside", { class: "side" }, tabs.strip, el("div", { class: "panels" }, tabs.panels)));
+    el("aside", { class: "side" }, el("div", { class: "sidehead" }, tabs.strip, foldBtn), el("div", { class: "panels" }, tabs.panels)));
   for (const t of ["dragover", "dragleave", "drop"]) work.addEventListener(t, (e) => {
     if (!e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return;
     e.preventDefault(); work.classList.toggle("over", t === "dragover");
