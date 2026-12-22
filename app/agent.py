@@ -19,6 +19,7 @@ import vm
 import web
 import registry
 import sandbox
+import story
 import tools
 
 OLLAMA = os.environ.get("OLLAMA_URL", "http://host.docker.internal:11434")
@@ -168,6 +169,16 @@ async def ensure_loaded(run_id: int, model: str, num_ctx: int):
         db.add_step(run_id, "status", f"Model ready in {dt:.0f}s")
 
 
+def earlier(pid: int, task: str, n: int = 3) -> str:
+    """The last questions and what was answered: without them "now change that" or "explain it simpler" makes no sense.
+    Not when the same thing is asked once more: that is meant to be a fresh start."""
+    words = lambda t: " ".join(t.lower().split())
+    rows = [r for r in db.q("SELECT prompt, answer FROM runs WHERE project_id=? AND status NOT IN ('queued','running') ORDER BY id DESC LIMIT 12", pid)
+            if words(r["prompt"]) != words(task)][:n]
+    L = [f"The user: {story.cut(r['prompt'], 600)}\nYou: {story.cut(r['answer'], 500 if i else 1500) if r['answer'] else '(stopped before an answer)'}" for i, r in enumerate(rows)]
+    return "What the user asked before in this project, oldest first, and your answers (shortened; check again what your new answer depends on):\n" + "\n".join(L[::-1]) + "\n\n" if L else ""
+
+
 def system_prompt(pid: int, task: str = "") -> str:
     files = db.q("SELECT name,size FROM files WHERE project_id=? ORDER BY id", pid)
     flist = "\n".join(f"- {f['name']} ({f['size']} bytes)" for f in files) or "- (none)"
@@ -189,7 +200,8 @@ def system_prompt(pid: int, task: str = "") -> str:
     web_txt += mcp_client.prompt(pid)
     hw += vm.prompt(pid)
     if creator.is_app(pid):
-        return creator.prompt(pid, task, web_txt + hw, memory.prompt_block(pid, task))
+        # its versions are listed there already, but not what came out when nothing was changed. In a rebuild, no answer about the original gets to the build step
+        return creator.prompt(pid, task, web_txt + hw + ("" if creator.has_original(pid) else earlier(pid, task, 1)), memory.prompt_block(pid, task))
     return f"""You are a careful reverse-engineering analyst. You examine files the user uploaded, \
 and you can only see them through your tools.
 
@@ -246,7 +258,7 @@ did not appear in tool output. If a tool errors, read the error, adapt and try a
 Findings already recorded in this project (from earlier questions):
 {plist}
 
-{memory.prompt_block(pid, task)}""".rstrip()
+{earlier(pid, task)}{memory.prompt_block(pid, task)}""".rstrip()
 
 # ---------------------------------------------------------------- one model turn
 

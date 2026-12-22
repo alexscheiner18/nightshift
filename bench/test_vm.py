@@ -214,7 +214,7 @@ class Helper(http.server.BaseHTTPRequestHandler):
         b.path("/var/tmp").mkdir(parents=True, exist_ok=True)
         cmd = body["command"]
         if "loginctl unlock-session" in cmd:
-            cmd, b.locked = "echo unlocked" if b.locked else "true", False
+            cmd, b.locked = "echo unlocked" if b.locked else "true" if b.desktop else "echo nobody", False
         elif "is-system-running" in cmd:
             cmd = "echo stopping; false" if b.ending else "echo running"
         elif word := next((w for w in ("systemctl reboot", "poweroff") if w in cmd), None):
@@ -997,7 +997,8 @@ def test_commands():
                           ([{"hotkey": ["ctrl", "s"]}], "Pressed ctrl+s in the virtual machine"), ([{"click": [1, 2], "hold": "ctrl"}, {"triple_click": [1, 2]}], "Clicked 2 times in the virtual machine"),
                           ([{"scroll": [1, 2, 5]}], "Scrolled in the virtual machine"), ([{"drag": [1, 2, 3, 4]}, {"wait": 1}], "Dragged something in the virtual machine"), ([{"hover": [1, 2]}], "Moved the mouse in the virtual machine"),
                           ([{"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [3, 4]}, {"scroll": [1, 2, 3]}], "Dragged something in the virtual machine"), ([{"middle_click": [1, 2]}], "Clicked in the virtual machine"), ([{"wait": 5}], "Looked at the virtual machine’s screen"), ([1, None, "x", {}], "Looked at the virtual machine’s screen"),
-                          ([{"action": "type", "text": "ls"}], "Typed “ls” in the virtual machine"), ([{"action": "left_click", "coordinate": [1, 2]}], "Clicked in the virtual machine"),
+                          ([{"action": "type", "text": "ls"}], "Typed “ls” in the virtual machine"), ([{"click": [1, 2], "wait": 1}], "Clicked in the virtual machine"), ('{"key": "ctrl+s"}', "Pressed ctrl+s in the virtual machine"),
+                          ([{"click": [1, 2], "type": "North 3", "key": "Return"}], "Typed “North 3” in the virtual machine"), ([{"action": "left_click", "coordinate": [1, 2]}], "Clicked in the virtual machine"),
                           ([{"type": "click", "x": 1, "y": 2}], "Clicked in the virtual machine"), ([{"x": 1, "y": 2}], "Clicked in the virtual machine"), ({"type": " "}, "Looked at the virtual machine’s screen")):
         check(f"in words: {actions}", say("vm_screen", actions=actions)[0] == want, say("vm_screen", actions=actions))
     note = "(box is ready: 2 CPUs, 1 GB of memory, without a network. Its state was saved and comes back after this run.)\n"
@@ -1125,8 +1126,16 @@ def test_screen():
     sent = json.loads(box.log[-1])
     check("three clicks, and a key held meanwhile", ok and sent == [{"triple": [8, 8]}, {"click": [8, 8], "hold": "ctrl"}, {"drag": [8, 8, 16, 16], "hold": "shift+alt"}, {"click": [8, 8], "hold": "ctrl+shift"},
                                                                     {"scroll": [8, 8, -3], "hold": "ctrl"}, {"key": "ctrl+s"}, {"key": "F5"}, {"click": [8, 8]}, {"key": "ctrl+a"}], (t, sent))
+    ok, t = use(pid, rid, "vm_screen", actions=[{"click": [5, 5], "wait": 0.1}, {"wait": 0.1, "double_click": [5, 5]}, {"click": [5, 5], "type": "north", "key": "Return", "hold": "shift"}, {"type": "key", "key": "Tab"},
+                                                 {"type": "move", "wait": 0}, {"action": "click", "x": 5, "y": 5, "wait": 0.1}, {"type": "text", "text": "wait"}, '{"key": "ctrl+s", "wait": 0.1}'], wait=0)
+    sent = json.loads(box.log[-1])
+    check("several things in one action are done one after the other", ok and sent == [{"click": [8, 8]}, {"wait": 0.1}, {"wait": 0.1}, {"double": [8, 8]}, {"click": [8, 8], "hold": "shift"}, {"type": "north"}, {"key": "Return"},
+          {"key": "Tab"}, {"type": "move"}, {"wait": 1.0}, {"click": [8, 8]}, {"wait": 0.1}, {"type": "wait"}, {"key": "ctrl+s"}, {"wait": 0.1}], (t, sent))
+    for text in ('{"key": "ctrl+s"}', '[{"key": "ctrl+s"}]'):
+        ok, t = use(pid, rid, "vm_screen", actions=text, wait=0)
+        check("actions given as text are understood", ok and json.loads(box.log[-1]) == [{"key": "ctrl+s"}], (t, box.log[-1]))
     n = len(box.log)
-    for bad in ([{"click": "Save"}], [{"click": [1, 2], "hold": "a"}], [{"type": "x", "hold": "ctrl"}], [{"click": [1, 2], "right_click": [1, 2]}], [{"drag": [1, 2]}], [{"drag": [1, 2, 3, "x"]}], [{"jump": 1}], ["x"], [{"click": [1, "b"]}], [{"wait": "long"}], [{"key": "a"}] * 41):
+    for bad in ([{"click": "Save"}], [{"click": [1, 2], "hold": "a"}], [{"type": "x", "hold": "ctrl"}], [{"click": [1, 2], "jump": 1}], [{}], [{"type": "x", "key": "Tab", "hold": "ctrl"}], [{"drag": [1, 2]}], [{"drag": [1, 2, 3, "x"]}], [{"jump": 1}], ["x"], [{"click": [1, "b"]}], [{"wait": "long"}], [{"key": "a"}] * 41):
         ok, t = use(pid, rid, "vm_screen", actions=bad)
         check(f"told what is wrong: {json.dumps(bad)[:40]}", not ok and ("Actions look like" in t or "at most 40" in t) and len(box.log) == n, t)
     # left alone it went dark and locked itself: the model gets it lit and open
@@ -1143,6 +1152,18 @@ def test_screen():
     t0, (ok, t) = time.time(), use(pid, rid, "vm_screen")
     check("... one that stays dark is shown as it is", ok and lit() == (0, 0, 0) and acts() == [[{"key": "shift"}]] and time.time() - t0 < 6, (t, lit(), acts()))
     box.dark = False
+    # a login screen: it is told so, and not to guess
+    box.desktop = False
+    ok, t = use(pid, rid, "vm_screen")
+    check("nobody is logged in: it is told, and how to change that", ok and "Nobody is logged in there. Don't guess a password" in t and "AutomaticLogin=<user>" in t and "[image: " in t, t)
+    threading.Timer(0.6, setattr, [box, "desktop", True]).start()
+    ok, t = use(pid, rid, "vm_screen", actions=[{"click": [10, 10]}, {"type": "the password you gave me\n"}], wait=1.5)
+    check("... not any more once it logged in", ok and "Nobody is logged in" not in t, t)
+    box.desktop, box.starting = False, True
+    threading.Timer(2.5, setattr, [box, "desktop", True]).start()
+    t0, (ok, t) = time.time(), use(pid, rid, "vm_screen")
+    check("... nor while the desktop is still starting: it waits", ok and "Nobody is logged in" not in t and time.time() - t0 > 2, t)
+    box.starting = False
     box.fail["run"] = (1, "the guest agent in the machine is set up to refuse guest-exec", 403)
     ok, t = use(pid, rid, "vm_screen")
     check("... the screen can be seen without the agent's help", ok and lit() == (30, 60, 90), t)

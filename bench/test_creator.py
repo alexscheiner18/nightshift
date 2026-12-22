@@ -399,6 +399,30 @@ def test_agent():
     check("never answers: stops as before, and what it wrote is a version", r["status"] == "failed" and "8-turn limit" in r["error"] and len(creator.versions(pid)) == 1, (r["status"], r["error"]))
     pid, r, st = run("re", lambda i, t: call("list_files") if i < 5 else "Nothing here.")
     check("other projects keep their own limit", r["status"] == "done" and len(seen) == 6 and seen[5][0] is False, (r["status"], len(seen)))
+    # the next question: it knows the ones before
+    ask = lambda pid, prompt, answer=None, status="done": db.ex("INSERT INTO runs(project_id,prompt,answer,model,num_ctx,status,created) VALUES(?,?,?,?,?,?,?)", pid, prompt, answer, "m", 32768, status, time.time())
+    pid = project("re")
+    first = agent.system_prompt(pid, "What is it?")
+    check("a first question: nothing about earlier ones", "asked before" not in first)
+    ask(pid, "What is it?", "A pump.\n\nIt has two valves.")
+    ask(pid, "Which one opens first?", status="cancelled")
+    ask(pid, "And now?", status="running")
+    t = agent.system_prompt(pid, "Explain it simpler")
+    check("a follow-up knows what was asked and answered", "The user: What is it?\nYou: A pump. It has two valves.\nThe user: Which one opens first?\nYou: (stopped before an answer)\n\n" in t and "And now?" not in t, t[-1500:])
+    check("... the same question once more is a fresh start", "A pump." not in agent.system_prompt(pid, "what is  it?") and "Which one" in agent.system_prompt(pid, "what is  it?"))
+    for i in range(5):
+        ask(pid, f"Question {i} " + "why " * 400, f"Answer {i} " + "because " * 2000)
+    more = len(agent.system_prompt(pid, "Next")) - len(first)
+    t = agent.system_prompt(pid, "Next")
+    check("... the last three, shortened", "Question 1" not in t and all(f"Question {i}" in t and f"Answer {i}" in t for i in (2, 3, 4)) and 4000 < more < 4700, more)
+    pid = project("app", "cli")
+    ask(pid, "Make a timer", "It counts down."), ask(pid, "Does it beep?", "No, it only prints.")
+    t = agent.system_prompt(pid, "Then make it beep")
+    check("an app: the last one, the others are in its versions", "The user: Does it beep?\nYou: No, it only prints." in t and "Make a timer" not in t, t[-900:])
+    (db.project_dir(pid) / "old.exe").write_bytes(b"MZ")
+    db.ex("INSERT INTO files(project_id,name,size,sha256,created) VALUES(?,?,?,?,?)", pid, "old.exe", 2, "", time.time())
+    db.ex("UPDATE projects SET rebuild=1 WHERE id=?", pid)
+    check("... a clean-room rebuild: no answer about the original gets through", creator.has_original(pid) and "only prints" not in agent.system_prompt(pid, "Then make it beep"))
     msgs = [{"role": "system", "content": "s" * 9000}, {"role": "user", "content": "q"}]
     for i in range(30):
         msgs += [{"role": "assistant", "content": "", "tool_calls": [call("strings")]}, {"role": "tool", "content": f"[step {i}]\n" + "y" * 5000}]

@@ -173,20 +173,61 @@ def _hw(tool: str, a: dict) -> tuple[str, str]:
     return ("read", " from the device") if tool == "hw_read" else ("change", " the device")
 
 
+# What the model calls the things it does with a machine's mouse and keyboard -> what they are
+ACTS = {"click": "click", "click_xy": "click", "left_click": "click", "double": "double", "double_click": "double", "triple": "triple", "triple_click": "triple",
+        "right": "right", "right_click": "right", "middle": "middle", "middle_click": "middle", "move": "move", "mouse_move": "move", "hover": "move",
+        "drag": "drag", "left_click_drag": "drag", "drag_and_drop": "drag", "scroll": "scroll", "type": "type", "text": "type", "key": "key", "press": "key",
+        "keys": "key", "hotkey": "key", "press_key": "key", "wait": "wait", "sleep": "wait"}
+PLACES = ("click", "double", "triple", "right", "middle", "move", "drag", "scroll")     # those that happen somewhere on the screen
+
+
+def _each(given) -> list:
+    """The actions in what the model gave: a list of them, a single one, or either as JSON text."""
+    if isinstance(given, str):
+        try:
+            given = json.loads(given)
+        except ValueError:
+            return [given]
+    return [x for y in given for x in _each(y)] if isinstance(given, list) else [given]
+
+
+def acts(given) -> list[tuple]:
+    """The model's actions one by one: (what it is, its value, keys held meanwhile, as it was given). {"click": [640, 400], "wait": 1} is two of them,
+    and {"action": "click", "x": 640, "y": 400} will do too. What it is is None where that can't be told."""
+    out = []
+    for one in _each(given):
+        a, held, waits = dict(_dict(one)), [], []
+        for k in ("hold", "modifiers", "modifier"):
+            if k in a and len(a) > 1:
+                v = a.pop(k)
+                held += [x.strip().lower() for y in (v if isinstance(v, list) else [v]) for x in str(y or "").split("+") if x.strip()]
+        first = next(iter(a), "")
+        for k in ("wait", "sleep"):
+            if k in a and len(a) > 1:
+                waits.append(("wait", a.pop(k), [], one))
+        name = next((a[k] for k in ("action", "type") if len(a) > 1 or k == "action" if isinstance(a.get(k), str) and a[k] in ACTS), "click" if {"x", "y"} <= set(a) else None)
+        if name:
+            rest = {k: v for k, v in a.items() if v != name}
+            v = ([rest["x"], rest["y"], *[rest[k] for k in ("amount", "steps") if k in rest][:1]] if {"x", "y"} <= set(rest) else rest if ACTS[name] == "drag" else next(iter(rest.values()), ""))
+            did = [(ACTS[name], v, held, one)]
+        else:
+            place = any(ACTS.get(k) in PLACES for k in a)
+            did = [(ACTS.get(k), v, held if ACTS.get(k) in PLACES or not place else [], one) for k, v in a.items()] or [(None, None, held, one)]
+        out += waits + did if first in ("wait", "sleep") else did + waits
+    return out
+
+
 def _screen(actions) -> tuple[str, str]:
     """What it did with the machine's mouse and keyboard. The text it typed says most, then the clicks, then the keys."""
     clicks, texts, keys, did = 0, [], [], set()
-    for x in actions if isinstance(actions, list) else [actions]:
-        x = _dict(x)
-        kind = str(x.get("action") or ((x.get("type") or "click") if {"x", "y"} <= set(x) else next(iter(x), "")))
-        v = x[kind] if kind in x else x.get("text") or x.get("key") or ""
-        if kind in ("type", "text"):
+    for k, v, _, _ in acts(actions):
+        if k == "type":
             texts.append(str(v).strip())
-        elif kind in ("key", "keys", "press", "hotkey", "press_key"):
+        elif k == "key":
             keys.append("Enter" if str(v).lower() in ("return", "enter") else "+".join(map(str, v)) if isinstance(v, list) else str(v))
-        elif kind in ("drag", "left_click_drag", "drag_and_drop", "move", "mouse_move", "hover", "scroll"):
-            did.add("drag" if "drag" in kind else "scroll" if kind == "scroll" else "move")
-        elif kind not in ("wait", "sleep", ""):
+        elif k in ("drag", "move", "scroll"):
+            did.add(k)
+        elif k and k != "wait":
             clicks += 1
     said, where = " ".join(t for t in texts if t), " in the virtual machine"
     if said:

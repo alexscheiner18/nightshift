@@ -27,6 +27,7 @@ from PIL import Image, ImageDraw
 
 import db
 import hardware
+import story
 
 SOCKET = os.environ.get("VM_SOCKET", "/vm/sock")
 KEEP_ON = float(os.environ.get("VM_KEEP_ON", "7200"))          # seconds a machine stays on after a run, for the user to look at
@@ -686,25 +687,37 @@ def _did(u: dict):
     db.ex("UPDATE vm_use SET did=did+1 WHERE id=?", u["id"])
 
 
+LOGIN = ("You may turn on automatic login: with GDM that is AutomaticLoginEnable=true and AutomaticLogin=<user> under [daemon] in /etc/gdm3/custom.conf "
+         "(or /etc/gdm/custom.conf), then systemctl restart gdm.")
+
+
+def _nobody(r: dict) -> bool:
+    """Is that the helper's answer that there is no desktop to run it in?"""
+    return r.get("code") == 98 and r["err"].startswith("nobody is logged in to the desktop")
+
+
+def _at_desktop(name: str, run_id, command: str, timeout: int) -> dict:
+    """Runs a command as the user whose desktop is on the screen. Waits for that desktop when it is still starting."""
+    t = time.time()
+    while _nobody(r := _run(name, run_id, command, timeout, True)) and "only just started" in r["err"] and time.time() - t < 90 and not _stopped(run_id):
+        time.sleep(2)
+    return r
+
+
 def t_vm_run(pid, run_id, command, timeout=120, desktop=False, **_):
     timeout = max(1, min(3600, int(timeout or 120)))
     u, note = use(pid, run_id, str(command))
     _did(u)
-    r = _run(u["vm"], run_id, str(command), timeout, bool(desktop))
+    run = _at_desktop if desktop else _run
+    r = run(u["vm"], run_id, str(command), timeout)
     if r.get("begun") is False:             # something before this restarted it or turned it off: now it is up again
         u, on = use(pid, run_id, str(command))
         note += on or f"({u['vm']} had just restarted. Programs that ran in it are gone.)\n"
-        r = _run(u["vm"], run_id, str(command), timeout, bool(desktop))
-    nobody, t = lambda: desktop and r.get("code") == 98 and r["err"].startswith("nobody is logged in to the desktop"), time.time()
-    while nobody() and "only just started" in r["err"] and time.time() - t < 90 and not _stopped(run_id):
-        time.sleep(2)
-        r = _run(u["vm"], run_id, str(command), timeout, True)
+        r = run(u["vm"], run_id, str(command), timeout)
     if r.get("gone"):
         return note + r["gone"]
-    if nobody():
-        raise VmError("nobody is logged in to the machine's desktop (or it has none), so a program with a window can't be shown yet. You may turn on automatic login: "
-                      "with GDM that is AutomaticLoginEnable=true and AutomaticLogin=<user> under [daemon] in /etc/gdm3/custom.conf (or /etc/gdm/custom.conf), then "
-                      "systemctl restart gdm. vm_screen shows what is on the screen now.")
+    if desktop and _nobody(r):
+        raise VmError(f"nobody is logged in to the machine's desktop (or it has none), so a program with a window can't be shown yet. {LOGIN} vm_screen shows what is on the screen now.")
     if r["code"] == 124 and r["secs"] >= timeout - 1:
         L = [f"stopped after {timeout} s, it was still running. Give a longer timeout (at most 3600), or let it run on in the background: nohup … >log 2>&1 &"]
     else:
@@ -848,11 +861,6 @@ def t_vm_copy(pid, run_id, to_vm=None, from_vm=None, **_):
     return note + "\n".join(L)
 
 
-KINDS = {"click": "click", "click_xy": "click", "left_click": "click", "double": "double", "double_click": "double", "triple": "triple", "triple_click": "triple",
-         "right": "right", "right_click": "right", "middle": "middle", "middle_click": "middle", "move": "move", "mouse_move": "move", "hover": "move",
-         "drag": "drag", "left_click_drag": "drag", "drag_and_drop": "drag", "scroll": "scroll", "type": "type", "text": "type", "key": "key", "press": "key",
-         "keys": "key", "hotkey": "key", "press_key": "key", "wait": "wait", "sleep": "wait"}
-PLACES = ("click", "double", "triple", "right", "middle", "move", "drag", "scroll")
 HELD = ("ctrl", "control", "shift", "alt", "super", "meta", "win")
 HOW = ('{"click": [640, 400]}, {"double_click": [x, y]}, {"triple_click": [x, y]}, {"right_click": [x, y]}, {"middle_click": [x, y]}, {"move": [x, y]}, '
        '{"drag": [x, y, to x, to y]}, {"scroll": [x, y, 5]} (5 steps down, -5 up), {"type": "hello"}, {"key": "ctrl+s"}, {"wait": 2}. To hold a key meanwhile: '
@@ -869,25 +877,13 @@ def _numbers(v) -> list[float]:
 def _actions(given, zoom: float) -> list[dict]:
     """The model's actions as the helper wants them, with the places in its picture turned into those on the screen."""
     out = []
-    for one in given if isinstance(given, list) else [given]:
-        kind, v, a, held = None, None, one, []
-        if isinstance(a, dict) and len(a) > 1:
-            name = next((k for k in ("hold", "modifiers", "modifier") if k in a), None)
-            held = [x.strip().lower() for k in ([a[name]] if not isinstance(a[name], list) else a[name]) for x in str(k or "").split("+") if x.strip()] if name else []
-            a = {k: x for k, x in a.items() if k != name}
-        if isinstance(a, dict) and (a.get("action") in KINDS or {"x", "y"} <= set(a)):      # {"action": "click", "x": 640, "y": 400} will do too
-            kind = next((x for x in (a.get("action"), a.get("type")) if x in KINDS), "click")
-            rest = {k: x for k, x in a.items() if x != kind}
-            v = [rest["x"], rest["y"], *[rest[k] for k in ("amount", "steps") if k in rest][:1]] if {"x", "y"} <= set(rest) else rest if KINDS.get(kind) == "drag" else next(iter(rest.values()), "")
-        elif isinstance(a, dict) and len(a) == 1:
-            (kind, v), = a.items()
-        k = KINDS.get(kind)
+    for k, v, held, one in story.acts(given):
         try:
             if k == "drag":
                 v = [round(n * zoom) for n in _numbers(v)]
                 if len(v) != 4:
                     raise ValueError
-            elif k in PLACES:
+            elif k in story.PLACES:
                 v = [v.get("x"), v.get("y")] if isinstance(v, dict) else list(v)
                 v = [round(float(v[0]) * zoom), round(float(v[1]) * zoom), *([max(-30, min(30, round(float(v[2] if len(v) > 2 else 5))))] if k == "scroll" else [])]
             elif k == "wait":
@@ -896,7 +892,7 @@ def _actions(given, zoom: float) -> list[dict]:
                 v = "+".join(map(str, v)) if k == "key" and isinstance(v, list) else str(v)
             else:
                 raise ValueError
-            if held and (k not in PLACES or set(held) - set(HELD)):
+            if held and (k not in story.PLACES or set(held) - set(HELD)):
                 raise ValueError
         except (TypeError, ValueError, IndexError):
             raise VmError(f"can't do {json.dumps(one)[:150]}. Actions look like {HOW}")
@@ -908,24 +904,32 @@ def _actions(given, zoom: float) -> list[dict]:
 
 # A desktop that is left alone for a few minutes goes dark and locks itself. The model can't type the password.
 UNLOCK = ("for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do [ \"$(loginctl show-session $s -p LockedHint --value)\" = yes ] && "
-          "loginctl unlock-session $s && echo unlocked; done; true")
+          "loginctl unlock-session $s && echo unlocked; case \"$(loginctl show-session $s -p Seat -p Class --value | sort | tr '\\n' ' ')\" in 'seat0 user'*) u=1;; esac; done; "
+          "[ \"$u\" ] || echo nobody")
 
 
-def _awake(name: str, run_id) -> Image.Image:
-    """Its screen, lit and unlocked."""
+def _unlock(name: str, run_id) -> str:
+    """-> "unlocked" if its screen was locked, "nobody" if nobody is logged in there, else "" """
     try:
-        opened = "unlocked" in _run(name, run_id, UNLOCK, 10).get("out", "")
+        out = _run(name, run_id, UNLOCK, 10).get("out", "").strip()
+        return "" if out == "nobody" and not _nobody(_at_desktop(name, run_id, "true", 10)) else out       # somebody was about to be
     except VmError:
         if _stopped(run_id):
             raise
-        opened = False                                  # its screen can be seen without the agent too
+        return ""                                       # its screen can be seen without the agent too
+
+
+def _awake(name: str, run_id) -> tuple[Image.Image, bool]:
+    """Its screen, lit and unlocked. And: is nobody logged in there?"""
+    was = _unlock(name, run_id)
+    opened = was == "unlocked"
     for again in (True, False):
         if opened:
             time.sleep(1.5)                             # the lock slides away
         img = Image.open(io.BytesIO(picture(name))).convert("RGB")
         dark = sum(img.convert("L").histogram()[:40]) > 0.98 * img.width * img.height
         if not (dark and again):
-            return img
+            return img, was == "nobody"
         call("POST", name, "act", json={"actions": [{"key": "shift"}]})
         opened = True
 
@@ -936,16 +940,17 @@ def t_vm_screen(pid, run_id, actions=None, wait=1, **_):
     u, note = use(pid, run_id, "look at its screen" + (f", after: {json.dumps(given)[:1500]}" if given else ""))
     _did(u)
     name, L, at = u["vm"], [], None
-    img = _awake(name, run_id)
+    img, nobody = _awake(name, run_id)
     if given:
         todo = _actions(given, _zoom.get(name, 1.0))
         r = call("POST", name, "act", json={"actions": todo}, timeout=900)
         L.append(f"did {r['did']} action{'' if r['did'] == 1 else 's'}")
         if r.get("skipped"):
             L.append(f"NOT typed, a US keyboard doesn't have these: {r['skipped']}")
-        at = next((v[2:] if k == "drag" else v[:2] for a in reversed(todo) for k, v in a.items() if k in PLACES), None)
+        at = next((v[2:] if k == "drag" else v[:2] for a in reversed(todo) for k, v in a.items() if k in story.PLACES), None)
         time.sleep(max(0.0, min(30.0, float(wait or 0))))
         img = Image.open(io.BytesIO(picture(name))).convert("RGB")
+        nobody = nobody and _unlock(name, run_id) == "nobody"
     if at:                                              # a ring where it clicked, so it sees whether it hit
         d = ImageDraw.Draw(img)
         for r, c in ((15, "white"), (13, "red"), (12, "red")):
@@ -958,6 +963,8 @@ def t_vm_screen(pid, run_id, actions=None, wait=1, **_):
     img.save(file)
     if file.stat().st_size > 3_500_000:                 # the model gets pictures up to 4 MB
         img.quantize(256).save(file)
+    if nobody:
+        L.append(f"(Nobody is logged in there. Don't guess a password: vm_run is root without one. For programs with windows: {LOGIN[0].lower() + LOGIN[1:]})")
     L.append(f"the screen of {name}, {img.width} x {img.height} pixels{' (the red ring is where the mouse was used last)' if at else ''}\n[image: screens/{file.name}]")
     return note + "\n".join(L)
 
