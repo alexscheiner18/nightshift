@@ -1,6 +1,5 @@
 """Offline checks for app/registry.py: tool selection, validation, repeats, loop nudges.
 Run inside the image: docker run --rm -e PYTHONPATH=/app -v <bench>:/b ... python /b/test_registry.py"""
-import os
 import pathlib
 import shutil
 import sys
@@ -20,26 +19,53 @@ def check(name, cond, extra=""):
     fail += not cond
 
 
+# Independent snapshots for a default project. A single size limit missed swaps
+# and penalized inputs that intentionally load more than one category.
+core = set("list_files file_info strings hexdump search python get_output record_finding "
+           "tool_catalog load_tools recall remember web_search web_read".split())
+native = set("decompile xrefs annotate r2 read_symbol capa floss find_crypto demangle run gdb".split())
+expected = {
+    "native": native,
+    "go": {"goresym", "decompile", "xrefs", "run"},
+    "managed": {"decompile_managed", "extract", "run", "find_crypto"},
+    "captures": {"pcap", "sigrok"},
+    "firmware": set("binwalk_scan entropy extract find_crypto decompile xrefs r2 read_symbol run gdb svd".split()),
+    "forensics": {"disk", "metadata", "extract", "entropy"},
+}
+
+
+def check_selection(f, rel, want):
+    pid = db.ex("INSERT INTO projects(name,created) VALUES('t',0)")
+    shutil.copy(f, db.project_dir(pid) / f.name)
+    db.ex("INSERT INTO files(project_id,name,size,sha256,created) VALUES(?,?,?,'',0)", pid, f.name, f.stat().st_size)
+    names, cats = registry.initial_tools(pid, "What does this do?", S)
+    check(f"categories for {rel}", set(cats) == set(want), f"got {cats}, expected {want}")
+    wanted = core.union(*(expected[c] for c in want))
+    check(f"initial tools for {rel}", names == wanted,
+          f"{len(names)} tools" if names == wanted else
+          f"missing {sorted(wanted - names)}, unexpected {sorted(names - wanted)}")
+    return pid
+
+
 src = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "/b/out")
 cases = {"goagent/syncd": ("go", "native"), "license/activate": ("native",), "apk/lumen-notes-2.3.1.apk": ("managed",),
          "dns/ws44.pcap": ("captures",), "pyinst/orchard-sync": ("managed", "native"),
          "wasm/serial.wasm": ("managed",), "peres/HarborSvc.exe": ("native",),
-         "stm32/sensor-node_v0.9.bin": ("firmware",), "usbimg/evidence_usb.img": ("forensics",),
+         "stm32/sensor-node_v0.9.bin": ("captures", "firmware"), "usbimg/evidence_usb.img": ("forensics",),
          "armdebug/meterd-svc": ("native",)}
 for rel, want in cases.items():
     f = src / rel
     if not f.exists():
         print("skip", rel)
         continue
-    db.ex("INSERT INTO projects(name,created) VALUES('t',0)")
-    pid = db.one("SELECT max(id) m FROM projects")["m"]
-    d = db.project_dir(pid)
-    d.mkdir(parents=True, exist_ok=True)
-    shutil.copy(f, d / f.name)
-    db.ex("INSERT INTO files(project_id,name,size,sha256,created) VALUES(?,?,?,'',0)", pid, f.name, f.stat().st_size)
-    names, cats = registry.initial_tools(pid, "What does this do?", S)
-    check(f"categories for {rel}", all(c in cats for c in want), f"got {cats}, {len(names)} tools")
-    check(f"tool count for {rel} is small", len(names) <= 24, str(len(names)))
+    check_selection(f, rel, want)
+
+# Loading firmware requires a project that doesn't already have it. Keep
+# these checks independent of which optional fixtures happen to be present.
+with tempfile.TemporaryDirectory() as tmp:
+    sample = pathlib.Path(tmp) / "sample.elf"
+    sample.write_bytes(b"\x7fELF")
+    pid = check_selection(sample, sample.name, ("native",))
 
 names, cats = registry.initial_tools(pid, "Build me a standalone HTML tool that decodes this", S)
 check("build prompt adds build tools", "build" in cats and "browser_test" in names, str(cats))
