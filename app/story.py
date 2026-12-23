@@ -178,6 +178,7 @@ ACTS = {"click": "click", "click_xy": "click", "left_click": "click", "double": 
         "right": "right", "right_click": "right", "middle": "middle", "middle_click": "middle", "move": "move", "mouse_move": "move", "hover": "move",
         "drag": "drag", "left_click_drag": "drag", "drag_and_drop": "drag", "scroll": "scroll", "type": "type", "text": "type", "key": "key", "press": "key",
         "keys": "key", "hotkey": "key", "press_key": "key", "wait": "wait", "sleep": "wait"}
+KEY = re.compile(r"((ctrl|control|alt|shift|super|meta|win|cmd)\+)+[^\s+]+|return|enter|esc(ape)?|tab|backspace|delete|page_?(up|down)|f[1-9]|f1[0-2]", re.I)
 PLACES = ("click", "double", "triple", "right", "middle", "move", "drag", "scroll")     # those that happen somewhere on the screen
 
 
@@ -193,7 +194,7 @@ def _each(given) -> list:
 
 def acts(given) -> list[tuple]:
     """The model's actions one by one: (what it is, its value, keys held meanwhile, as it was given). {"click": [640, 400], "wait": 1} is two of them,
-    and {"action": "click", "x": 640, "y": 400} will do too. What it is is None where that can't be told."""
+    and {"action": "click", "x": 640, "y": 400} or {"type": "Return"} will do too. What it is is None where that can't be told."""
     out = []
     for one in _each(given):
         a, held, waits = dict(_dict(one)), [], []
@@ -212,7 +213,8 @@ def acts(given) -> list[tuple]:
             did = [(ACTS[name], v, held, one)]
         else:
             place = any(ACTS.get(k) in PLACES for k in a)
-            did = [(ACTS.get(k), v, held if ACTS.get(k) in PLACES or not place else [], one) for k, v in a.items()] or [(None, None, held, one)]
+            keys = "key" not in a and KEY.fullmatch(str(a.get("type")))      # {"type": "ctrl+a"}: a model that also writes "type": "click" means the keys, not the letters
+            did = [("key" if k == "type" and keys else ACTS.get(k), v, held if ACTS.get(k) in PLACES or not place else [], one) for k, v in a.items()] or [(None, None, held, one)]
         out += waits + did if first in ("wait", "sleep") else did + waits
     return out
 
@@ -439,7 +441,8 @@ def line(tool: str, text: str | None, ok: bool = True) -> str:
         return cut(next((x for x in said if not x.startswith("exit code:")), said[0] if said else "No output"), 180)
     if tool == "vm_screen":         # the picture itself is in the step
         left = next((x.split(": ", 1)[-1] for x in rows if x.startswith("NOT typed")), None)
-        return f"Couldn’t type {cut(left, 60)}" if left else "Picture of its screen"
+        same = next((re.sub(r" (at|from|to) \[[\d, ]+\]", "", x.split(".")[0]).replace("NOTHING", "nothing") for x in rows if " changed NOTHING on the screen" in x), None)
+        return f"Couldn’t type {cut(left, 60)}" if left else cut(same or "Picture of its screen", 180)
     if tool == "vm_copy":
         best = next((x for x in reversed(rows) if x and not x.startswith(("[image", "("))), None)
         return cut(_cap(best or "Done"), 180)

@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import httpx
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 import db
 import hardware
@@ -35,6 +35,8 @@ KEEP_READY = float(os.environ.get("VM_KEEP_READY", "600"))     # ... and when it
 BOOT = float(os.environ.get("VM_BOOT", "240"))                 # seconds a machine gets to start
 RESERVE_MB = 1500         # memory the server keeps for itself when a machine is turned on
 FOLDER = "/srv/rebench"   # in the machine: where commands run and copied files land
+HOVER = 0.2                # seconds from when the mouse gets somewhere until what lights up under it is lit. Tooltips come later, and a click hides them
+PATIENCE = 3.0             # seconds a click gets to change something on the screen
 KEEP_STATES = 3           # saved states from before a run that are kept, besides the oldest one the user may still want
 MAX_FILES, MAX_BYTES = 5000, 1 << 30
 SHOWN_WIDTH = 1600        # a wider screen is shown smaller
@@ -919,6 +921,10 @@ def _unlock(name: str, run_id) -> str:
         return ""                                       # its screen can be seen without the agent too
 
 
+def _shot(name: str) -> Image.Image:
+    return Image.open(io.BytesIO(picture(name))).convert("RGB")
+
+
 def _awake(name: str, run_id) -> tuple[Image.Image, bool]:
     """Its screen, lit and unlocked. And: is nobody logged in there?"""
     was = _unlock(name, run_id)
@@ -926,7 +932,7 @@ def _awake(name: str, run_id) -> tuple[Image.Image, bool]:
     for again in (True, False):
         if opened:
             time.sleep(1.5)                             # the lock slides away
-        img = Image.open(io.BytesIO(picture(name))).convert("RGB")
+        img = _shot(name)
         dark = sum(img.convert("L").histogram()[:40]) > 0.98 * img.width * img.height
         if not (dark and again):
             return img, was == "nobody"
@@ -934,22 +940,107 @@ def _awake(name: str, run_id) -> tuple[Image.Image, bool]:
         opened = True
 
 
+CLICKS = {"click": "click", "double": "double click", "triple": "triple click", "right": "right click", "middle": "middle click", "drag": "drag", "scroll": "scroll"}
+
+
+def _unchanged(was: Image.Image, now: Image.Image, at) -> tuple | None:
+    """None if the two pictures differ. () if they don't, or the place of the text cursor if only that differs: it blinks. One near the click (at) is its doing.
+    A scroll bar that fades once the mouse rests isn't a difference either."""
+    box = ImageChops.difference(was, now).getbbox() if was.size == now.size else (0, 0, *now.size)
+    if not box:
+        return ()
+    x, y, wide, high = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2, box[2] - box[0], box[3] - box[1]
+    if wide <= 4 and 8 <= high <= 60:
+        return None if at and abs(x - at[0]) < 40 and abs(y - at[1]) < 40 else (x, y)
+    return () if wide <= 12 and high >= 30 else None
+
+
+def _act(name: str, run_id, todo: list[dict], img: Image.Image, wait: float) -> tuple[Image.Image, str, list[tuple]]:
+    """Does the actions, and compares the screen before and after each click, or before and after all of it where there is none: a model doesn't notice by
+    itself that a click did nothing, it goes on trying the same. Only waiting, moving the mouse or typing "" is never compared.
+    -> its screen now, what couldn't be typed, [(from, to, _unchanged)] of what changed nothing"""
+    def do(some: list[dict]):
+        if _stopped(run_id):
+            raise VmError("the run was stopped")
+        skipped.update(call("POST", name, "act", json={"actions": some}, timeout=900).get("skipped") or "")
+    kinds = [next(iter(a)) for a in todo]
+    clicks = [i for i, k in enumerate(kinds) if k in CLICKS and not (i and todo[i] == todo[i - 1])]      # the same twice in a row stays together: a double click
+    skipped, dull, before, idle = set(), [], todo[:clicks[0]] if clicks else [], all(k in ("wait", "move") or a[k] == "" for k, a in zip(kinds, todo))
+    for i, end in zip(clicks or [0], [*clicks[1:], len(todo)]):
+        at = todo[i][kinds[i]][:2] if clicks else None
+        if at:                                          # the mouse goes there first: what lights up under it isn't what the click did
+            do([*before, {"move": at}])
+            time.sleep(HOVER)
+            img, before = _shot(name), []
+        was = img
+        do(todo[i:end])
+        waits = next((n for n, k in enumerate(reversed(kinds[i:end])) if k != "wait"), end - i)
+        done = time.time() - sum(a["wait"] for a in todo[end - waits:end])
+        if end == len(todo):
+            time.sleep(wait)
+        img = _shot(name)
+        while not idle and _unchanged(was, img, at) is not None and time.time() - done < PATIENCE:
+            time.sleep(0.3)
+            img = _shot(name)
+            if _unchanged(was, img, at) is None:        # it is just beginning
+                time.sleep(0.7)
+                img = _shot(name)
+                break
+        if not idle and (same := _unchanged(was, img, at)) is not None:
+            dull.append((i, end, same))
+    return img, "".join(sorted(skipped)), dull
+
+
+def _near(img: Image.Image, spot) -> Image.Image:
+    """What is around that place on the screen, three times as large as in the picture of all of it."""
+    zoom = max(1.0, img.width / SHOWN_WIDTH)
+    wide, high = min(round(350 * zoom), img.width), min(round(120 * zoom), img.height)
+    x, y = (max(0, min(at - part // 2, whole - part)) for at, part, whole in zip(spot, (wide, high), img.size))
+    return img.crop((x, y, x + wide, y + high)).resize((round(wide * 3 / zoom), round(high * 3 / zoom)), Image.LANCZOS)
+
+
+def _nothing(acts: list[dict], dull: list[tuple], zoom: float) -> str:
+    """What the model is told about actions that changed nothing. The places are those in its picture."""
+    keys, clicked = lambda some: any(k in ("type", "key") for a in some for k in a), any(k in CLICKS for a in acts for k in a)
+    said, kinds, typed = [], set(), False
+    for i, end, _ in dull:
+        k, v = next(iter(acts[i].items()))
+        kinds.add(k)
+        typed |= (after := clicked and keys(acts[i + 1:end]))
+        said.append(("that" if not clicked else f"the drag from {v[:2]} to {v[2:]}" if k == "drag" else f"the {CLICKS[k]} at {v[:2]}") + (" and the keys after it" if after else ""))
+    what, cursor = " and ".join(said), next((c for *_, c in reversed(dull) if c), None)
+    but = f", except for the text cursor at {[round(n / zoom) for n in cursor]} (typing goes there)" if cursor else ""
+    if kinds == {"scroll"}:
+        why = "It may be at the end already, or what you want to scroll isn't under the mouse there."
+    elif clicked:
+        why = ("If you only clicked there to type next, go on. Otherwise d" if "click" in kinds and not typed else "D") + (
+            "on't try it again: it is greyed out, covered, beside where you clicked, or only slow. Is it Save? The bar at the top of a Save window is a search, not the file name, "
+            "and Save is greyed out while a search is open. Press Escape once to end it, then type the name in the field at the bottom.")       # Ubuntu's; tried with a real model
+    else:
+        why = "The window or text field it was meant for may not have the focus."
+    return f"{what[0].upper()}{what[1:]} changed NOTHING on the screen{but}. {why}"
+
+
 def t_vm_screen(pid, run_id, actions=None, wait=1, **_):
     given = actions or []
     _actions(given, 1.0)                                # wrong ones are told before the machine is turned on for them
     u, note = use(pid, run_id, "look at its screen" + (f", after: {json.dumps(given)[:1500]}" if given else ""))
     _did(u)
-    name, L, at = u["vm"], [], None
+    name, L, at, near = u["vm"], [], None, None
     img, nobody = _awake(name, run_id)
     if given:
         todo = _actions(given, _zoom.get(name, 1.0))
-        r = call("POST", name, "act", json={"actions": todo}, timeout=900)
-        L.append(f"did {r['did']} action{'' if r['did'] == 1 else 's'}")
-        if r.get("skipped"):
-            L.append(f"NOT typed, a US keyboard doesn't have these: {r['skipped']}")
+        img, skipped, dull = _act(name, run_id, todo, img, max(0.0, min(30.0, float(wait or 0))))
+        L.append(f"did {len(todo)} action{'' if len(todo) == 1 else 's'}")
+        if keys := [v for k, v, _, one in story.acts(given) if k == "key" and isinstance(one, dict) and one.get("type") == v]:
+            L.append(f"(pressed as keys: {', '.join(keys)}. To type that as text: {json.dumps({'action': 'type', 'text': keys[0]})})")
+        if skipped:
+            L.append(f"NOT typed, a US keyboard doesn't have these: {skipped}")
         at = next((v[2:] if k == "drag" else v[:2] for a in reversed(todo) for k, v in a.items() if k in story.PLACES), None)
-        time.sleep(max(0.0, min(30.0, float(wait or 0))))
-        img = Image.open(io.BytesIO(picture(name))).convert("RGB")
+        if dull:
+            L.append(_nothing(_actions(given, 1.0), dull, _zoom.get(name, 1.0)))
+            for spot in [v for i, *_ in dull for k, v in todo[i].items() if k in CLICKS and k not in ("drag", "scroll")][-1:]:
+                near, at = _near(img, spot), None if at == spot else at           # larger, and without a ring: it has to see whether that is greyed out
         nobody = nobody and _unlock(name, run_id) == "nobody"
     if at:                                              # a ring where it clicked, so it sees whether it hit
         d = ImageDraw.Draw(img)
@@ -966,6 +1057,9 @@ def t_vm_screen(pid, run_id, actions=None, wait=1, **_):
     if nobody:
         L.append(f"(Nobody is logged in there. Don't guess a password: vm_run is root without one. For programs with windows: {LOGIN[0].lower() + LOGIN[1:]})")
     L.append(f"the screen of {name}, {img.width} x {img.height} pixels{' (the red ring is where the mouse was used last)' if at else ''}\n[image: screens/{file.name}]")
+    if near:
+        near.save(file.with_stem(f"{file.stem}-near"))
+        L.append(f"and what is around that click, larger (count pixels only in the first picture)\n[image: screens/{file.stem}-near.png]")
     return note + "\n".join(L)
 
 
@@ -1007,7 +1101,8 @@ SCHEMAS = [
     _fn("vm_copy", f"Copy files or folders between the project and the virtual machine. to_vm: project paths as list_files shows them; they land in {FOLDER}/<name>. "
         "from_vm: paths in the machine; they land in vm/ in the project, where the other tools can read them.", {"to_vm": PATHS, "from_vm": PATHS}),
     _fn("vm_screen", f"Look at the virtual machine's screen. With actions it first uses its mouse and keyboard, in order: {HOW}. Places are pixels in the last "
-        "picture, counted from its top left. Look first, then click, a few actions at a time.",
+        "picture, counted from its top left. Look first, then click, a few actions at a time. In Ubuntu's Save window the file name belongs in the field at the bottom. Typed "
+        "anywhere else it becomes a search, in the bar at the top, and Save stays greyed out until Escape ends the search.",
         {"actions": {"type": "array", "items": {"type": "object"}}, "wait": {"type": "number", "description": "seconds between the last action and the picture, default 1"}}),
     _fn("vm_reset", "Put the virtual machine back to how it was before it was first used here, for example to try the next unknown program on a clean machine. Everything done "
         "in it since then is lost: copy what you need out of it first."),

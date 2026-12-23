@@ -8,6 +8,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -21,7 +22,7 @@ from pathlib import Path
 sys.path[:0] = ["/app", "/venv/lib/python3.14/site-packages"]
 os.environ.update(VM_SOCKET="/tmp/vm.sock", VM_KEEP_READY="600", VM_BOOT="4", APPROVAL_TIMEOUT="20")
 
-from PIL import Image  # noqa: E402
+from PIL import Image, ImageDraw  # noqa: E402
 
 import agent  # noqa: E402
 import creator  # noqa: E402
@@ -34,6 +35,7 @@ import story  # noqa: E402
 import tools  # noqa: E402
 import vm  # noqa: E402
 
+vm.HOVER, vm.PATIENCE = 0.02, 0.05          # nothing lights up slowly in the pretend machine
 failed = 0
 only = set(sys.argv[1:])
 REAL_MEMORY = agent.meminfo
@@ -64,6 +66,7 @@ class Box:
         self.starting = False               # is its desktop still starting?
         self.log, self.fail, self.has_agent, self.boot, self.desktop, self.size, self.skipped = [], {}, True, 0.3, True, (1280, 800), ""
         self.ending, self.dark, self.locked = 0, False, False
+        self.shown, self.dull, self.late, self.cursor, self.clicked, self.mouse, self.lights, self.bar = [], lambda k, v: False, 0, None, False, (0, 0), False, False       # see picture()
 
     def state(self):
         up = self.on and self.has_agent and time.time() - self.since > self.boot
@@ -88,6 +91,32 @@ class Box:
 
     def path(self, p):
         return self.disk / p.lstrip("/")
+
+    def does(self, k, v):
+        """One action in it. Each one shows, unless it's dull there; late: so many seconds later."""
+        if k == "wait":
+            return time.sleep(v)
+        self.clicked = k != "move"
+        if k in vm.story.PLACES:
+            self.mouse = tuple(v[2:] if k == "drag" else v[:2])
+        if k != "move" and not self.dull(k, v):
+            self.shown.append(time.time() + self.late)
+
+    def picture(self):
+        """Its screen: a square that changes with each action that shows, a text cursor that blinks, a light under the mouse, a scroll bar that fades."""
+        img = Image.new("RGB", self.size, (0, 0, 0) if self.dark else (200, 0, 0) if self.locked else (30, 60, 90))
+        d, n = ImageDraw.Draw(img), sum(t <= time.time() for t in self.shown)
+        if self.lights:
+            d.rectangle([self.mouse[0] - 30, self.mouse[1] - 12, self.mouse[0] + 30, self.mouse[1] + 12], fill=(60, 90, 120))
+        if self.bar and not self.clicked:
+            d.rectangle([985, 530, 989, 647], fill="gray")
+        if n:
+            d.rectangle([200, 600, 260, 660], fill=(n * 37 % 256, 200, 0))
+        if self.cursor and (self.clicked if self.cursor[2] == "after a click" else int(time.time() / 0.2) % 2):
+            d.rectangle([self.cursor[0] - 1, self.cursor[1] - 9, self.cursor[0], self.cursor[1] + 9], fill="white")
+        f = io.BytesIO()
+        img.save(f, "PNG")
+        return f.getvalue()
 
 
 BOXES = {"box": Box("box"), "other": Box("other")}
@@ -150,9 +179,7 @@ class Helper(http.server.BaseHTTPRequestHandler):
             if op == "screen":
                 if not b.on:
                     raise No("the machine is off", 409)
-                f = io.BytesIO()
-                Image.new("RGB", b.size, (0, 0, 0) if b.dark else (200, 0, 0) if b.locked else (30, 60, 90)).save(f, "PNG")
-                return self.answer(f.getvalue(), kind="image/png")
+                return self.answer(b.picture(), kind="image/png")
             if op == "state":
                 return self.answer(b.state())
             if op == "run" and self.command == "GET":
@@ -171,6 +198,8 @@ class Helper(http.server.BaseHTTPRequestHandler):
             if op == "act":
                 b.log.append(json.dumps(body["actions"]))
                 b.dark = b.dark == "for good" and b.dark
+                for a in body["actions"]:
+                    b.does(*next(iter(a.items())))
                 return self.answer({"did": len(body["actions"]), "skipped": b.skipped})
             if op == "end":
                 for j in b.jobs.values():
@@ -315,6 +344,16 @@ def fresh(on=False):
     db.ex("UPDATE runs SET status='done' WHERE status='running'")
     box.fresh(on), other.fresh()
     vm._zoom.clear()
+
+
+def sent(all_=False):
+    """What was done with its mouse and keyboard since the last time, without the moves that only bring the mouse to where the next click is."""
+    calls = [json.loads(x) for x in box.log if x.startswith("[")]
+    box.log = [x for x in box.log if not x.startswith("[")]
+    if all_:
+        return calls
+    then = [next(iter(c[0].items())) for c in calls[1:]] + [("", [])]
+    return [a for c, (k, v) in zip(calls, then) for a in (c[:-1] if k in vm.CLICKS and c[-1].get("move") == v[:2] else c)]
 
 
 def last_use():
@@ -999,7 +1038,7 @@ def test_commands():
                           ([{"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [3, 4]}, {"scroll": [1, 2, 3]}], "Dragged something in the virtual machine"), ([{"middle_click": [1, 2]}], "Clicked in the virtual machine"), ([{"wait": 5}], "Looked at the virtual machine’s screen"), ([1, None, "x", {}], "Looked at the virtual machine’s screen"),
                           ([{"action": "type", "text": "ls"}], "Typed “ls” in the virtual machine"), ([{"click": [1, 2], "wait": 1}], "Clicked in the virtual machine"), ('{"key": "ctrl+s"}', "Pressed ctrl+s in the virtual machine"),
                           ([{"click": [1, 2], "type": "North 3", "key": "Return"}], "Typed “North 3” in the virtual machine"), ([{"action": "left_click", "coordinate": [1, 2]}], "Clicked in the virtual machine"),
-                          ([{"type": "click", "x": 1, "y": 2}], "Clicked in the virtual machine"), ([{"x": 1, "y": 2}], "Clicked in the virtual machine"), ({"type": " "}, "Looked at the virtual machine’s screen")):
+                          ([{"type": "click", "x": 1, "y": 2}], "Clicked in the virtual machine"), ([{"type": "ctrl+a"}, {"type": "Return"}], "Pressed ctrl+a, Enter in the virtual machine"), ([{"x": 1, "y": 2}], "Clicked in the virtual machine"), ({"type": " "}, "Looked at the virtual machine’s screen")):
         check(f"in words: {actions}", say("vm_screen", actions=actions)[0] == want, say("vm_screen", actions=actions))
     note = "(box is ready: 2 CPUs, 1 GB of memory, without a network. Its state was saved and comes back after this run.)\n"
     lines = [story.line("vm_run", note + "exit code: 0 (0.2 s)\n--- stdout ---\nLinux box 7.0", True), story.line("vm_run", "exit code: 2 (0.1 s)\n--- stderr ---\nls: cannot access 'x'", True),
@@ -1102,8 +1141,8 @@ def test_screen():
     pics = agent.images_in(pid, t)
     check("the screen as a picture the model sees", ok and "the screen of box, 1280 x 800 pixels\n[image: screens/vm-" in t and len(pics) == 1, t)
     ok, t = use(pid, rid, "vm_screen", actions=[{"click": [640, 400]}, {"type": "héllo"}, {"key": "Return"}], wait=0)
-    sent = json.loads(box.log[-1])
-    check("clicks and keys, and where it clicked is marked", ok and "did 3 actions" in t and "red ring" in t and sent == [{"click": [640, 400]}, {"type": "héllo"}, {"key": "Return"}], (t, sent))
+    did = sent()
+    check("clicks and keys, and where it clicked is marked", ok and "did 3 actions" in t and "red ring" in t and did == [{"click": [640, 400]}, {"type": "héllo"}, {"key": "Return"}], (t, did))
     img = Image.open(next(iter(sorted((db.project_dir(pid) / "screens").glob("*"), key=lambda p: -p.stat().st_mtime_ns))))
     check("... in the picture", img.getpixel((640 + 12, 400)) == (255, 0, 0) and img.getpixel((640, 400)) == (30, 60, 90), img.getpixel((652, 400)))
     box.skipped = "é"
@@ -1111,29 +1150,38 @@ def test_screen():
     check("what couldn't be typed is said", "NOT typed" in t and "é" in t and "red ring" not in t, t)
     box.size, box.skipped = (2560, 1440), ""
     use(pid, rid, "vm_screen")
+    sent()
     ok, t = use(pid, rid, "vm_screen", actions=[{"action": "click", "x": 100, "y": 50}, {"action": "left_click", "coordinate": [10, 20]}, {"scroll": [800, 450, 3]}, {"scroll": [1, 1]}, {"action": "type", "text": "a"},
                                                  {"type": "click", "x": 5, "y": 5}, {"action": "wait"}, {"double_click": {"x": 1, "y": 2}}], wait=0)
-    sent = json.loads(box.log[-1])
-    check("a large screen is shown smaller, and clicks still land", "1600 x 900" in t and sent == [{"click": [160, 80]}, {"click": [16, 32]}, {"scroll": [1280, 720, 3]}, {"scroll": [2, 2, 5]}, {"type": "a"}, {"click": [8, 8]}, {"wait": 1.0}, {"double": [2, 3]}], (t, sent))
+    did = sent()
+    check("a large screen is shown smaller, and clicks still land", "1600 x 900" in t and did == [{"click": [160, 80]}, {"click": [16, 32]}, {"scroll": [1280, 720, 3]}, {"scroll": [2, 2, 5]}, {"type": "a"}, {"click": [8, 8]}, {"wait": 1.0}, {"double": [2, 3]}], (t, did))
     ok, t = use(pid, rid, "vm_screen", actions=[{"drag": [100, 100, 200, 300]}, {"drag": [[1, 2], [3, 4]]}, {"drag": {"to": [30, 40], "from": [10, 20]}}, {"action": "left_click_drag", "coordinate": [30, 40], "start_coordinate": [10, 20]},
                                                  {"action": "drag", "x1": 10, "y1": 20, "x2": 30, "y2": 40}, {"middle_click": [5, 5]}, {"hover": [10, 10]}, {"action": "mouse_move", "coordinate": [100, 50]}, {"drag": [100, 100, 800, 450]}], wait=0)
-    sent = json.loads(box.log[-1])
-    check("dragging in every way a model may write it, hovering, the middle button", ok and sent == [{"drag": [160, 160, 320, 480]}, {"drag": [2, 3, 5, 6]}, *[{"drag": [16, 32, 48, 64]}] * 3, {"middle": [8, 8]}, {"move": [16, 16]}, {"move": [160, 80]}, {"drag": [160, 160, 1280, 720]}], (t, sent))
+    did = sent()
+    check("dragging in every way a model may write it, hovering, the middle button", ok and did == [{"drag": [160, 160, 320, 480]}, {"drag": [2, 3, 5, 6]}, *[{"drag": [16, 32, 48, 64]}] * 3, {"middle": [8, 8]}, {"move": [16, 16]}, {"move": [160, 80]}, {"drag": [160, 160, 1280, 720]}], (t, did))
     img = Image.open(next(iter(sorted((db.project_dir(pid) / "screens").glob("*"), key=lambda p: -p.stat().st_mtime_ns))))
     check("... the ring is where the drag ended", any(img.getpixel((800 + d, 450))[0] > 150 for d in range(5, 12)), (img.size, [img.getpixel((800 + d, 450)) for d in range(5, 12)]))
     ok, t = use(pid, rid, "vm_screen", actions=[{"triple_click": [5, 5]}, {"click": [5, 5], "hold": "ctrl"}, {"drag": [5, 5, 10, 10], "hold": ["Shift", "alt"]}, {"action": "click", "x": 5, "y": 5, "modifiers": "ctrl+shift"},
                                                  {"scroll": [5, 5, -3], "hold": "ctrl"}, {"hotkey": ["ctrl", "s"]}, {"action": "press_key", "key": "F5"}, {"click": [5, 5], "hold": None}, {"key": "ctrl+a"}], wait=0)
-    sent = json.loads(box.log[-1])
-    check("three clicks, and a key held meanwhile", ok and sent == [{"triple": [8, 8]}, {"click": [8, 8], "hold": "ctrl"}, {"drag": [8, 8, 16, 16], "hold": "shift+alt"}, {"click": [8, 8], "hold": "ctrl+shift"},
-                                                                    {"scroll": [8, 8, -3], "hold": "ctrl"}, {"key": "ctrl+s"}, {"key": "F5"}, {"click": [8, 8]}, {"key": "ctrl+a"}], (t, sent))
+    did = sent()
+    check("three clicks, and a key held meanwhile", ok and did == [{"triple": [8, 8]}, {"click": [8, 8], "hold": "ctrl"}, {"drag": [8, 8, 16, 16], "hold": "shift+alt"}, {"click": [8, 8], "hold": "ctrl+shift"},
+                                                                    {"scroll": [8, 8, -3], "hold": "ctrl"}, {"key": "ctrl+s"}, {"key": "F5"}, {"click": [8, 8]}, {"key": "ctrl+a"}], (t, did))
     ok, t = use(pid, rid, "vm_screen", actions=[{"click": [5, 5], "wait": 0.1}, {"wait": 0.1, "double_click": [5, 5]}, {"click": [5, 5], "type": "north", "key": "Return", "hold": "shift"}, {"type": "key", "key": "Tab"},
                                                  {"type": "move", "wait": 0}, {"action": "click", "x": 5, "y": 5, "wait": 0.1}, {"type": "text", "text": "wait"}, '{"key": "ctrl+s", "wait": 0.1}'], wait=0)
-    sent = json.loads(box.log[-1])
-    check("several things in one action are done one after the other", ok and sent == [{"click": [8, 8]}, {"wait": 0.1}, {"wait": 0.1}, {"double": [8, 8]}, {"click": [8, 8], "hold": "shift"}, {"type": "north"}, {"key": "Return"},
-          {"key": "Tab"}, {"type": "move"}, {"wait": 1.0}, {"click": [8, 8]}, {"wait": 0.1}, {"type": "wait"}, {"key": "ctrl+s"}, {"wait": 0.1}], (t, sent))
+    did = sent()
+    check("several things in one action are done one after the other", ok and did == [{"click": [8, 8]}, {"wait": 0.1}, {"wait": 0.1}, {"double": [8, 8]}, {"click": [8, 8], "hold": "shift"}, {"type": "north"}, {"key": "Return"},
+          {"key": "Tab"}, {"type": "move"}, {"wait": 1.0}, {"click": [8, 8]}, {"wait": 0.1}, {"type": "wait"}, {"key": "ctrl+s"}, {"wait": 0.1}], (t, did))
     for text in ('{"key": "ctrl+s"}', '[{"key": "ctrl+s"}]'):
         ok, t = use(pid, rid, "vm_screen", actions=text, wait=0)
-        check("actions given as text are understood", ok and json.loads(box.log[-1]) == [{"key": "ctrl+s"}], (t, box.log[-1]))
+        did = sent()
+        check("actions given as text are understood", ok and did == [{"key": "ctrl+s"}], (t, did))
+    ok, t = use(pid, rid, "vm_screen", actions=[{"coordinates": [650, 163], "type": "triple_click"}, {"type": "ctrl+a"}, {"type": "delete"}, {"type": "test.txt"}, {"type": "Return"}], wait=0)
+    did = sent()
+    check("a model that names the action in \"type\" means the keys: they are pressed, and it is told", ok and did == [{"triple": [1040, 261]}, {"key": "ctrl+a"}, {"key": "delete"}, {"type": "test.txt"}, {"key": "Return"}]
+          and '(pressed as keys: ctrl+a, delete, Return. To type that as text: {"action": "type", "text": "ctrl+a"})' in t, (t, did))
+    ok, t = use(pid, rid, "vm_screen", actions=[{"action": "type", "text": "Return"}, {"text": "delete"}, {"type": "Return to sender"}, {"type": "ctrl"}, {"click": [5, 5], "type": "Enter", "key": "Return"}, {"key": "Tab"}], wait=0)
+    did = sent()
+    check("... but only where it can't be text", ok and did == [{"type": "Return"}, {"type": "delete"}, {"type": "Return to sender"}, {"type": "ctrl"}, {"click": [8, 8]}, {"type": "Enter"}, {"key": "Return"}, {"key": "Tab"}] and "pressed as keys" not in t, (t, did))
     n = len(box.log)
     for bad in ([{"click": "Save"}], [{"click": [1, 2], "hold": "a"}], [{"type": "x", "hold": "ctrl"}], [{"click": [1, 2], "jump": 1}], [{}], [{"type": "x", "key": "Tab", "hold": "ctrl"}], [{"drag": [1, 2]}], [{"drag": [1, 2, 3, "x"]}], [{"jump": 1}], ["x"], [{"click": [1, "b"]}], [{"wait": "long"}], [{"key": "a"}] * 41):
         ok, t = use(pid, rid, "vm_screen", actions=bad)
@@ -1141,16 +1189,18 @@ def test_screen():
     # left alone it went dark and locked itself: the model gets it lit and open
     box.size = (1280, 800)
     lit = lambda: (lambda im: im.getpixel((5, 5)))(Image.open(next(iter(sorted((db.project_dir(pid) / "screens").glob("*"), key=lambda p: -p.stat().st_mtime_ns)))))
-    acts = lambda: [json.loads(x) for x in box.log if x.startswith("[")]
+    acts = lambda: sent(True)
     box.locked, box.log = True, []
     ok, t = use(pid, rid, "vm_screen")
-    check("a locked screen is unlocked first", ok and lit() == (30, 60, 90) and not box.locked and acts() == [], (t, lit(), acts()))
+    check("a locked screen is unlocked first", ok and lit() == (30, 60, 90) and not box.locked and (did := acts()) == [], (t, lit(), did))
     box.dark, box.log = True, []
     ok, t = use(pid, rid, "vm_screen", actions=[{"click": [10, 10]}], wait=0)
-    check("a dark one is woken up, before the click", ok and lit() == (30, 60, 90) and acts() == [[{"key": "shift"}], [{"click": [10, 10]}]], (t, lit(), acts()))
+    did = acts()
+    check("a dark one is woken up, before the click", ok and lit() == (30, 60, 90) and did == [[{"key": "shift"}], [{"move": [10, 10]}], [{"click": [10, 10]}]], (t, lit(), did))
     box.dark, box.log = "for good", []
     t0, (ok, t) = time.time(), use(pid, rid, "vm_screen")
-    check("... one that stays dark is shown as it is", ok and lit() == (0, 0, 0) and acts() == [[{"key": "shift"}]] and time.time() - t0 < 6, (t, lit(), acts()))
+    did = acts()
+    check("... one that stays dark is shown as it is", ok and lit() == (0, 0, 0) and did == [[{"key": "shift"}]] and time.time() - t0 < 6, (t, lit(), did))
     box.dark = False
     # a login screen: it is told so, and not to guess
     box.desktop = False
@@ -1174,6 +1224,108 @@ def test_screen():
     ok, t = use(pid, rid, "vm_screen")
     vm.picture = real
     check("a very busy picture is still small enough for the model", len(agent.images_in(pid, t)) == 1, t)
+
+
+def test_clicks():
+    """A model doesn't notice by itself that a click did nothing: it is told. From a real run: Save was greyed out, and it went on clicking."""
+    fresh()
+    pid = project()
+    vm.save_settings(pid, "box", ask=False)
+    rid = run(pid)
+    vm.HOVER, vm.PATIENCE = 0.05, 0.6
+    save, grey = [1020, 658], lambda k, v: v == [1020, 658]
+    line = lambda t: next((x for x in t.split("\n") if "NOTHING" in x), "")
+
+    def do(*actions, **more):
+        t0 = time.time()
+        ok, t = use(pid, rid, "vm_screen", **({"actions": list(actions)} if actions else {}), **{"wait": 0, **more})
+        do.took, do.sent, do.text = time.time() - t0, sent(True), t
+        do.pics = [Image.open(db.project_dir(pid) / x) for x in re.findall(r"\[image: ([^\]]+)", t)]
+        return line(t) if ok else f"refused: {t}"
+    ring = lambda at, img=None: (img or do.pics[0]).convert("RGB").getpixel((at[0] + 13, at[1])) == (255, 0, 0)
+    use(pid, rid, "vm_screen")
+    x = do({"click": save})
+    check("a click that does something: nothing is said, and it isn't waited for", x == "" and do.sent == [[{"move": save}], [{"click": save}]] and do.took < 0.6, (x, do.sent, do.took))
+    box.dull = grey
+    x = do({"pos": save, "type": "click"}, {"wait": 0.2})
+    check("a click on something greyed out: it is told, and what may be the reason", x.startswith("The click at [1020, 658] changed NOTHING on the screen. If you only clicked there to type next, go on. Otherwise don't try it again: it is greyed out, ") and "Is it Save? " in x and "Press Escape once" in x
+          and do.sent == [[{"move": save}], [{"click": save}, {"wait": 0.2}]], (x, do.sent))
+    check("... after it had time to show something", 0.6 <= do.took < 1.8, do.took)
+    check("... and it gets what is there larger, without a ring over it", len(do.pics) == 2 and do.pics[0].size == (1280, 800) and do.pics[1].size == (1050, 360) and not ring(save)
+          and "red ring" not in do.text and "count pixels only in the first picture" in do.text, (do.text, [x.size for x in do.pics]))
+    do({"click": save}, {"click": [700, 300]})
+    check("... with the ring where it clicked after that", len(do.pics) == 2 and ring([700, 300]) and "red ring" in do.text, do.text)
+    do({"click": [700, 300]})
+    check("... and only the usual picture when something changed", len(do.pics) == 1 and ring([700, 300]), do.text)
+    x = do({"type": "test.txt"}, {"click": save})
+    check("... also when something else was done just before it", x.startswith("The click at [1020, 658] changed NOTHING on the screen. ") and do.sent == [[{"type": "test.txt"}, {"move": save}], [{"click": save}]], (x, do.sent))
+    box.cursor = (658, 657, "blinks")
+    x = [do({"click": save}) for _ in range(3)]
+    check("a text cursor that blinks elsewhere isn't taken for a change", all(y.startswith("The click at [1020, 658] changed NOTHING on the screen") for y in x), x)
+    box.cursor = (658, 657, "after a click")
+    x = do({"click": save})
+    check("... and it is told where it is", x.startswith("The click at [1020, 658] changed NOTHING on the screen, except for the text cursor at [658, 657] (typing goes there). If you only"), x)
+    box.cursor = (400, 300, "after a click")
+    x = do({"click": [400, 300]})
+    check("... one that appears where it clicked is one", x == "", x)
+    box.cursor, box.dull, box.lights = None, grey, True
+    do({"move": [500, 200]})
+    x = do({"click": save})
+    check("what lights up under the mouse isn't taken for a change", x.startswith("The click at [1020, 658] changed NOTHING"), x)
+    box.bar = True
+    x = do({"click": save})
+    check("... nor a scroll bar that fades again", x.startswith("The click at [1020, 658] changed NOTHING on the screen. "), x)
+    box.bar = False
+    box.lights, box.late, box.dull = False, 0.3, lambda k, v: False
+    x = do({"click": save})
+    img = Image.open(max((db.project_dir(pid) / "screens").glob("*"), key=lambda p: p.stat().st_mtime_ns))
+    check("something slow: it waits for that, and shows it", x == "" and img.getpixel((230, 630))[1] == 200 and 0.3 < do.took < 2.2, (x, do.took))
+    box.late, box.dull = 0, lambda k, v: v[:2] in ([1, 2], [3, 4])
+    x = do({"click": [1, 2]}, {"click": [9, 9]}, {"type": "a"})
+    check("only the one of several clicks that did nothing is named", x.startswith("The click at [1, 2] changed NOTHING on the screen. "), x)
+    x = do({"right_click": [1, 2]}, {"wait": 0.1}, {"click": [9, 9]}, {"scroll": [3, 4, 5]}, {"drag": [1, 2, 30, 40]}, {"triple_click": [3, 4]})
+    check("... or several, each as what it was", x.startswith("The right click at [1, 2] and the scroll at [3, 4] and the drag from [1, 2] to [30, 40] and the triple click at [3, 4] changed NOTHING on the screen. "), x)
+    x = do({"scroll": [3, 4, 5]})
+    check("scrolling at the end: another hint", x == "The scroll at [3, 4] changed NOTHING on the screen. It may be at the end already, or what you want to scroll isn't under the mouse there.", x)
+    x = do({"double_click": [1, 2]}, {"wait": 0.1}, {"click": [1, 2]})
+    check("a click after a wait is one of its own", x.startswith("The double click at [1, 2] and the click at [1, 2] changed NOTHING"), x)
+    box.dull = lambda k, v: True
+    x = do({"click": [5, 6]}, {"key": "ctrl+a"}, {"type": "x"})
+    check("typing that went nowhere is named with the click before it", x.startswith("The click at [5, 6] and the keys after it changed NOTHING on the screen. Don't try it again: "), x)
+    x = do({"drag": [5, 6, 50, 60]})
+    check("a drag isn't for typing", x.startswith("The drag from [5, 6] to [50, 60] changed NOTHING on the screen. Don't try it again: "), x)
+    x = do({"key": "ctrl+s"}, {"wait": 0.1})
+    check("keys alone: told too", x == "That changed NOTHING on the screen. The window or text field it was meant for may not have the focus." and do.sent == [[{"key": "ctrl+s"}, {"wait": 0.1}]], (x, do.sent))
+    x = [(do(*a), do.took < 0.6, do.sent) for a in ([{"wait": 0.1}], [{"move": [5, 6]}, {"wait": 0.1}], [{"type": ""}])]
+    check("only waiting, moving the mouse or typing nothing: nothing is said, and it doesn't take longer",
+          x == [("", True, [[{"wait": 0.1}]]), ("", True, [[{"move": [5, 6]}, {"wait": 0.1}]]), ("", True, [[{"type": ""}]])], x)
+    x = do()
+    check("only looking: nothing is said, nothing is touched", x == "" and do.sent == [] and do.took < 0.6, (x, do.sent, do.took))
+    x = do({"click": [5, 6]}, {"click": [5, 6]})
+    check("two clicks at the same place stay together, so they are a double click", do.sent == [[{"move": [5, 6]}], [{"click": [5, 6]}, {"click": [5, 6]}]] and x.startswith("The click at [5, 6] changed"), (x, do.sent))
+    box.size = (2560, 1440)
+    do()
+    box.cursor = (800, 640, "after a click")
+    x = do({"click": [100, 50]})
+    check("a large screen: the places are those in its picture", do.sent[1] == [{"click": [160, 80]}] and x.startswith("The click at [100, 50] changed NOTHING on the screen, except for the text cursor at [500, 400] (typing goes there). "), (x, do.sent))
+    box.size, box.cursor, box.dull = (1280, 800), None, lambda k, v: k == "click" and (setattr(box, "size", (1024, 768)) or True)
+    do()
+    x = do({"click": [5, 6]})
+    check("a click that changes the size of the screen did something", x == "" and box.size == (1024, 768), x)
+    box.size, box.dull = (2560, 1600), lambda k, v: True
+    x = [do({"click": at}) and [y.size for y in do.pics] for at in ([0, 0], [1279, 799], [600, 400])]
+    check("also at the edges and on a large screen, what is there is shown larger", x == [[(1600, 1000), (1050, 360)]] * 3, x)
+    box.size, box.dull = (1280, 800), lambda k, v: True
+    do()
+    agent.CANCEL.add(rid)
+    x = do({"click": [5, 6]}, {"click": [7, 8]})
+    check("stopped by the user: it clicks no more", x == "refused: the run was stopped" and do.sent == [], (x, do.sent))
+    agent.CANCEL.discard(rid)
+    check("the user sees it too", [story.line("vm_screen", f"did 2 actions\n{y}\nthe screen of box, 1280 x 800 pixels (the red ring is where the mouse was used last)\n[image: screens/a.png]", True) for y in (
+        "The click at [1020, 658] changed NOTHING on the screen, except for the text cursor at [658, 657] (typing goes there). If you only clicked there to type next, go on.",
+        "The right click at [1, 2] and the drag from [1, 2] to [30, 40] and the keys after it changed NOTHING on the screen. Don't try it again: it is greyed out", "That changed NOTHING on the screen. The window")] ==
+        ["The click changed nothing on the screen, except for the text cursor (typing goes there)", "The right click and the drag and the keys after it changed nothing on the screen", "That changed nothing on the screen"])
+    vm.HOVER, vm.PATIENCE = 0.02, 0.05
 
 
 def test_pages():
@@ -1314,7 +1466,7 @@ def test_run():
 
 
 TESTS = {"settings": test_settings, "use": test_use, "answers": test_answers, "on": test_on_already, "keep": test_keep, "yours": test_yours, "trouble": test_trouble,
-         "commands": test_commands, "copy": test_copy, "screen": test_screen, "pages": test_pages, "run": test_run}
+         "commands": test_commands, "copy": test_copy, "screen": test_screen, "clicks": test_clicks, "pages": test_pages, "run": test_run}
 helper()
 for name, fn in TESTS.items():
     if only and name not in only:

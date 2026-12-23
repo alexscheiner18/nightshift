@@ -74,7 +74,7 @@ A clean-room rebuild puts the machine back between studying the original and wri
 |---|---|
 | `vm_run` | Runs a command as root, or as the user who is logged in on its screen. Up to an hour |
 | `vm_copy` | Copies project files to `/srv/rebench` in the machine, or files from it into the project's `vm` folder. Up to 1 GB at a time |
-| `vm_screen` | Takes a picture of the screen. Clicks with every button, drags, scrolls, types, and presses or holds keys |
+| `vm_screen` | Takes a picture of the screen. Clicks with every button, drags, scrolls, types, and presses or holds keys. The model is told when a click changed nothing, and gets a larger picture of that place |
 | `vm_reset` | Puts the machine back to how it was at the start. Only where you chose **Put it back by itself** |
 
 ## How it stays safe
