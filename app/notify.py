@@ -175,7 +175,7 @@ def _due() -> list[tuple[str, int, str, float]]:
             skip("server", t["id"], "skipped")
             continue
         out.append(("server", t["id"], f"⚠️ **{t['title']}.** {t['text']}\nWhat helps: {t['help']}" + _setup(), t["began"]))
-    for r in db.q("SELECT r.id, r.project_id, r.status, r.started, r.finished, p.name, p.rebuild FROM runs r "
+    for r in db.q("SELECT r.id, r.project_id, r.status, r.started, r.finished, r.title, p.name, p.rebuild FROM runs r "
                   "JOIN projects p ON p.id=r.project_id WHERE r.status IN ('done','failed') AND r.finished>? AND NOT "
                   "EXISTS (SELECT 1 FROM notify_log n WHERE n.kind='run' AND n.ref=r.id) ORDER BY r.id", since):
         if _get(r["status"], "1") != "1" or r["name"].startswith("bench "):
@@ -189,7 +189,8 @@ def _due() -> list[tuple[str, int, str, float]]:
                 continue
         took = f" (took {_took(r['finished'] - r['started'])})" if r["started"] else ""
         what = "✅ {} is done" if r["status"] == "done" else "❌ {} failed"
-        out.append(("run", r["id"], what.format(_name(r["name"])) + took + "." + _open(r["project_id"], r["id"]),
+        step = re.match(r"Step \d+ of \d+", r["title"] or "")         # only the number: what the step is about stays here
+        out.append(("run", r["id"], what.format(_name(r["name"]) + (", " + step[0].lower() if step else "")) + took + "." + _open(r["project_id"], r["id"]),
                     r["finished"]))
     return out
 

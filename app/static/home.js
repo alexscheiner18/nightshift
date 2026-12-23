@@ -25,10 +25,10 @@ function startBox(setTitle) {
   const seq = routeSeq;
   const seg = (mode, text) => el("button", { type: "button", class: "segb", text, onclick: () => {
     draft.mode = mode; hwPop.set(false); optPop.set(false); say("");
-    history.replaceState(null, "", mode === "build" ? "#/build" : "#/"); here.hash = lastList = location.hash;
+    history.replaceState(null, "", mode === "apart" ? "#/" : "#/" + mode); here.hash = lastList = location.hash;
     draw();
   } });
-  const apart = seg("apart", "Take apart"), build = seg("build", "Build an app");
+  const apart = seg("apart", "Take apart"), build = seg("build", "Build an app"), plan = seg("plan", "Plan it");
   const q = el("textarea", { class: "q", rows: 2, value: draft.text, oninput: () => { draft.text = q.value; if (!working) say(""); draw(); }, onkeydown: (e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;        // Enter starts on a computer; on a phone it makes a new line
     if (e.ctrlKey || e.metaKey || mouse.matches) { e.preventDefault(); if (!go.disabled) start(); }
@@ -44,13 +44,14 @@ function startBox(setTitle) {
   const fileB = opt("clip", "Add files"), hwB = opt("plug", "Choose hardware"), optB = opt("sliders", "Options: web, lockdown, model");
   optB.classList.add("tell"); fileB.removeAttribute("aria-expanded"); fileB.addEventListener("click", () => file.click());
   const go = el("button", { type: "button", class: "btn main", onclick: start });
+  const note = el("p", { class: "fine tnote", text: "It asks back, tells you what’s hard, and writes the prompt with you, for building an app or taking something apart. Nothing starts until you say so." });
   const hwBox = el("div", { class: "pop hw", role: "dialog", "aria-label": "Choose hardware", hidden: true });
   const optBox = el("div", { class: "pop hw op", role: "dialog", "aria-label": "Options for this one", hidden: true });
   const hwPop = popover(hwB, hwBox, () => drawHw()), optPop = popover(optB, optBox, drawOptions);
   const node = el("section", { class: "g-start card start", "aria-label": "Start something new" },
-    el("div", { class: "seg", role: "group", "aria-label": "What to do" }, apart, build), q, msg, picks, ideas, from,
+    el("div", { class: "seg", role: "group", "aria-label": "What to do" }, apart, build, plan), q, msg, picks, ideas, from,
     el("div", { class: "namer" }, ic("pen"), name),
-    el("div", { class: "opts" }, fileB, hwB, optB, el("span", { class: "grow" }), go, hwBox, optBox), file);
+    el("div", { class: "opts" }, fileB, hwB, optB, el("span", { class: "grow" }), go, hwBox, optBox), note, file);
   let devices = [], mdl = null, working = false;
 
   function say(text, bad) { msg.hidden = !text; msg.textContent = text; msg.className = "startmsg" + (bad ? " bad" : ""); }
@@ -86,7 +87,7 @@ function startBox(setTitle) {
       return fill(from, [["source", "Start from my code", "You have the code and want something changed or added."], ["rebuild", "Rebuild one I have", "You only have the program. It studies what it does, then writes your own version."]].map(([k, t, why]) =>
           el("button", { type: "button", class: "pill" + (draft[k] ? " on" : ""), "aria-pressed": String(draft[k]), title: why, text: t, onclick: () => { const on = !draft[k]; draft.source = draft.rebuild = false; draft[k] = on; say(""); draw(); if (on && !draft.files.length) file.click(); } })));
     }
-    ideas.hidden = !!draft.text.trim() || draft.devs.size > 0;
+    ideas.hidden = draft.mode === "plan" || !!draft.text.trim() || draft.devs.size > 0;
     if (ideas.hidden) return;
     const kinds = new Set();
     const mine = draft.files.length ? [] : devices.filter((d) => DEVICE_IDEAS[d.kind] && !kinds.has(d.kind) && kinds.add(d.kind)).slice(0, 2);
@@ -100,12 +101,13 @@ function startBox(setTitle) {
     return f && (!b || code) ? nameFromFile(f.name.replace(/-(main|master)(?=\.[a-z.]+$)/i, "")) : nameFromText(draft.text.trim());
   }
   function draw() {
-    const b = draft.mode === "build", text = draft.text.trim(), nf = draft.files.length, nd = b ? 0 : draft.devs.size;
-    for (const [x, on] of [[apart, !b], [build, b]]) { x.classList.toggle("on", on); x.setAttribute("aria-pressed", String(on)); }
-    setTitle(b ? "What are we building?" : "What are we taking apart?");
-    q.placeholder = b ? (draft.rebuild ? "Add the app you have, then say what your own version should do. It studies the original first."
+    const b = draft.mode === "build", pl = draft.mode === "plan", text = draft.text.trim(), nf = draft.files.length, nd = b ? 0 : draft.devs.size;
+    for (const [x, on] of [[apart, !b && !pl], [build, b], [plan, pl]]) { x.classList.toggle("on", on); x.setAttribute("aria-pressed", String(on)); }
+    setTitle(b ? "What are we building?" : pl ? "What are we planning?" : "What are we taking apart?");
+    note.hidden = !pl;
+    q.placeholder = pl ? "What do you have in mind? A few words are enough." : b ? (draft.rebuild ? "Add the app you have, then say what your own version should do. It studies the original first."
       : draft.source ? "Add your code (one zip, or the files), then say what should change." : APP_HINTS[draft.platform]) : `${mouse.matches ? "Drop a file here" : "Add a file"}, or say what you want to know`;
-    q.setAttribute("aria-label", b ? "Describe the app" : "Your question");
+    q.setAttribute("aria-label", b ? "Describe the app" : pl ? "What you have in mind" : "Your question");
     q.style.height = "auto"; const most = phone.matches ? 220 : 300; q.style.overflowY = q.scrollHeight > most ? "auto" : "hidden"; q.style.height = Math.min(q.scrollHeight + 2, most) + "px";      // + 2: its frame
     const own = ownName();
     name.placeholder = `Name (or it names itself${own ? ": " + own : ""})`;
@@ -119,17 +121,17 @@ function startBox(setTitle) {
     const other = draft.model && mdl && draft.model !== theModel(), set = draft.lock || !draft.web || other;
     fill(optB.word, draft.lock ? ["Locked", el("span", { class: "pc", text: " down" })] : other ? pretty(draft.model) : !draft.web ? "Web off" : "Options"); optB.classList.toggle("on", !!set);
     optB.replaceChild(ic(draft.lock ? "lock" : "sliders"), optB.firstChild);
-    go.textContent = b ? "Build it" : text || !(nf || nd || draft.name.trim()) ? "Start" : "Create project";
+    go.textContent = b ? "Build it" : pl ? "Plan it" : text || !(nf || nd || draft.name.trim()) ? "Start" : "Create project";
     fileB.classList.toggle("word", !nf && !nd && !set && go.textContent !== "Create project");      // on a phone: while there is room for it
     go.disabled = working; go.classList.toggle("notyet", !ready()); go.setAttribute("aria-disabled", String(!ready()));
   }
   /* Is there enough to start with? If not, the button stays grey, but it still says what is missing. */
-  const ready = () => !!draft.text.trim() || (draft.mode !== "build" && !!(draft.files.length || draft.devs.size || draft.name.trim()));
+  const ready = () => !!draft.text.trim() || (draft.mode === "apart" && !!(draft.files.length || draft.devs.size || draft.name.trim()));
 
   async function start() {
-    const b = draft.mode === "build", text = draft.text.trim();
+    const b = draft.mode === "build", pl = draft.mode === "plan", text = draft.text.trim();       // pl: work the prompt out together first. What kind of job it is comes out of that
     if (!ready()) {
-      say(b ? "Write in the box above what you want to build." : "Write in the box above what you want to know, or add a file.", true);
+      say(pl ? "Write in the box above what you have in mind. A few words are enough." : b ? "Write in the box above what you want to build." : "Write in the box above what you want to know, or add a file.", true);
       return q.focus();
     }
     if (b && (draft.rebuild || draft.source) && !draft.files.length) return say(draft.source ? "Add your code first: one zip, or the files." : "Add the app you want your own version of first.", true);
@@ -138,8 +140,8 @@ function startBox(setTitle) {
     try {
       mdl = await models();
       const kind = b ? "app" : "re";
-      if (!draft.made || draft.made.kind !== kind) {
-        draft.made = await api("POST", "/api/projects", { kind, platform: b ? draft.platform : null, rebuild: b && draft.rebuild, source: b && draft.source,
+      if (!draft.made || draft.made.kind !== kind || !!draft.made.undecided !== pl) {
+        draft.made = await api("POST", "/api/projects", { kind, undecided: pl, platform: b ? draft.platform : null, rebuild: b && draft.rebuild, source: b && draft.source,
           name: draft.name.trim() || ownName() || "untitled",
           model: draft.model || theModel(), num_ctx: mdl.default_ctx || 131072 });
       }
@@ -154,7 +156,7 @@ function startBox(setTitle) {
         await sendFile(at + (b && draft.source ? `/source?more=${draft.files.length > 1}` : "/files"), f, (x) => say(`Uploading ${f.name}, ${Math.round(100 * x)}%${more}`));
         draft.files.shift(); draw();
       }
-      const r = text ? await api("POST", at + "/runs", { prompt: text }) : null, to = `#/p/${draft.made.id}` + (r ? `/r/${r.id}` : "");
+      const r = !text ? null : pl ? await api("POST", at + "/talk", { text }) : await api("POST", at + "/runs", { prompt: text }), to = `#/p/${draft.made.id}` + (!r ? "" : pl ? "/talk" : `/r/${r.id}`);
       const title = draft.made.name;
       clearDraft(); poll();
       if (!left(seq)) location.hash = to; else toast(`${title} is ready.`, { label: "Open", run: () => { location.hash = to; } });
@@ -233,12 +235,12 @@ function liveCard(d) {
   if (r.ask) return askCard(r.ask);
   const time = el("span", { class: "left" }), s = scale(r.usual), far = el("p", { class: "fine far" });
   let last = r;
-  const node = el("div", { class: "card live" }, el("div", { class: "lhead" }, el("span", { class: "pad on" }), el("span", { text: "Working" }), time),
-    el("a", { class: "lname", href: `#/p/${r.project_id}/r/${r.run_id}`, text: r.project }), el("p", { class: "soft", text: r.say }), far, s.node,
+  const node = el("div", { class: "card live" }, el("div", { class: "lhead" }, el("span", { class: "pad on" }), el("span", { text: r.talk ? "Planning" : "Working" }), time),
+    el("a", { class: "lname", href: whereIs(r), text: r.project }), el("p", { class: "soft", text: r.say }), far, s.node,
     r.latest ? [el("p", { class: "fine lab", text: r.latest.unsure ? "Latest finding, not certain yet" : "Latest finding" }), el("p", { class: "latest", text: r.latest.title })]
-      : r.kind !== "app" && el("p", { class: "fine lab", text: r.n_steps ? "Nothing found yet." : "Just started." }),
+      : r.kind !== "app" && !r.talk && el("p", { class: "fine lab", text: r.n_steps ? "Nothing found yet." : "Just started." }),
     d.queue.length ? el("div", { class: "next" }, ic("clock", "s"), el("span", {}, "Next in line: ", el("a", { class: "link", href: `#/p/${d.queue[0].project_id}`, text: d.queue[0].project }), d.queue.length > 1 && ` and ${d.queue.length - 1} more`)) : null);
-  const tick = () => { const secs = Date.now() / 1000 - (r.started || d.now); time.textContent = clock(secs); s.set(secs); far.textContent = farText(last.far, last.n_steps); };
+  const tick = () => { const secs = Date.now() / 1000 - (r.started || d.now); time.textContent = clock(secs); s.set(secs); far.textContent = r.talk ? "" : farText(last.far, last.n_steps); };
   tick();
   return { node, tick, set(x) { last = x; } };
 }
@@ -255,7 +257,8 @@ function recentRow(p) {
   const sub = p.last_stopped && p.last_status === "failed" ? (p.last_stopped.again ? "Stopped early. Carry on?" : "Stopped with a problem")
     : p.kind === "app" ? words(PLATFORM_OF(p), p.n_versions && `version ${p.n_versions}`)
     : p.n_findings ? plural(p.n_findings, "finding") : p.last_run_id ? ago(p.last_at) : "Nothing asked yet";
-  return el("a", { class: "rrow", href: `#/p/${p.id}` }, ic(iconFor(p)), el("span", { class: "grow" }, el("b", { class: "cut", text: p.name }), el("small", { text: sub })));
+  const talked = !p.last_run_id && p.talked && (p.planned ? "The prompt is ready to start" : "You’re still planning it");
+  return el("a", { class: "rrow", href: `#/p/${p.id}` }, ic(iconFor(p)), el("span", { class: "grow" }, el("b", { class: "cut", text: p.name }), el("small", { text: talked || sub })));
 }
 
 const TRACES = ["M640 0l34 34H1000l30 30H1330l40 40V440M664 0l22 22H1012l30 30H1338l46 46V440M688 0l10 10H1024l30 30H1346l52 52V440M1450 26H1390M1450 60h-22l-14 14V440M1450 84h-10l-12 12V440M770 34v26l20 20H900",
@@ -273,7 +276,7 @@ function traces() {     // the copper lines behind the title
 
 async function renderHome(mode) {
   const seq = routeSeq;
-  draft.mode = mode === "build" ? "build" : "apart";
+  draft.mode = mode || "apart";
   let d = await api("GET", "/api/home");
   if (left(seq)) return;
   const title = el("h1", { class: "ptitle g-title" }), start = startBox((t) => { title.textContent = t; });

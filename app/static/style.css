@@ -385,6 +385,44 @@ details.lrow[open]>summary .ic{transform:rotate(90deg)}
 .askb{display:flex;align-items:flex-end;gap:4px;padding:5px;border:1px solid var(--edge);border-radius:14px;background:var(--panel)}
 .askb:focus-within{border-color:var(--copper)}
 .askb .btn{height:42px}
+/* talking about a job, and the prompt that comes out of it */
+.trows{display:flex;flex-direction:column;gap:18px}
+.said{align-self:flex-end;max-width:85%;padding:11px 15px;border-radius:14px 14px 4px 14px;background:var(--raised);overflow-wrap:anywhere}
+.said p+p{margin-top:5px}
+.said .wraps{white-space:pre-wrap}
+.who{display:flex;align-items:center;gap:9px;margin-bottom:7px;font-size:15px}
+.who .ic,.who b{color:var(--ai)}.who .pad{margin:0 3px 0 6px}
+.talk .prose>p,.talk .prose>ul,.talk .prose>ol,.draft{font-size:17px;line-height:1.55;margin-bottom:10px}
+.draft{white-space:pre-wrap;overflow-wrap:anywhere}
+.trows+div .says{margin-top:20px}
+.qs{display:flex;flex-direction:column;gap:17px;margin:14px 0 6px}
+.qst{display:block}.qst>b{display:block;margin-bottom:9px;line-height:1.35}
+.qst .find{width:min(100%,380px);background:var(--ground)}
+.answers{display:flex;flex-wrap:wrap;gap:8px}
+.answers .pill{min-height:40px;border-radius:20px;padding:6px 16px;text-align:left}
+.answers .pill .ic{display:none}
+.answers .pill.on{background:var(--tint);border-color:var(--copper)}.answers .pill.on .ic{display:block;color:var(--copper)}
+button.nextq{width:100%}
+.sugs .fine{align-self:center;white-space:nowrap;padding-left:4px}
+.planbox .goal{font-size:17px;line-height:1.5;margin:12px 0 15px}
+.psteps{list-style:none;border:1px solid var(--line);border-radius:12px;background:var(--ground)}
+.psteps li{display:flex;gap:13px;padding:13px 15px}.psteps li+li{border-top:1px solid var(--line)}
+.psteps b{display:block;line-height:1.35}
+.psteps small{display:block;margin-top:3px;font-size:14.5px;line-height:1.42;color:var(--soft)}.psteps small span{color:var(--text)}.psteps small.did{color:var(--wait)}
+.psteps .num{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;border:1.5px solid var(--edge);color:var(--soft);font-size:15px;font-weight:650;flex:none}
+.psteps .done .num{background:var(--past);border-color:var(--past);color:var(--ground)}.psteps .done .ic{stroke-width:2.6}
+.psteps .running .num{background:var(--copper);border-color:var(--copper);color:var(--ink)}
+.planbox h3{font-weight:650;margin:20px 0 6px}
+.agreed{padding-left:20px;color:var(--soft)}.agreed li{margin-bottom:5px}
+.planbox>.setrow{margin-top:16px;padding:14px 0 0}
+.planbox>.vacts{position:sticky;bottom:-30px;margin:12px -20px -30px;padding:12px 20px 14px;background:var(--panel);border-top:1px solid var(--line)}
+.nextstep{padding:16px 18px;margin:18px 0 14px}.nextstep .lhead{margin-bottom:6px}.nextstep p+p{margin-top:3px}
+.eplan{overflow:auto}
+.eplan fieldset{margin:0 0 10px;padding:6px 14px 14px;border:1px solid var(--line);border-radius:11px;min-width:0}
+.eplan fieldset .headrow{min-height:42px}.eplan fieldset .find{width:100%;background:var(--ground)}.eplan fieldset .area{margin-top:8px}
+.eplan .acts{justify-content:flex-end;margin-top:14px}
+.tnote{padding:13px 4px 0}
+@media (min-width:761px){.cols.talky .mainc,.cols.appc.talky .mainc{flex:1 1 0}.cols.appc.talky .panel{flex:0 0 38%;max-width:480px;min-width:360px}.cols.appc.talky .col{padding:26px 32px 34px}.cols.appc.talky .ask{padding:0 32px 18px}}
 .askin,.q{overflow:hidden}
 .askin{flex:1;min-width:0;height:42px;border:0;background:none;padding:9px 6px;line-height:24px;resize:none;outline:none!important}
 
@@ -674,6 +712,7 @@ dialog::backdrop{background:#050706b8}
 .panel,.cols.appc .panel{display:none;min-width:0;max-width:none;border-left:0}
 .cols.full .panel,.cols.appc.full .panel{display:flex;flex:1;background:var(--ground)}
 .cols.full .mainc,.phead{display:none}
+.planbox>.vacts{background:var(--ground)}
 .cols.appc .mainc{flex:1}
 .cols.full .stepnav{background:var(--ground)}
 .pbody.bare{padding:10px}

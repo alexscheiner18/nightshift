@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS approvals(
 CREATE TABLE IF NOT EXISTS hw_audit(
   id INTEGER PRIMARY KEY, project_id INTEGER, run_id INTEGER, op TEXT, device TEXT, params TEXT, job TEXT,
   status TEXT, detail TEXT, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS talk(
+  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL, asked TEXT, plan TEXT,
+  raw TEXT, facts TEXT, state TEXT NOT NULL DEFAULT 'done', created REAL NOT NULL, seconds REAL);
+CREATE INDEX IF NOT EXISTS talk_project ON talk(project_id, id);
+CREATE TABLE IF NOT EXISTS plans(project_id INTEGER PRIMARY KEY, plan TEXT NOT NULL, changed REAL NOT NULL);
 """
 
 
@@ -61,7 +66,11 @@ for _sql in ("ALTER TABLE projects ADD COLUMN num_gpu INTEGER",
              "ALTER TABLE projects ADD COLUMN web_enabled INTEGER NOT NULL DEFAULT 1",
              "ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT 're'",
              "ALTER TABLE projects ADD COLUMN platform TEXT",
-             "ALTER TABLE projects ADD COLUMN trashed REAL"):       # when it was put in the trash
+             "ALTER TABLE projects ADD COLUMN trashed REAL",        # when it was put in the trash
+             "ALTER TABLE projects ADD COLUMN undecided INTEGER NOT NULL DEFAULT 0",       # planned first: building or taking apart comes out of that
+             "ALTER TABLE runs ADD COLUMN talk INTEGER",    # this run is not a job, it gives the answer in that row of talk
+             "ALTER TABLE runs ADD COLUMN step INTEGER",    # this run does that step of the project's plan, counted from 0
+             "ALTER TABLE runs ADD COLUMN title TEXT"):     # what the pages call it when its prompt comes from a plan
     try:
         _conn.execute(_sql)
     except sqlite3.OperationalError:

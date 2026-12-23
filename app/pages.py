@@ -9,6 +9,7 @@ import agent
 import db
 import hardware
 import story
+import talk
 import vm
 
 APPROVAL_SECONDS = 30 * 60
@@ -55,6 +56,8 @@ def progress(live: dict | None) -> dict:
 
 def doing(run_id: int, live: dict | None) -> str:
     """What a run is doing right now, e.g. "Decompiling main"."""
+    if (live or {}).get("talk"):
+        return talk.doing("writing call" if _quiet(live) else live.get("phase"))
     c = db.one("SELECT tool, args FROM steps WHERE run_id=? AND kind='tool_call' ORDER BY id DESC LIMIT 1", run_id)
     phase = (live or {}).get("phase")
     if phase == "waiting for your approval" and not db.one("SELECT id FROM approvals WHERE run_id=? AND status='pending'", run_id):
@@ -92,7 +95,7 @@ def run_story(run_id: int) -> dict | None:
     out = story.build(steps, r["status"], approvals, replaced)
     active = r["status"] in ("queued", "running")
     notes = next((s["meta"]["memory"] for s in reversed(steps) if s["kind"] == "status" and "memory" in (s["meta"] or {})), [])
-    out["run"] = {**{k: r[k] for k in ("id", "project_id", "prompt", "model", "num_ctx", "status", "error", "created",
+    out["run"] = {**{k: r[k] for k in ("id", "project_id", "prompt", "title", "model", "num_ctx", "status", "error", "created",
                                        "started", "finished", "ctx_used", "gen_tokens")}, **words(r), "notes": len(notes)}
     out["now"] = doing(run_id, agent.LIVE.get(run_id)) if active else None
     out["last"] = steps[-1]["id"] if steps else 0          # the page asks for new steps after this one
@@ -152,6 +155,7 @@ def project(p: dict) -> dict:
     if p["kind"] == "app" and p["platform"] != "web":         # a web app is shown itself
         p["looks"] = looks(p["id"])
     p["made"] = any(x.is_file() for x in (db.project_dir(p["id"]) / "out").rglob("*"))      # is there something to download?
+    p["talked"] = db.one("SELECT max(created) AS t FROM talk WHERE project_id=?", p["id"])["t"]
     p["unseen"] = bool(db.one("SELECT 1 AS x FROM runs WHERE project_id=? AND seen=0 AND status IN ('done','failed') LIMIT 1", p["id"]))
     return p
 
@@ -194,17 +198,17 @@ def home() -> dict:
     for a in asks():
         waiting.setdefault(a["run_id"], a)
     live, queue = [], []
-    for r in db.q("SELECT r.id AS run_id, r.project_id, r.status, r.prompt, r.started, p.name AS project, p.kind, p.platform "
+    for r in db.q("SELECT r.id AS run_id, r.project_id, r.status, r.prompt, r.started, r.talk IS NOT NULL AS talk, p.name AS project, p.kind, p.platform "
                   "FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.status IN ('queued','running') ORDER BY r.id"):
         if r["status"] == "queued":
-            queue.append({k: r[k] for k in ("run_id", "project_id", "project", "kind")})
+            queue.append({k: r[k] for k in ("run_id", "project_id", "project", "kind", "talk")})
             continue
         lv = agent.LIVE.get(r["run_id"])
         last = db.one("SELECT id, title, confidence FROM findings WHERE run_id=? ORDER BY id DESC LIMIT 1", r["run_id"])
         n = db.one(f"SELECT count(*) AS n FROM steps WHERE run_id=? AND kind IN {DONE} AND tool IS NOT 'record_finding'", r["run_id"])["n"]
         live.append({**r, "say": doing(r["run_id"], lv), "phase": (lv or {}).get("phase"), "far": progress(lv), "n_steps": n,
                      "latest": last and {"id": last["id"], "title": last["title"], "unsure": last["confidence"] != "high"},
-                     "ask": waiting.get(r["run_id"]), "usual": usual(r["kind"])})
+                     "ask": waiting.get(r["run_id"]), "usual": None if r["talk"] else usual(r["kind"])})
     busy = {x["project_id"] for x in live + queue}
 
     done, seen_projects = [], set()
@@ -226,7 +230,7 @@ def home() -> dict:
         r.pop("answer"), r.pop("first_finding")
 
     hide = busy | {r["project_id"] for r in done}
-    recent = [p for p in projects() if p["id"] not in hide and not p["name"].startswith("bench ") and (p["last_run_id"] or p["n_files"])]
+    recent = [p for p in projects() if p["id"] not in hide and not p["name"].startswith("bench ") and (p["last_run_id"] or p["n_files"] or p["talked"])]
     recent = sorted(recent, key=lambda p: -(p["last_at"] or p["created"]))[:5]
     return {"now": now, "live": live, "queue": queue, "done": done, "fresh": bool(fresh), "recent": recent}
 
@@ -240,8 +244,9 @@ def projects(trash: bool = False) -> list[dict]:
         l.status AS last_status,
         (SELECT max(n) FROM app_versions v WHERE v.project_id=p.id) AS n_versions,
         l.id AS last_run_id, substr(l.prompt,1,300) AS last_prompt, l.answer AS last_answer,
-        substr(l.error,1,200) AS last_error, coalesce(l.finished, l.started, l.created) AS last_at
-        FROM projects p LEFT JOIN runs l ON l.id=(SELECT max(id) FROM runs r WHERE r.project_id=p.id)
+        substr(l.error,1,200) AS last_error, coalesce(l.finished, l.started, l.created) AS last_at,
+        (SELECT max(created) FROM talk t WHERE t.project_id=p.id) AS talked, EXISTS(SELECT 1 FROM plans n WHERE n.project_id=p.id) AS planned
+        FROM projects p LEFT JOIN runs l ON l.id=(SELECT max(id) FROM runs r WHERE r.project_id=p.id AND r.talk IS NULL)
         WHERE p.trashed IS {'NOT NULL' if trash else 'NULL'} ORDER BY p.id DESC""")
     for p in rows:
         w = words({"status": p["last_status"] or "", "error": p["last_error"], "answer": p["last_answer"]})
@@ -249,6 +254,7 @@ def projects(trash: bool = False) -> list[dict]:
         p["last_stopped"] = w["stopped"]
         p["last_answer"] = (p["last_answer"] or "")[:600] or None
         p["unseen"] = bool(p["unseen"])
+        p["last_at"] = max((t for t in (p["last_at"], p["talked"]) if t), default=None)
         p.pop("first_finding")
     return rows
 

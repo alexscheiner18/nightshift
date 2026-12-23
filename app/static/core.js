@@ -344,14 +344,21 @@ function drawTitle(busy, asks) {
   document.title = (asks.length ? "✋ Needs your OK · " : finished ? finished + " · " : busy.length ? "⏳ Working · " : "") + "RE Bench";
 }
 
+/* The page of something that is at work: a job, or an answer in a talk. */
+const whereIs = (b) => `#/p/${b.project_id}/${b.talk ? "talk" : "r/" + b.run_id}`;
 async function noteFinished(busy) {
   const now = new Map(busy.map((b) => [b.run_id, b]));
   for (const [id, b] of watching) {
     // a rebuild goes straight on to its second run: not finished yet
     if (now.has(id) || busy.some((x) => x.project_id === b.project_id)) continue;
     let st = "";
-    try { st = (await api("GET", `/api/runs/${id}`)).status; } catch {}
     const name = b.project || "run " + id;
+    if (b.talk) {
+      if (!looking()) finished = "✓ Answered: " + name;
+      if (here.pid !== b.project_id) toast(`${name}: it has answered.`, { label: "Open", run: () => { location.hash = whereIs(b); } });
+      continue;
+    }
+    try { st = (await api("GET", `/api/runs/${id}`)).status; } catch {}
     if (st !== "done" && st !== "failed") continue;
     if (!looking()) finished = (st === "done" ? "✓ Done: " : "✖ Stopped: ") + name;
     if (here.pid !== b.project_id && here.page !== "home")
@@ -418,7 +425,7 @@ function drawHostPop() {
     return el("p", { class: "fine" }, el("span", { class: "mono", text: m.name }), ` takes up ${words(ram > 5e8 && gb(ram) + " of it", cards > 5e8 && gb(cards) + " on the graphics cards") || gb(m.size)}.`);
   });
   fill(pop, el("div", { class: "pophead" }, dot(a ? "wait" : run ? "work" : h.ollama ? "" : "bad"),
-      el("strong", { text: !h.ollama ? "The model server doesn’t answer" : a ? `Waiting for your OK on ${a.project}` : run ? `Working on ${run.project}` : "Nothing is running" })),
+      el("strong", { text: !h.ollama ? "The model server doesn’t answer" : a ? `Waiting for your OK on ${a.project}` : run ? `${run.talk ? "Planning" : "Working on"} ${run.project}` : "Nothing is running" })),
     run && el("p", { class: "soft", text: run.say + "." }),
     run && run.far && run.far.rounds && el("p", { class: "fine", text: farText(run.far) + ". A round can hold several steps. After the last one you can ask it to carry on." }),
     el("div", { class: "bar" + (pct > 90 ? " hot" : ""), role: "img", "aria-label": `${pct}% of RAM in use` }, el("span", { style: `width:${pct}%` })),
@@ -428,7 +435,7 @@ function drawHostPop() {
     el("p", { class: "fine" }, h.sandbox ? "The sandbox is up. " : el("b", { class: "bad", text: "The sandbox is down, so tools can’t run. " }), around),
     (h.troubles || []).map((t) => el("p", { class: "fine bad" }, t.title + ". ", el("a", { class: "link", href: "#/setup", text: "What helps" }))),
     (h.vm || []).map((u) => el("p", { class: "fine" + (u.state === "stuck" ? " bad" : "") }, el("a", { class: "link", href: "#/hardware", text: u.vm }), `: ${vmUse(u)}`)),
-    run && el("a", { class: "btn small", href: `#/p/${run.project_id}/r/${run.run_id}`, text: "Open it" }));
+    run && el("a", { class: "btn small", href: whereIs(run), text: "Open it" }));
 }
 popover($("#status"), $("#hostpop"), async () => {
   drawHostPop();
@@ -460,7 +467,7 @@ function route() {
   cleanup.forEach((f) => f()); cleanup = []; onBench = null; routeSeq++;
   document.querySelectorAll("dialog[open]").forEach((d) => d.close());
   [...pops].forEach((p) => p.set(false));
-  here = { page: page === "build" ? "home" : page, pid: m ? +m[1] : null, hash };
+  here = { page: page === "build" || page === "plan" ? "home" : page, pid: m ? +m[1] : null, hash };
   if (!m) lastList = hash;
   document.body.classList.toggle("inside", !!m);
   const tab = m ? "projects" : here.page;
@@ -471,7 +478,7 @@ function route() {
   drawNeeds();
   view.classList.toggle("fixed", !!m);
   view.classList.add("loading");
-  const draw = { home: () => renderHome(), build: () => renderHome("build"), projects: renderProjects, hardware: renderHardware, memory: renderMemory, setup: renderSetup }[page];
+  const draw = { home: () => renderHome(), build: () => renderHome("build"), plan: () => renderHome("plan"), projects: renderProjects, hardware: renderHardware, memory: renderMemory, setup: renderSetup }[page];
   const seq = routeSeq;
   Promise.resolve(m ? renderProject(+m[1], m[2] ? +m[2] : null, m[3] || null) : draw ? draw() : renderHome())
     .catch((e) => { if (!left(seq)) show(el("div", { class: "page mid" }, el("h1", { class: "ptitle", text: "That didn’t work" }),

@@ -14,6 +14,7 @@ The same five pages on a PC (along the top) and on a phone (along the bottom). `
 - **Home** starts things. Drop a file or say what you want to know, pick hardware if you like, and press Start. Give the
   project a name in the box above the buttons, or leave it empty and it names itself. Below that: what runs now, what
   waits for your OK, and what finished while you were away. **Build an app** makes an app instead, see [below](#building-apps).
+  **Plan it** works the prompt out with you first, for either of the two, see [plan it](docs/plan-it.md).
 - **Projects** lists everything, with search and sorting. The pen renames a project, here (on a phone: ⋯)
   and beside its name once it is open. Deleted ones stay under *Recently deleted* for 14 days and can be put back.
   Empty and benchmark projects are tucked away.
@@ -212,6 +213,7 @@ app/runner.py      sandbox entry point (job loop)
 app/lockdown.py    limits one project's tool calls to its own files
 app/addons.py      tools the user adds in Setup
 app/mcp_client.py  MCP servers: connection, safety rules, approvals
+app/talk.py        "Plan it": talking about a job before it starts, and the prompt that comes out of it
 app/creator.py     building apps: kinds, versions, libraries, clean-room rebuilds
 app/hardware.py    hardware bridges, approvals, the log
 app/vm.py          virtual machines, RE Bench's side

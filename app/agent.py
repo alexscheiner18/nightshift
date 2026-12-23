@@ -199,10 +199,10 @@ def earlier(pid: int, task: str, n: int = 3) -> str:
     """The last questions and what was answered: without them "now change that" or "explain it simpler" makes no sense.
     Not when the same thing is asked once more: that is meant to be a fresh start."""
     words = lambda t: " ".join(t.lower().split())
-    rows = [r for r in db.q("SELECT id, prompt, answer FROM runs WHERE project_id=? AND status NOT IN ('queued','running') ORDER BY id DESC LIMIT 12", pid)
+    rows = [r for r in db.q("SELECT id, prompt, title, answer FROM runs WHERE project_id=? AND talk IS NULL AND status NOT IN ('queued','running') ORDER BY id DESC LIMIT 12", pid)
             if words(r["prompt"]) != words(task)][:n]
     also = lambda r: "".join(f"\nThe user, while you worked: {story.cut(s['content'], 300)}" for s in db.q("SELECT content FROM steps WHERE run_id=? AND kind='said' ORDER BY id DESC LIMIT 5", r["id"])[::-1])
-    L = [f"The user: {story.cut(r['prompt'], 600)}{also(r)}\nYou: {story.cut(r['answer'], 500 if i else 1500) if r['answer'] else '(stopped before an answer)'}" for i, r in enumerate(rows)]
+    L = [f"The user: {story.cut((r['title'] + '. ' if r['title'] else '') + r['prompt'], 600)}{also(r)}\nYou: {story.cut(r['answer'], 500 if i else 1500) if r['answer'] else '(stopped before an answer)'}" for i, r in enumerate(rows)]
     return "What the user asked before in this project, oldest first, and your answers (shortened; check again what your new answer depends on):\n" + "\n".join(L[::-1]) + "\n\n" if L else ""
 
 
@@ -289,11 +289,12 @@ Findings already recorded in this project (from earlier questions):
 
 # ---------------------------------------------------------------- one model turn
 
-async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_tools: bool) -> dict:
+async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_tools: bool, given: list | None = None) -> dict:
+    """One answer of the model. given: the tools it gets in place of the run's own (talk.py)."""
     payload = {"model": model, "messages": messages, "stream": True, "think": True,
                "keep_alive": KEEP_ALIVE, "options": options(run_id, num_ctx)}
     if use_tools:
-        payload["tools"] = registry.schemas_for(run_id, tools.schemas(run_id))
+        payload["tools"] = given if given is not None else registry.schemas_for(run_id, tools.schemas(run_id))
     thinking, content, calls, final = "", "", [], {}
     t0, first, n = time.time(), None, 0
     live(run_id, phase="reading context", detail="", thinking="", text="", tps=None, since=t0, chars=0, heard=None)
@@ -412,9 +413,14 @@ def read(said: list[dict]):
 async def run_agent(run_id: int):
     run = db.one("SELECT * FROM runs WHERE id=?", run_id)
     if not run or run["status"] != "queued":
+        CANCEL.discard(run_id)      # it was stopped before its turn
         return
+    import talk
+    if run["talk"]:         # not a job: an answer in the talk before one
+        return await talk.reply(run)
     if run_id in CANCEL:
         db.ex("UPDATE runs SET status='cancelled', finished=? WHERE id=?", time.time(), run_id)
+        talk.over(run_id)
         return
     pid, model, num_ctx = run["project_id"], run["model"], run["num_ctx"]
     NUM_GPU[run_id] = run.get("num_gpu")
@@ -584,6 +590,7 @@ async def run_agent(run_id: int):
             left = unread(run_id) if status == "done" else []
             db.ex("UPDATE runs SET status=?, error=?, answer=?, finished=? WHERE id=?",
                   status, error, answer, time.time(), run_id)
+        go_on = talk.over(run_id)               # the step of a plan: done, or not finished yet
         if left and creator.goes_on(pid):       # the build run that follows gets it with the request (creator.after_run)
             read(left)
         elif left:                              # it was done before it could read this: then it is the next question
@@ -592,7 +599,7 @@ async def run_agent(run_id: int):
                                    pid, "\n\n".join(s["content"] for s in left), model, num_ctx, run.get("num_gpu"), "queued", time.time()))
         if creator.is_app(pid):     # also when it was stopped: what it changed until then is in the app folder
             try:
-                n = creator.snapshot(pid, run_id, creator.summary(answer, run["prompt"]))
+                n = creator.snapshot(pid, run_id, creator.summary(answer, run["title"] or run["prompt"]))
                 if n:
                     db.add_step(run_id, "status", f"Saved this state of the app as version {n}.", meta={"version": n})
             except Exception as e:
@@ -619,6 +626,8 @@ async def run_agent(run_id: int):
         LIVE.pop(run_id, None)
         NUM_GPU.pop(run_id, None)
         PACE.pop(run_id, None)
+        if go_on:
+            await talk.goes_on(go_on)
 
 
 async def reflect(run_id: int, model: str, num_ctx: int):

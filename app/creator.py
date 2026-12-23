@@ -639,7 +639,7 @@ def prompt(pid: int, task: str, web_txt: str, memory_block: str) -> str:
     files = [f"- {x.relative_to(app_dir(pid)).as_posix()} ({x.stat().st_size} bytes)"
              for x in sorted(app_dir(pid).rglob("*")) if x.is_file()][:200]
     hist = versions(pid)[:8]
-    asked = {r["id"]: " ".join(r["prompt"].split())[:240] for r in db.q("SELECT id, prompt FROM runs WHERE project_id=?", pid)}
+    asked = {r["id"]: " ".join((r["title"] or r["prompt"]).split())[:240] for r in db.q("SELECT id, prompt, title FROM runs WHERE project_id=? AND talk IS NULL", pid)}
     hist_txt = "\n".join(f"- v{v['n']}: " + (f"asked: \"{asked[v['run_id']]}\" Result: " if v["run_id"] in asked and not v["summary"].startswith("Request: ") else "")
                          + v["summary"] for v in reversed(hist)) or "- (nothing built yet)"
     wheels = sorted(_pin(w.name) for w in wheels_dir(pid).glob("*.whl")) if wheels_dir(pid).is_dir() else []

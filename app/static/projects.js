@@ -9,7 +9,7 @@ const SORTS = {
   finds: ["Most findings", (a, b) => b.n_findings - a.n_findings || lastAt(b) - lastAt(a)],
 };
 const SHOWS = { mine: ["Mine", (p) => !isBench(p)], app: ["Apps", (p) => p.kind === "app" && !isBench(p)], bench: ["Benchmarks", isBench], all: ["All", () => true] };
-const isEmpty = (p) => !p.last_run_id && !p.n_files && !p.n_findings;
+const isEmpty = (p) => !p.last_run_id && !p.n_files && !p.n_findings && !p.talked;
 
 /* One line that says where a project stands. b: its running run, a: its open question for you. */
 function projectLine(p, b, a) {
@@ -19,6 +19,7 @@ function projectLine(p, b, a) {
   if (p.last_status === "queued") return "Waiting its turn.";
   if (p.last_stopped) return app + p.last_stopped.text + (p.n_findings ? ` ${plural(p.n_findings, "finding was", "findings were")} kept.` : "");
   if (p.last_head) return [app, ...inline(p.last_head)];
+  if (p.talked && !p.last_run_id) return app + (p.planned ? "Planned. The prompt is ready to start." : "You’re still planning it.");
   return app + (p.n_files ? `${plural(p.n_files, "file")} added, nothing asked yet.` : "Empty. Nothing was asked.");
 }
 

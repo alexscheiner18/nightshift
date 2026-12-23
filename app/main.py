@@ -24,6 +24,7 @@ import notify
 import pages
 import selfcheck
 import story
+import talk
 import vm
 import web
 import sandbox
@@ -44,6 +45,7 @@ async def lifespan(app):
     # Runs that were in flight when the server stopped did not finish: say so.
     db.ex("UPDATE runs SET status='failed', error='server restarted during run', finished=? "
           "WHERE status IN ('queued','running')", time.time())
+    await asyncio.to_thread(talk.startup)
     await asyncio.to_thread(addons.startup)
     await asyncio.to_thread(memory.backfill)  # index earlier runs for recall, once
     tasks = [asyncio.create_task(f()) for f in (agent.worker, notify.watch, empty_trash, vm.watch, selfcheck.watch)]
@@ -334,6 +336,7 @@ class NewProject(BaseModel):
     platform: str | None = None  # app projects: one of creator.PLATFORMS
     rebuild: bool = False        # app projects: rebuild an uploaded app (clean room: spec step, then build)
     source: bool = False         # app projects: the user brings the app's code, which the model then changes
+    undecided: bool = False      # "Plan it": whether to build or to take apart comes out of the plan (talk.py)
 
 
 class PatchProject(BaseModel):
@@ -367,9 +370,9 @@ def create_project(body: NewProject):
     if body.rebuild and body.source:
         raise HTTPException(400, "either rebuild an app or start from its code, not both")
     is_app = body.kind == "app"
-    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx,kind,platform,rebuild,source) VALUES(?,?,?,?,?,?,?,?)",
+    pid = db.ex("INSERT INTO projects(name,created,model,num_ctx,kind,platform,rebuild,source,undecided) VALUES(?,?,?,?,?,?,?,?,?)",
                 body.name.strip()[:100] or "untitled", time.time(), body.model or DEFAULT_MODEL, body.num_ctx,
-                body.kind, body.platform if is_app else None, int(is_app and body.rebuild), int(is_app and body.source))
+                body.kind, body.platform if is_app else None, int(is_app and body.rebuild), int(is_app and body.source), int(body.undecided and not is_app))
     return db.one("SELECT * FROM projects WHERE id=?", pid)
 
 
@@ -377,9 +380,9 @@ def create_project(body: NewProject):
 def get_project(pid: int):
     p = project_or_404(pid)
     p["files"] = db.q("SELECT * FROM files WHERE project_id=? ORDER BY id", pid)
-    p["runs"] = db.q("SELECT id,prompt,model,num_ctx,status,error,answer,created,started,finished,ctx_used,gen_tokens,"
+    p["runs"] = db.q("SELECT id,prompt,title,step,model,num_ctx,status,error,answer,created,started,finished,ctx_used,gen_tokens,"
                      "(SELECT count(*) FROM steps s WHERE s.run_id=runs.id AND s.kind IN ('tool_result','tool_error')) "
-                     "AS n_steps FROM runs WHERE project_id=? ORDER BY id DESC", pid)
+                     "AS n_steps FROM runs WHERE project_id=? AND talk IS NULL ORDER BY id DESC", pid)
     p["findings"] = findings(pid)
     if p.get("kind") == "app":
         p["versions"] = creator.versions(pid)
@@ -455,6 +458,7 @@ def delete_project(pid: int):
     memory.delete_project(pid)
     creator.delete_project(pid)
     vm.forget_project(pid)
+    talk.forget(pid)
     for t in ("findings", "files", "hw_allowed", "mcp_projects"):
         db.ex(f"DELETE FROM {t} WHERE project_id=?", pid)
     db.ex("DELETE FROM steps WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", pid)
@@ -580,7 +584,7 @@ def app_or_404(pid: int) -> dict:
 
 def _app_at_rest(pid: int):
     app_or_404(pid)
-    if db.one("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running')", pid):
+    if db.one("SELECT id FROM runs WHERE project_id=? AND talk IS NULL AND status IN ('queued','running')", pid):
         raise HTTPException(409, "a run is changing this app right now; wait for it or cancel it")
 
 
@@ -710,14 +714,92 @@ def say_to_run(rid: int, body: NewRun):
 
 @app.post("/api/runs/{rid}/cancel")
 def cancel(rid: int):
-    r = db.one("SELECT status FROM runs WHERE id=?", rid)
+    r = db.one("SELECT status, talk FROM runs WHERE id=?", rid)
     if not r:
         raise HTTPException(404)
-    if r["status"] in ("queued", "running"):
+    if r["status"] == "queued" and r["talk"]:
+        talk.stop(rid, r["talk"])
+    elif r["status"] in ("queued", "running"):
         agent.CANCEL.add(rid)
         if r["status"] == "queued":
             db.ex("UPDATE runs SET status='cancelled', finished=? WHERE id=?", time.time(), rid)
+            talk.over(rid)
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- "Plan it": talking about a job before it starts
+
+class Answer(BaseModel):
+    question: str
+    answer: str
+
+
+class Said(BaseModel):
+    text: str = ""
+    answers: list[Answer] = []
+
+
+class PlanStep(BaseModel):
+    title: str
+    done_when: str = ""
+
+
+class PlanChange(BaseModel):
+    kind: str | None = None
+    platform: str | None = None
+    goal: str | None = None
+    agreed: list[str] | None = None
+    steps: list[PlanStep] | None = None
+    stop: bool | None = None
+
+
+class GoOn(BaseModel):
+    step: int | None = None
+
+
+@app.get("/api/projects/{pid}/talk")
+def talk_get(pid: int):
+    project_or_404(pid)
+    return talk.state(pid)
+
+
+@app.post("/api/projects/{pid}/talk")
+async def talk_say(pid: int, body: Said):
+    project_or_404(pid)
+    try:
+        await talk.say(pid, body.text, [a.model_dump() for a in body.answers])
+    except talk.TalkError as e:
+        raise HTTPException(409, str(e))
+    return talk.state(pid)
+
+
+@app.post("/api/projects/{pid}/talk/again")
+async def talk_again(pid: int):
+    project_or_404(pid)
+    try:
+        await talk.again(pid)
+    except talk.TalkError as e:
+        raise HTTPException(409, str(e))
+    return talk.state(pid)
+
+
+@app.patch("/api/projects/{pid}/plan")
+def plan_change(pid: int, body: PlanChange):
+    project_or_404(pid)
+    try:
+        return talk.change(pid, body.model_dump(exclude_none=True))
+    except talk.TalkError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/api/projects/{pid}/plan/go")
+async def plan_go(pid: int, body: GoOn):
+    """Starts the job for the plan's next step, with the prompt the page shows."""
+    project_or_404(pid)
+    try:
+        return {"id": await talk.go(pid, body.step)}
+    except talk.TalkError as e:
+        raise HTTPException(409, str(e))
 
 
 @app.get("/api/runs/{rid}")
@@ -1200,7 +1282,7 @@ def report(pid: int):
                 body = (s["full"] or "")[:1500]
                 out += [f"- step {sid}: `{s['tool']}` {json.dumps(args)}", "", "```", body, "```", ""]
     out += ["## Questions asked", ""]
-    for r in db.q("SELECT * FROM runs WHERE project_id=? ORDER BY id", pid):
+    for r in db.q("SELECT * FROM runs WHERE project_id=? AND talk IS NULL ORDER BY id", pid):
         out += [f"### Run {r['id']} — {r['status']} ({r['model']}, {r['num_ctx'] // 1024}K)", "",
                 f"**Q:** {r['prompt']}", ""]
         for s in db.q("SELECT content FROM steps WHERE run_id=? AND kind='said' ORDER BY id", r["id"]):

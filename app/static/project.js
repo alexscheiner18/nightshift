@@ -14,7 +14,7 @@ const sideShut = (v) => { try { if (v === undefined) return localStorage.getItem
 
 async function renderProject(pid, runId, tab) {
   const seq = routeSeq, at = `/api/projects/${pid}`;
-  let p = await api("GET", at);
+  let [p, said] = await Promise.all([api("GET", at), api("GET", at + "/talk")]);
   if (left(seq)) return;
   const app = p.kind === "app", stories = new Map(), files = { list: null };
   let alive = true, alerts = null;
@@ -24,18 +24,23 @@ async function renderProject(pid, runId, tab) {
   const working = () => runs().find((r) => r.status === "running") || runs().find(active);
   const current = () => p.runs.find((r) => r.id === runId) || working() || runs().pop() || null;
   const getStory = async (rid) => { const s = await api("GET", `/api/runs/${rid}/story`); stories.set(rid, s); return s; };
+  /* The talk about this project is on screen, in place of its answers or versions. */
+  let talking = tab === "talk" || ((!tab || tab === "plan") && !runId && said.rows.length > 0 && !(p.runs[0] && p.runs[0].created > p.talked));
+  const tk = talkOf(pid, p.model, said, { picked: () => ask.mark(), read: () => (phone.matches ? toTab("plan") : openSide("plan")), head: (id) => { const r = p.runs.find((x) => x.id === id); return r && r.head; }, talk: () => { toTab("talk"); ask.focus(); }, work: () => toTab("main"), jobs: () => p.runs.length + (p.versions || []).length > 0,
+    started: (id) => { const to = `#/p/${pid}/r/${id}`; if (location.hash === to) route(); else location.hash = to; },
+    changed: (fresh) => { if (fresh && !phone.matches) { picked = null; if (sideShut()) sideShut(false); sideTab = "plan"; } drawMain(); drawSide(); } });
   const story = async (rid) => { const s = stories.get(rid); return s && !active(s.run) ? s : getStory(rid); };      // one from while it still worked is out of date
 
   // ---------------------------------------------------------------- top line
   const title = el("h1", { class: "cut", text: p.name, title: p.name });
   const setName = (n) => { p.name = n; title.textContent = title.title = n; };
-  const ideas = () => nameIdeas(p, runs().map((r) => r.prompt));
+  const ideas = () => nameIdeas(p, [...tk.s.rows.filter((r) => r.who === "you" && r.text), ...runs().filter((r) => !r.title)].map((r) => r.text || r.prompt));
   const autoName = async (n) => { if (n && unnamed(p.name)) try { setName((await api("PATCH", at, { name: n })).name); } catch {} };
   const lockTag = el("span", { class: "tag lock", title: "Tools see only this project’s files" }, ic("lock", "s"), el("span", { class: "pc", text: "Sandbox locked" }));
   const sideBtn = btn("", () => openSide(sideTab), { cls: "small pc", icon: "side" });
   const pbar = el("div", { class: "pbar" }, el("a", { class: "iconb", href: lastList, "aria-label": "Back", title: "Back" }, ic("back")), title,
     iconb("pen", "Rename", () => renameDialog(p, ideas(), setName)), el("span", { class: "grow" }), lockTag,
-    app ? el("span", { class: "tag pc", text: PLATFORM_OF(p) }) : el("a", { class: "btn small quiet pc", href: `${at}/report.md` }, ic("down", "s"), "Export report"),
+    app ? el("span", { class: "tag pc", text: PLATFORM_OF(p) }) : !(p.undecided && !p.runs.length) && el("a", { class: "btn small quiet pc", href: `${at}/report.md` }, ic("down", "s"), "Export report"),
     btn("Settings", settings, { cls: "small quiet pc" }), app && el("a", { class: "btn small pc zip", href: `${at}/app.zip` }, ic("down", "s"), "Download"), sideBtn,
     iconb("dots", "Project settings", settings, "ph"));
   const drawTop = () => { lockTag.hidden = !p.sandbox_locked; const z = $(".zip", pbar); if (z) z.hidden = !(p.versions || []).length; };
@@ -190,7 +195,7 @@ async function renderProject(pid, runId, tab) {
       if (a ? !asked || asked.id !== a.id : asked || !node.firstChild) { asked = a ? Object.assign(askCard(a, true), { id: a.id }) : null; fill(node, asked ? asked.node : card, hint); }
       hint.hidden = !!a;
       hint.textContent = alerts && alerts.configured && !alerts.problem ? "You can close this. Discord will ping you when it finishes or needs you." : r.status === "queued" ? "You can close this. It starts by itself." : "You can close this. It keeps working without you.";
-      fill(next, waiting.map((x) => el("div", { class: "next" }, ic("clock", "s"), el("span", { class: "grow cut", text: `Then: ${x.prompt}` }), btn("Remove", async () => { await api("POST", `/api/runs/${x.id}/cancel`).catch((e) => toast(e.message)); refresh(); }, { cls: "small quiet" }))));
+      fill(next, waiting.map((x) => el("div", { class: "next" }, ic("clock", "s"), el("span", { class: "grow cut", text: `Then: ${x.title || x.prompt}` }), btn("Remove", async () => { await api("POST", `/api/runs/${x.id}/cancel`).catch((e) => toast(e.message)); refresh(); }, { cls: "small quiet" }))));
       words_();
     }
 
@@ -234,10 +239,11 @@ async function renderProject(pid, runId, tab) {
   // ---------------------------------------------------------------- the main column
   const col = el("div", { class: "col" });
   let now = null, view_ = null;     // the live part and the rest of the run on screen
-  const youAsked = (r) => el("p", { class: "asked" }, el("b", { text: app ? "You asked for: " : "You asked: " }), r.prompt);
+  const youAsked = (r) => (r.title ? el("details", { class: "det" }, el("summary", {}, ic("chev", "s"), el("span", {}, el("b", { text: app ? "You asked for: " : "You asked: " }), r.title)), el("pre", { class: "exact", text: r.prompt, tabindex: 0 }))
+    : el("p", { class: "asked" }, el("b", { text: app ? "You asked for: " : "You asked: " }), r.prompt));
   function other(list, text) {      // earlier and newer questions, folded away
     if (!list.length) return null;
-    return el("details", { class: "earlier" }, el("summary", {}, ic("chev", "s"), text), el("div", { class: "old" }, list.map((r) => el("a", { href: `#/p/${pid}/r/${r.id}` }, el("span", { class: "asked" }, el("b", { text: "You asked: " }), r.prompt),
+    return el("details", { class: "earlier" }, el("summary", {}, ic("chev", "s"), text), el("div", { class: "old" }, list.map((r) => el("a", { href: `#/p/${pid}/r/${r.id}` }, el("span", { class: "asked" }, el("b", { text: "You asked: " }), r.title || r.prompt),
       el("span", { class: "oldh" }, active(r) ? "Working on it" : r.stopped ? r.stopped.text : inline(r.head || "It finished.")), el("span", { class: "fine", text: r.finished ? words(plural(r.n_steps || 0, "step"), ago(r.finished)) : "" })))));
   }
   function empty() {
@@ -246,8 +252,15 @@ async function renderProject(pid, runId, tab) {
       el("p", { class: "soft", text: app ? "Describe the app in the box below. You can add sample files too." : n ? `${n === 1 ? p.files[0].name + " is" : plural(n, "file") + " are"} ready. Ask about ${n === 1 ? "it" : "them"} below.` : "Drop a firmware image, program, recording or app anywhere on this page." }),
       el("div", { class: "starters" }, app ? [] : FILE_IDEAS.map(([t, full]) => el("button", { type: "button", class: "pill", text: t, onclick: () => ask.put(full) })), btn("Add files", () => picker.click(), { cls: "small", icon: "clip" })));
   }
+  function drawTalk() {
+    if (now) { now.end(); now = null; }
+    view_ = null; vsig = ""; here.rid = null; drawNeeds();
+    ask.hints([], null);
+    if (col.firstChild !== tk.node) { fill(col, tk.node); tk.toLast(); }
+  }
   function drawMain() {
     drawTop();
+    if (talking) return drawTalk();
     if (app) return drawVersions();
     const r = current(), all = runs();
     here.rid = r ? r.id : null; drawNeeds();
@@ -256,20 +269,22 @@ async function renderProject(pid, runId, tab) {
     const key = r.id + "|" + active(r);
     if (view_ && view_.key === key) { view_.update(r); return; }
     if (now) { now.end(); now = null; }
-    const i = all.findIndex((x) => x.id === r.id), sv = storyView(r), top = el("div"), body = el("div"), below = el("div");
+    const i = all.findIndex((x) => x.id === r.id), sv = storyView(r), top = el("div"), body = el("div"), below = el("div"), nextUp = el("div");
     view_ = { key, update(nr) {
       Object.assign(r, nr);
       const list = runs(), k = list.findIndex((x) => x.id === r.id), later = list.slice(k + 1), work = later.find((x) => x.status === "running") || later.find(active);
       const was = $("details", top), open = was && was.open;
       fill(top, other(list.slice(0, k), plural(k, "earlier question")));
       if (open && $("details", top)) $("details", top).open = true;
-      fill(below, !active(r) && work ? el("a", { class: "card nextq", href: `#/p/${pid}/r/${work.id}` }, el("span", { class: "pad on" }), el("span", { class: "grow" }, el("b", { text: "It’s on your next question now" }), el("small", { class: "cut", text: work.prompt })), ic("chev", "s"))
+      fill(below, !active(r) && work ? el("a", { class: "card nextq", href: `#/p/${pid}/r/${work.id}` }, el("span", { class: "pad on" }), el("span", { class: "grow" }, el("b", { text: "It’s on your next question now" }), el("small", { class: "cut", text: work.title || work.prompt })), ic("chev", "s"))
         : !active(r) ? other(later, plural(later.length, "newer question")) : null);
+      const k2 = JSON.stringify([!!now, tk.s.plan]);
+      if (k2 !== view_.k2) { view_.k2 = k2; fill(nextUp, now ? null : tk.card()); }
       if (now) now.draw();
       else { const sig = JSON.stringify([r.answer, r.error, r.head, r.vm, Object.keys(p.refs).length, p.findings.map((f) => f.id)]); if (sig !== view_.sig) { view_.sig = sig; fill(body, answer(r), machine(r)); } }
     } };
     if (active(r)) { now = nowView(r, sv); body.append(now.node); } else sv.load().catch(() => {});
-    fill(col, top, youAsked(r), below, body, sv.node);
+    fill(col, top, youAsked(r), below, body, nextUp, sv.node);
     view_.update(r);
   }
 
@@ -286,7 +301,7 @@ async function renderProject(pid, runId, tab) {
     if (w && (!now || now.id !== w.id)) { if (now) now.end(); now = null; vsig = ""; }
     const items = [...p.runs.filter((r) => !active(r)).map((r) => ({ at: r.finished || r.created, r, v: byRun.get(r.id) })), ...vs.filter((v) => !v.run_id).map((v) => ({ at: v.created, v }))].sort((a, b) => b.at - a.at);
     const vmRun = w ? null : p.runs.filter((r) => r.vm && !active(r)).sort((a, b) => b.id - a.id)[0];
-    const sig = JSON.stringify([items.map((x) => [x.r && x.r.id, x.v && x.v.n, x.r && x.r.status]), w && w.id, vmRun && vmRun.vm]);
+    const sig = JSON.stringify([items.map((x) => [x.r && x.r.id, x.v && x.v.n, x.r && x.r.status]), w && w.id, vmRun && vmRun.vm, tk.s.plan]);
     if (now) now.draw();
     if (sig === vsig) return;
     vsig = sig;
@@ -309,11 +324,11 @@ async function renderProject(pid, runId, tab) {
           }, { cls: "small" }) : null, sv && sv.node);
         if (sv) sv.load().catch(() => {});
       } }, el("summary", { class: "psum" }, el("i", { class: "via" }), r && r.stopped && branch(),
-        el("span", { class: "pt" }, v && el("b", { class: "fnd", text: `Version ${v.n}` }), el("span", { class: "clamp", text: r ? (r.stopped ? r.stopped.text : r.prompt) : byHand(v.summary) })), el("span", { class: "pm" }, ago(when), ic("chev", "s"))), inner);
+        el("span", { class: "pt" }, v && el("b", { class: "fnd", text: `Version ${v.n}` }), el("span", { class: "clamp", text: r ? (r.stopped ? r.stopped.text : r.title || r.prompt) : byHand(v.summary) })), el("span", { class: "pm" }, ago(when), ic("chev", "s"))), inner);
       if (opened.has(id)) d.open = true;
       return d;
     });
-    fill(col, live, vmRun && machine(vmRun), rows.length ? el("section", { class: "versions" }, el("div", { class: "sect" }, el("h2", { class: "h2", text: "Versions" })), rows) : w ? null : empty());
+    fill(col, live, !w && tk.card(), vmRun && machine(vmRun), rows.length ? el("section", { class: "versions" }, el("div", { class: "sect" }, el("h2", { class: "h2", text: "Versions" })), rows) : w ? null : empty());
   }
 
   /* Which files a version changed, and line by line how. */
@@ -356,11 +371,19 @@ async function renderProject(pid, runId, tab) {
     const q = el("textarea", { class: "askin", rows: 1, "aria-label": app ? "What should change?" : "Ask a follow-up", oninput: () => fit(), onkeydown: (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.ctrlKey || e.metaKey || mouse.matches)) { e.preventDefault(); if (!go.disabled) send(); }
     } });
+    /* What the box does: talk, or give it work. */
+    const mode = (on, text) => el("button", { type: "button", class: "pill" + (on === talking ? " on" : ""), "aria-pressed": String(on === talking), onclick: () => { toTab(on ? "talk" : "main"); q.focus(); } }, ic(on ? "talk" : "wave", "s"), el("span", { text }));
     const go = el("button", { type: "button", class: "btn main small", onclick: () => send() }), sugs = el("div", { class: "sugs" });
     const fit = () => { q.style.height = "auto"; q.style.overflowY = q.scrollHeight > 200 ? "auto" : "hidden"; q.style.height = q.scrollHeight ? Math.min(q.scrollHeight, 200) + "px" : ""; mark(); };
-    const mark = () => { const empty = !q.value.trim(); go.disabled = false; go.classList.toggle("notyet", empty); go.setAttribute("aria-disabled", String(empty)); };
+    const mark = () => { const empty = !q.value.trim() && !(talking && tk.picked()); go.disabled = false; go.classList.toggle("notyet", empty); go.setAttribute("aria-disabled", String(empty)); };
     async function send() {
       const text = q.value.trim();
+      if (talking && (text || tk.picked())) {
+        if (tk.s.busy) return toast("It’s still answering. Wait for it, or stop it first.");
+        go.disabled = true;
+        try { await tk.say(text); q.value = ""; autoName(nameFromText(text)); } catch (e) { toast(e.message); }
+        return fit();
+      }
       if (!text) return q.focus();       // grey while the box is empty, but a tap leads there
       let w = working();
       go.disabled = true;
@@ -382,11 +405,18 @@ async function renderProject(pid, runId, tab) {
         poll();
       } catch (e) { toast(e.message); fit(); }
     }
-    return { node: el("div", { class: "ask" }, el("div", { class: "askw" }, upMsg, sugs, el("div", { class: "askb" }, iconb("clip", "Add files", () => picker.click()), q, go), picker, app && codePicker)), fit,
+    return { node: el("div", { class: "ask" }, el("div", { class: "askw" }, upMsg, sugs, el("div", { class: "askb" }, iconb("clip", "Add files", () => picker.click()), q, go), picker, app && codePicker)), fit, mark, focus: () => { if (mouse.matches) q.focus({ preventScroll: true }); },
       put: (t) => { toTab("main"); q.value = t; fit(); q.focus(); q.setSelectionRange(t.length, t.length); },
       hints: (list, busy) => {
+        if (talking) {
+          const last = tk.s.rows[tk.s.rows.length - 1];
+          fill(sugs, p.undecided && !p.runs.length ? null : [mode(true, "Plan it"), mode(false, app ? "Build" : "Ask")], el("span", { class: "fine", text: p.undecided && !p.runs.length ? "Nothing starts until you say so." : "Planning changes nothing." }));
+          q.placeholder = last && last.asked && last.who === "model" && !tk.s.busy ? "Or write your own" : last ? "Say something" : "What do you have in mind?";
+          q.setAttribute("aria-label", q.placeholder); go.textContent = "Send";
+          return mark();
+        }
         const when = (text, on) => el("button", { type: "button", class: "pill" + (tell === on ? " on" : ""), "aria-pressed": String(tell === on), text, onclick: () => { tell = on; ask.hints(list, busy); q.focus(); } });
-        fill(sugs, busy ? [when("Tell it now", true), when("Ask it after this", false)] : list.map(([t, full]) => el("button", { type: "button", class: "pill", text: t, onclick: () => ask.put(full) })));
+        fill(sugs, busy ? [when("Tell it now", true), when("Ask it after this", false)] : [tk.s.can && mode(true, "Plan it"), ...list.map(([t, full]) => el("button", { type: "button", class: "pill", text: t, onclick: () => ask.put(full) }))]);
         q.placeholder = busy && tell ? "Tell it something" : app ? (p.runs.length || (p.versions || []).length ? "What should change?" : "Describe the app") : p.runs.length ? "Ask a follow-up" : "Ask a question";
         q.setAttribute("aria-label", q.placeholder);
         go.textContent = busy ? (tell ? "Tell it" : "Queue") : app ? "Build" : "Ask"; mark();
@@ -394,25 +424,28 @@ async function renderProject(pid, runId, tab) {
   })();
 
   // ---------------------------------------------------------------- side panel; on a phone its tabs sit at the top and steps slide up
-  const sideTabs = app ? { prev: p.platform === "web" ? "Preview" : "Use it", files: "Files", hw: "Hardware" } : { finds: "Findings", files: "Files", hw: "Hardware" };
-  const wanted = { findings: "finds", files: "files", hardware: "hw", app: "prev", versions: "main", chat: "main" }[tab];
-  let sideTab = sideTabs[wanted] ? wanted : !app && !p.runs.length && p.files.length ? "files" : Object.keys(sideTabs)[0], picked = null, hwOn = false, plugged = false, vmLook = null;
-  let phoneTab = wanted && (wanted === "main" || sideTabs[wanted]) ? wanted : app && (p.versions || []).length && !working() ? "prev" : "main";
+  const sideTabs = { plan: "Prompt" };
+  Object.assign(sideTabs, app ? { prev: p.platform === "web" ? "Preview" : "Use it", files: "Files", hw: "Hardware" } : { finds: "Findings", files: "Files", hw: "Hardware" });
+  const wanted = { talk: "talk", plan: tk.s.plan ? "plan" : "talk", findings: "finds", files: "files", hardware: "hw", app: "prev", versions: "main", chat: "main" }[tab];
+  const versions_ = (p.versions || []).length;
+  let sideTab = sideTabs[wanted] ? wanted : talking && tk.s.plan ? "plan" : app ? (talking && !versions_ ? "files" : "prev") : !p.runs.length && p.files.length ? "files" : "finds", picked = null, hwOn = false, plugged = false, vmLook = null;
+  let phoneTab = wanted && (wanted === "main" || wanted === "talk" || sideTabs[wanted]) ? wanted : talking ? "talk" : app && versions_ && !working() && !tk.card() ? "prev" : "main";
   const phead = el("div", { class: "phead" }), pbody = el("div", { class: "pbody" }), ptabs = el("div", { class: "ptabs" });
   const panel = el("aside", { class: "panel", "aria-label": app ? "Preview and files" : "Findings, files and hardware" }, phead, pbody), cols = el("div", { class: "cols" + (app ? " appc" : "") });
-  const bodies = Object.fromEntries(Object.keys(sideTabs).map((k) => [k, el("div", { class: k === "prev" ? "prevbox" : "" })])), stepBox = el("div");
+  const bodies = Object.fromEntries(Object.keys(sideTabs).map((k) => [k, k === "plan" ? tk.planNode : el("div", { class: k === "prev" ? "prevbox" : "" })])), stepBox = el("div");
   const count = (k) => (k === "finds" ? p.findings.length : 0);
 
   function drawTabs() {
-    const names = Object.entries(sideTabs).filter(([k]) => k !== "hw" || hwOn), t = (k, text, on, go) => el("button", { type: "button", class: "ptab" + (on ? " on" : ""), "aria-pressed": String(on), onclick: go }, text, count(k) ? el("span", { class: "n", text: count(k) }) : null);
+    const names = Object.entries(sideTabs).filter(([k]) => (k !== "hw" || hwOn) && (k !== "plan" || tk.s.plan)), t = (k, text, on, go) => el("button", { type: "button", class: "ptab" + (on ? " on" : ""), "aria-pressed": String(on), onclick: go }, text, count(k) ? el("span", { class: "n", text: count(k) }) : null);
     fill(phead, names.map(([k, text]) => t(k, text, sideTab === k && !picked, () => openSide(k))), el("span", { class: "grow" }),
       app && p.platform === "web" && sideTab === "prev" && (p.versions || []).length ? el("a", { class: "btn small quiet", href: `${at}/app/index.html?v=${p.versions[0].n}`, target: "_blank", rel: "noopener noreferrer", title: "Open in its own tab", "aria-label": "Open in its own tab" }, ic("ext", "s"), el("span", { class: "wide", text: "Open in its own tab" })) : null,
       !app && btn("Hide", () => { sideShut(true); picked = null; drawSide(); }, { cls: "small quiet" }));
     const w = working(), main = app ? "Versions" : w && current() && current().id === w.id ? "Now" : "Answer", mainTab = t("main", main, phoneTab === "main", () => toTab("main"));
-    const rest = names.map(([k, text]) => t(k, k === "prev" && p.platform === "web" ? "App" : text, phoneTab === k, () => toTab(k)));
-    fill(ptabs, app ? [rest[0], mainTab, rest.slice(1)] : [mainTab, rest]);
+    const talked = tk.s.rows.length > 0 || talking, bare = talked && !p.runs.length && !(p.versions || []).length;       // so far you only talked: nothing to see in some tabs
+    const one = (k) => names.some((x) => x[0] === k) && t(k, k === "prev" && p.platform === "web" ? "App" : sideTabs[k], phoneTab === k, () => toTab(k)), rest = (k) => (!bare || phoneTab === k) && one(k);
+    fill(ptabs, talked && t("talk", "Plan it", phoneTab === "talk", () => toTab("talk")), one("plan"), app && rest("prev"), (!bare || phoneTab === "main") && mainTab, !app && rest("finds"), one("files"), one("hw"));
     const shut = !app && sideShut();
-    cols.classList.toggle("shut", shut); cols.classList.toggle("full", phoneTab !== "main");
+    cols.classList.toggle("shut", shut); cols.classList.toggle("full", phoneTab !== "main" && phoneTab !== "talk"); cols.classList.toggle("talky", talking);
     sideBtn.hidden = !shut; sideBtn.lastChild.textContent = `Findings ${p.findings.length || ""}`.trim();
   }
   function drawSide() {
@@ -422,8 +455,17 @@ async function renderProject(pid, runId, tab) {
     pbody.classList.toggle("bare", body === bodies.prev);
     document.querySelectorAll("[data-step]").forEach((b) => b.classList.toggle("on", +b.dataset.step === picked));
   }
-  const setHash = () => { const r = current(), t = { finds: "findings", files: "files", hw: "hardware", prev: "app" }[phoneTab]; history.replaceState(null, "", `#/p/${pid}${!app && runId && r ? "/r/" + r.id : ""}${t ? "/" + t : ""}`); here.hash = location.hash; };
-  function toTab(k) { phoneTab = k; if (k !== "main") sideTab = k; picked = null; if (phone.matches) setHash(); load(sideTab); drawSide(); }
+  const setHash = () => { const r = current(), t = { finds: "findings", files: "files", hw: "hardware", prev: "app", talk: "talk", plan: "plan" }[phoneTab]; history.replaceState(null, "", `#/p/${pid}${!app && !talking && runId && r ? "/r/" + r.id : ""}${t ? "/" + t : ""}`); here.hash = location.hash; };
+  function toTab(k) {
+    const was = talking, mid = k === "main" || k === "talk";
+    phoneTab = k; picked = null;
+    if (mid) talking = k === "talk"; else sideTab = k;
+    if (mid || phone.matches) setHash();
+    load(sideTab);
+    if (was !== talking) drawMain();
+    drawSide();
+    if (talking && k === "talk") tk.toLast();
+  }
   function openSide(k) { if (sideShut()) sideShut(false); picked = null; sideTab = k; if (phone.matches) phoneTab = k; load(k); drawSide(); }
   function load(k) { if (k === "files" && !files.list) drawFiles(); if (k === "prev") drawPreview(); }
 
@@ -595,7 +637,7 @@ async function renderProject(pid, runId, tab) {
     if (asking) { again = true; return; }
     asking = true;
     try {
-      const np = await api("GET", at);
+      const [np] = await Promise.all([api("GET", at), tk.refresh()]);
       if (alive) {
         np.findings = np.findings.filter((f) => !hidden.has(f.id)); np.name = p.name; p = np;
         files.list = null;
@@ -611,7 +653,7 @@ async function renderProject(pid, runId, tab) {
   let vmWas = null, ranWas = null;       // what the machine is doing for this project: when that changes, the page does too
   onBench = (h) => {
     if (vmLook) vmLook();
-    const mine = h.busy.some((b) => b.project_id === pid), vm = JSON.stringify((h.vm || []).filter((u) => u.project_id === pid)), other = vmWas !== null && vm !== vmWas;
+    const mine = h.busy.some((b) => b.project_id === pid && !b.talk), vm = JSON.stringify((h.vm || []).filter((u) => u.project_id === pid)), other = vmWas !== null && vm !== vmWas;
     const ran = h.busy.map((b) => b.run_id).join(), turn = (!ran || ran !== ranWas) && p.runs.some((r) => r.status === "queued");      // it may have had its turn between two looks
     vmWas = vm; ranWas = ran;
     if (other || turn || mine !== p.runs.some((r) => r.status === "running")) refresh();

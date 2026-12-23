@@ -143,15 +143,17 @@ def settings(pid: int) -> dict:
     import creator
     r = db.one("SELECT vm, net, after, ask FROM vm_projects WHERE project_id=?", pid)
     app = creator.is_app(pid)       # an unknown program gets no network, the user's own app gets the internet
-    s = {**r, "ask": bool(r["ask"])} if r else {"vm": None, "net": "internet" if app else "off", "after": "keep", "ask": True}
+    usual = "internet" if app else "off"
+    s = {**r, "ask": bool(r["ask"]), "net": usual if r["net"] == "auto" else r["net"]} if r else {"vm": None, "net": usual, "after": "keep", "ask": True}
     # clean: a clean-room rebuild. Nothing of the original may be left in the machine when the new app is built, see use()
     return {**s, "clean": bool(app and creator.has_original(pid))}
 
 
 def save_settings(pid: int, vm: str | None, net: str | None = None, after: str | None = None, ask: bool | None = None) -> dict:
-    now = settings(pid)
-    net, after = net or now["net"], after or now["after"]
-    if net not in NETS or after not in AFTER:
+    now, was = settings(pid), db.one("SELECT net FROM vm_projects WHERE project_id=?", pid)
+    # auto: the usual one for what the project turns out to be, as long as that is still being planned and the user chose none
+    net, after = net or (was["net"] if was else "auto" if db.one("SELECT id FROM projects WHERE id=? AND undecided=1", pid) else now["net"]), after or now["after"]
+    if net not in (*NETS, "auto") or after not in AFTER:
         raise VmError("net is off, internet or open; after is back or keep", 400)
     if vm and vm != now["vm"] and vm not in [v["name"] for v in _names()]:
         raise VmError(f"there is no virtual machine called '{vm}' here", 404)
@@ -623,10 +625,19 @@ def by_hand(name: str, op: str, arg: dict) -> dict:
         _lock.release()
 
 
+_screens: dict[str, str] = {}
+
+
 def picture(name: str) -> bytes:
     try:
         with _http(30) as c:
-            return _checked(c.get(f"/vm/{quote(name, safe='')}/screen")).content
+            png = _checked(c.get(f"/vm/{quote(name, safe='')}/screen")).content
+        if png[:8] == b"\x89PNG\r\n\x1a\n":       # how large its screen is: what is built for it has to fit
+            size = f"{int.from_bytes(png[16:20])} x {int.from_bytes(png[20:24])}"
+            if _screens.get(name) != size:
+                hardware.set_setting(f"vm_screen:{name}", size)
+                _screens[name] = size
+        return png
     except httpx.HTTPError:
         raise VmError("the virtual machine helper on the server doesn't answer", 503)
 
