@@ -165,7 +165,7 @@ A virtual machine takes its own memory on top (`ubuntu-sandbox`: 8 GB).
    To change a limit, edit that file and run the script again. Limits apply at once, without restarting Ollama. Don't use
    `systemctl set-property`: it writes files of its own, and they lose against this one the next time systemd reads its files,
    which every system update makes it do. `./host/setup-host.sh --check` shows whether the file, systemd and the kernel agree.
-5. **It watches itself.** Every 20 seconds the app looks at its own memory, Ollama's limits, the server's memory and the disk
+5. **It watches itself.** Every 20 seconds the app looks at its own RAM, Ollama's limits, the server's RAM and the disk
    (`app/selfcheck.py`). What stays wrong for 40 seconds shows up on every page and under Setup > The server, and goes to Discord
    once. A full swap alone doesn't count: idle programs are parked there. For this the app may read two folders of the server
    (see `docker-compose.yml`), and change nothing in them.

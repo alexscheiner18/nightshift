@@ -39,7 +39,7 @@ function alertsCard(s) {
     }, { cls: "small" });
     fill(card, cardHead("bell", "Alerts", el("span", { class: "tag" }, dot(s.problem ? "bad" : on ? "" : "none"), s.problem ? "Not working" : on ? "Discord connected" : "Off")),
       s.problem && el("p", { class: "bad inset", text: s.problem }),
-      on ? [flip("approval", "It needs your OK", "You have 30 minutes to answer, so keep this one on."), flip("done", "A run finishes"), flip("failed", "A run fails"), flip("server", "The server has a problem", "Its memory or disk is nearly full, or Ollama’s limits changed."), flip("hide_names", "Hide project names", "Messages just say “A project”.")]
+      on ? [flip("approval", "It needs your OK", "You have 30 minutes to answer, so keep this one on."), flip("done", "A run finishes"), flip("failed", "A run fails"), flip("server", "The server has a problem", "Its RAM or disk is nearly full, or Ollama’s limits changed."), flip("hide_names", "Hide project names", "Messages just say “A project”.")]
         : el("p", { class: "soft inset", text: "Get a Discord message on your phone and PC when a run finishes or needs you, or when the server has a problem. It only says which project and what happened, never your questions, answers or files." }),
       el("div", { class: "setrow wrap" }, on ? [test, btn("Change the link", linkDialog, { cls: "small quiet" })] : btn("Connect Discord", linkDialog, { cls: "small main" }), el("span", { class: "grow" }), on && s.last_sent && el("span", { class: "soft small", text: "Last one " + ago(s.last_sent) })));
   }

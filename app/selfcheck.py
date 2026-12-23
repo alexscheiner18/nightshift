@@ -51,6 +51,7 @@ def _limit(n: float) -> str:
 
 
 # ---------------------------------------------------------------- the checks
+# What people read says RAM: "memory" is the page with the notes from past jobs.
 # Each gets whether it is in trouble already, and says: ok, bad or none (can't be told here), what it found, and what helps.
 
 def own_memory(trouble: bool) -> tuple[str, str, str]:
@@ -104,9 +105,9 @@ def server_memory(trouble: bool) -> tuple[str, str, str]:
     if left < MEM_LEFT[trouble]:
         return "bad", f"Only {text}", helps
     if waiting > WAITING[trouble]:
-        return "bad", f"Programs had to wait for memory for {waiting:.0f}% of the last 5 minutes. {text}", helps
+        return "bad", f"Programs had to wait for RAM for {waiting:.0f}% of the last 5 minutes. {text}", helps
     parked = 100 * (1 - m.get("SwapFree", 0) / swap) if swap else 0
-    return "ok", text + (f" Swap is {parked:.0f}% full. That’s fine as long as memory is free: idle programs are parked there." if parked > 80 else ""), ""
+    return "ok", text + (f" Swap is {parked:.0f}% full. That’s fine as long as RAM is free: idle programs are parked there." if parked > 80 else ""), ""
 
 
 def disk(trouble: bool) -> tuple[str, str, str]:
@@ -117,9 +118,9 @@ def disk(trouble: bool) -> tuple[str, str, str]:
     return "ok", text, ""
 
 
-CHECKS = [("own", "RE Bench’s own memory", own_memory, "RE Bench’s own memory is nearly full"),
-          ("ollama", "Ollama’s memory limits", ollama_limits, "Ollama’s memory limits aren’t the ones you set"),
-          ("memory", "The server’s memory", server_memory, "The server is short of memory"),
+CHECKS = [("own", "RE Bench’s RAM", own_memory, "RE Bench’s RAM is nearly full"),
+          ("ollama", "Ollama’s RAM limits", ollama_limits, "Ollama’s RAM limits aren’t the ones you set"),
+          ("memory", "The server’s RAM", server_memory, "The server is short of RAM"),
           ("disk", "The server’s disk", disk, "The server’s disk is nearly full")]
 
 
