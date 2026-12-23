@@ -53,10 +53,10 @@ Under the answer, and on the Hardware page:
 - **Keep it like this** when you're happy with it. The state from before stays for now, in case you change your mind.
 
 You don't have to answer. The machine stays on for 2 hours so you can look, then it is turned off, and the choice is still
-there. When several runs worked in it, the Hardware page lists them, and you can go back to before any of them.
+there. **Leave it on** keeps it on until you turn it off, for example with a program the model left running for you. When several runs worked in it, the Hardware page lists them, and you can go back to before any of them.
 
 If the machine was on already, it always asks first. It is saved with everything that is open in it, and stays on for you
-afterwards. One project can use a machine at a time. If a model needs the memory, a machine you haven't gone into is turned
+afterwards, with the programs the model left running. One project can use a machine at a time. If a model needs the memory, a machine you haven't gone into is turned
 off early.
 
 ## Choices per project (Hardware tab)

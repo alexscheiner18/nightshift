@@ -162,7 +162,7 @@ async function renderProject(pid, runId, tab) {
     const lead = el("span", { text: "Working" }), pad = el("span", { class: "pad on" });
     const card = el("section", { class: "card nowbox", "aria-label": "Working now" }, el("div", { class: "lhead" }, pad, lead, time), say, sub, scaleBox, el("div", { class: "nowbtns" }, stop, thinkB), think, facts, next);
     const hint = el("p", { class: "fine" });
-    let live = {}, words = "", s = null, sc = null, asked = null;
+    let live = {}, far = null, words = "", s = null, sc = null, asked = null;
 
     function words_() {
       const queued = r.status === "queued", total = Date.now() / 1000 - (r.started || r.created);
@@ -173,7 +173,7 @@ async function renderProject(pid, runId, tab) {
       say.textContent = queued ? (b ? `${b.project} is being worked on right now` : "It starts in a moment") : words || (s && s.now) || "Getting ready";
       const n = s ? s.steps.length : 0;
       sub.textContent = queued ? (live.detail && !/^0 /.test(live.detail) ? live.detail.replace(/(\d+) run\(s\) ahead/, (_, k) => plural(+k, "run") + " ahead of this one") : "")
-        : s && s.call ? `Step ${n + 1}, ${took(Date.now() / 1000 - s.call.since)} so far` : n ? `${plural(n, "step")} so far` : "";
+        : s && s.call ? `${far && far.rounds ? `Round ${far.round} of ${far.rounds}, step` : "Step"} ${n + 1}, ${took(Date.now() / 1000 - s.call.since)} so far` : farText(far, n);
       if (sc) sc.set(total);
       const text = live.phase === "writing" ? live.text : live.thinking || live.text;
       if (!think.hidden) { const end = think.scrollHeight - think.scrollTop - think.clientHeight < 40; think.textContent = (text || "").slice(-3000) || "Nothing to show yet."; if (end) think.scrollTop = think.scrollHeight; }
@@ -220,7 +220,7 @@ async function renderProject(pid, runId, tab) {
       });
       es.addEventListener("state", (e) => {
         const d = JSON.parse(e.data), began = r.status === "queued" && d.run.status === "running";
-        live = d.live || {}; words = d.say || "";
+        live = d.live || {}; far = d.far; words = d.say || "";
         if (active(d.run)) { Object.assign(r, d.run); if (began && !timer) timer = setTimeout(reload, 250); words_(); }
       });
       es.addEventListener("end", finish);

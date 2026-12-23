@@ -397,7 +397,7 @@ def doing(tool: str, args: dict | None) -> str:
 
 
 PHASES = {"starting": "Getting ready", "loading model": "Loading the model", "queued": "Waiting its turn",
-          "reading context": "Reading what it has so far", "writing": "Writing it up",
+          "reading context": "Reading what it has so far", "writing": "Writing it up", "writing call": "Writing a file or a command",
           "saving vm": "Saving the virtual machine’s state", "starting vm": "Turning on the virtual machine",
           "putting vm back": "Putting the virtual machine back",
           "waiting for your approval": "Waiting for your OK", "saving notes for next time": "Saving notes for next time"}

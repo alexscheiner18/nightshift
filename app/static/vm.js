@@ -30,7 +30,7 @@ function vmUse(u) {
   const who = vmWho(u), over = u.state === "ending" || (u.state === "ready" && u.until && u.until * 1000 < Date.now());
   if (u.state === "stuck") return `${vmBack(u) ? "It could not be put back" : "Something went wrong"} after ${who}: ${u.note}.`;
   if (over) return vmBack(u) ? "It is being put back." : u.was_on ? "It is being handed back to you." : "It is being turned off.";
-  if (u.state === "ready") return u.looked ? `Still on after ${who}, until you turn it off.` : `Kept on after ${who} until ${clockTime(u.until)}, ${vmBack(u) ? "in case you ask something more. Then it’s put back." : "so you can go in and look."}`;
+  if (u.state === "ready") return u.looked ? `Still on after ${who}, until you turn it off.` : u.was_on && !vmBack(u) ? `Still on after ${who}, with everything that runs in it. It was on before, so it stays on.` : `Kept on after ${who} until ${clockTime(u.until)}, ${vmBack(u) ? "in case you ask something more. Then it’s put back." : "so you can go in and look."}`;
   return u.state === "getting" ? `Getting ready for ${who}.` : `In use by ${who}.`;
 }
 
@@ -58,8 +58,11 @@ function vmAfter(u, refresh) {
     try { await f(); } catch (e) { toast(e.message); }
     vmAsked = null; refresh();
   };
-  say.textContent = vmBack(u) ? `It’s put back as it was at ${clockTime(u.until)}, unless you go in.`
-    : (on ? `It’s ${u.looked || u.was_on ? "still on" : `on until ${clockTime(u.until)}`}. ` : "") + "Go in and see for yourself, or just ask for the next thing below. Putting it back is up to you.";
+  const stays = u.looked || u.was_on;
+  fill(say, vmBack(u) ? `It’s put back as it was at ${clockTime(u.until)}, unless you go in.`
+    : [on && (stays ? "It’s still on, with everything that runs in it. " : `It’s turned off at ${clockTime(u.until)}, and programs in it end then. `),
+      "Go in and see for yourself, or just ask for the next thing below. Putting it back is up to you. ",
+      on && !stays && link("Leave it on", () => act("Leaving it on", () => vmDo(u.vm, "look")))]);
   const box = el("section", { class: "card vleft" }, ic("screen", "big"), el("div", { class: "grow" }, el("h3", { class: "h2", text: `What it did in ${u.vm} is still there` }), say,
     el("div", { class: "vacts" }, vmGo(u.vm, u.cockpit, () => act(on ? "Opening it" : "Turning it on", () => vmDo(u.vm, "look")), "main"), vmPut(u.vm, u, vmBack(u) ? "Put it back now" : "Put it back as it was", act), vmKeep(u.vm, act))));
   return box;

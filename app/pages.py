@@ -37,12 +37,30 @@ def words(r: dict) -> dict:
             "cites": h["cites"] if h else [], "stopped": story.stopped(r["status"], r.get("error"))}
 
 
+QUIET = 5       # seconds without a word from the model while it works: a file or a command it writes only arrives once it is complete
+
+
+def _quiet(live: dict) -> bool:
+    return live.get("phase") in ("thinking", "writing") and bool(live.get("heard")) and time.time() - live["heard"] > QUIET
+
+
+def progress(live: dict | None) -> dict:
+    """How far a run is: its round and how many it gets, and while the model thinks or writes, since when and about how many words.
+    One answer can take ten minutes, and without this it looks as if nothing happened."""
+    lv = live or {}
+    works, quiet = lv.get("phase") in ("reading context", "thinking", "writing"), _quiet(lv)
+    return {"round": lv.get("round"), "rounds": lv.get("rounds"), "since": (lv["heard"] if quiet else lv.get("since")) if works else None,
+            "words": round(lv.get("chars", 0) / 600) * 100 if works and not quiet else 0}
+
+
 def doing(run_id: int, live: dict | None) -> str:
     """What a run is doing right now, e.g. "Decompiling main"."""
     c = db.one("SELECT tool, args FROM steps WHERE run_id=? AND kind='tool_call' ORDER BY id DESC LIMIT 1", run_id)
     phase = (live or {}).get("phase")
     if phase == "waiting for your approval" and not db.one("SELECT id FROM approvals WHERE run_id=? AND status='pending'", run_id):
         phase = "running tool"      # answered a moment ago
+    if _quiet(live or {}):
+        phase = "writing call"
     return story.now(phase, {"tool": c["tool"], "args": _json(c["args"], {})} if c else None, bool(c))
 
 
@@ -184,7 +202,7 @@ def home() -> dict:
         lv = agent.LIVE.get(r["run_id"])
         last = db.one("SELECT id, title, confidence FROM findings WHERE run_id=? ORDER BY id DESC LIMIT 1", r["run_id"])
         n = db.one(f"SELECT count(*) AS n FROM steps WHERE run_id=? AND kind IN {DONE} AND tool IS NOT 'record_finding'", r["run_id"])["n"]
-        live.append({**r, "say": doing(r["run_id"], lv), "phase": (lv or {}).get("phase"), "n_steps": n,
+        live.append({**r, "say": doing(r["run_id"], lv), "phase": (lv or {}).get("phase"), "far": progress(lv), "n_steps": n,
                      "latest": last and {"id": last["id"], "title": last["title"], "unsure": last["confidence"] != "high"},
                      "ask": waiting.get(r["run_id"]), "usual": usual(r["kind"])})
     busy = {x["project_id"] for x in live + queue}

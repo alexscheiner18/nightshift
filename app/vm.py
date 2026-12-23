@@ -416,11 +416,9 @@ def _put_back(name: str, u: dict) -> str:
 
 
 def _leave(name: str, u: dict) -> str:
-    """What was done in it stays. It is turned off, unless the user had it on before or went in."""
+    """What was done in it stays. It is turned off, unless the user had it on before or went in: then what runs in it goes on, too."""
     st = state(name)
     if u["was_on"] and not u["looked"]:
-        if st["agent"] == "connected":
-            call("POST", name, "end")
         if st["state"] == "on":
             call("POST", name, "net", json={"net": "open"})
     elif not u["looked"] and st["state"] != "off":

@@ -231,15 +231,16 @@ function liveCard(d) {
       el("p", { class: "fine", text: m ? `${pretty(m.name)} is loaded and ready.` : "The model loads when you start, so the first answer takes a little longer." })), tick() {} };
   }
   if (r.ask) return askCard(r.ask);
-  const time = el("span", { class: "left" }), s = scale(r.usual);
+  const time = el("span", { class: "left" }), s = scale(r.usual), far = el("p", { class: "fine far" });
+  let last = r;
   const node = el("div", { class: "card live" }, el("div", { class: "lhead" }, el("span", { class: "pad on" }), el("span", { text: "Working" }), time),
-    el("a", { class: "lname", href: `#/p/${r.project_id}/r/${r.run_id}`, text: r.project }), el("p", { class: "soft", text: r.say }), s.node,
+    el("a", { class: "lname", href: `#/p/${r.project_id}/r/${r.run_id}`, text: r.project }), el("p", { class: "soft", text: r.say }), far, s.node,
     r.latest ? [el("p", { class: "fine lab", text: r.latest.unsure ? "Latest finding, not certain yet" : "Latest finding" }), el("p", { class: "latest", text: r.latest.title })]
-      : el("p", { class: "fine lab", text: r.n_steps ? `${plural(r.n_steps, "step")} so far, nothing found yet.` : "Just started." }),
+      : r.kind !== "app" && el("p", { class: "fine lab", text: r.n_steps ? "Nothing found yet." : "Just started." }),
     d.queue.length ? el("div", { class: "next" }, ic("clock", "s"), el("span", {}, "Next in line: ", el("a", { class: "link", href: `#/p/${d.queue[0].project_id}`, text: d.queue[0].project }), d.queue.length > 1 && ` and ${d.queue.length - 1} more`)) : null);
-  const tick = () => { const secs = Date.now() / 1000 - (r.started || d.now); time.textContent = clock(secs); s.set(secs); };
+  const tick = () => { const secs = Date.now() / 1000 - (r.started || d.now); time.textContent = clock(secs); s.set(secs); far.textContent = farText(last.far, last.n_steps); };
   tick();
-  return { node, tick };
+  return { node, tick, set(x) { last = x; } };
 }
 
 // ------------------------------------------------------------------ the page
@@ -285,7 +286,8 @@ async function renderHome(mode) {
     grid.classList.toggle("asks", !!(r && r.ask));
     grid.classList.toggle("free", !r);
     // redrawn only when something other than the clock changed, so a button never moves away under your finger
-    if (changed("live", [r && { ...r, phase: 0 }, d.queue, !r && bench && bench.loaded.map((m) => m.name)])) { card = liveCard(d); fill(live, card.node); }
+    if (changed("live", [r && { ...r, phase: 0, far: 0, n_steps: !!r.n_steps }, d.queue, !r && bench && bench.loaded.map((m) => m.name)])) { card = liveCard(d); fill(live, card.node); }
+    else if (card.set) card.set(r);
     if (changed("done", d.done)) fill(done, d.done.length ? [el("div", { class: "sect" }, el("h2", { class: "h2", text: d.fresh ? "Finished while you were away" : "Finished lately" })),
       el("div", { class: "card" }, d.done.map(doneRow))] : null);
     if (changed("recent", d.recent)) fill(recent, d.recent.length ? [el("div", { class: "sect" }, el("h2", { class: "h2", text: "Pick up where you left off" }), el("a", { class: "link", href: "#/projects", text: "All projects" })),

@@ -67,7 +67,7 @@ def project_or_404(pid: int) -> dict:
 async def host():
     st = await agent.host_status()
     for b in st["busy"]:
-        b["say"] = pages.doing(b["run_id"], b)   # in plain words, e.g. "Decompiling main"
+        b["say"], b["far"] = pages.doing(b["run_id"], b), pages.progress(b)   # in plain words, e.g. "Decompiling main", and how far it is
     # hardware questions waiting for the user, shown on every page (they expire after 30 minutes)
     st["approvals"] = db.q("SELECT a.id, a.run_id, a.project_id, a.op, a.device, a.risk, a.created, p.name AS project "
                            "FROM approvals a JOIN runs r ON r.id=a.run_id JOIN projects p ON p.id=a.project_id "
@@ -774,7 +774,7 @@ async def events(rid: int, after: int = 0):
                                "AND id<?", rid)["n"]
                 lv = {"phase": "queued", "detail": f"{ahead} run(s) ahead"}
             say = pages.doing(rid, lv) if run["status"] == "running" else ""
-            payload = json.dumps({"run": run, "live": lv, "say": say})
+            payload = json.dumps({"run": run, "live": lv, "say": say, "far": pages.progress(lv)})
             if payload != last_live:
                 last_live = payload
                 yield f"event: state\ndata: {payload}\n\n"

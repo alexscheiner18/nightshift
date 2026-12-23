@@ -103,6 +103,8 @@ everything correctly, then got two letters' case wrong doing XOR in its head.
   waits until the run is done.
 - **Context-aware.** Tool output over 6,000 characters is stored in full, and the model pages through it with
   `get_output`. At 80% context, or near the step limit, the model is told to record findings and wrap up.
+  A run gets 80 rounds, building an app 120. A round is one answer of the model and can hold several steps. The pages show
+  the round, and on a long answer since when it has been at it and about how many words (`bench/test_progress.py`).
 
 ## Building apps
 

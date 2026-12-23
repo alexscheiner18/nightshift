@@ -296,7 +296,7 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
         payload["tools"] = registry.schemas_for(run_id, tools.schemas(run_id))
     thinking, content, calls, final = "", "", [], {}
     t0, first, n = time.time(), None, 0
-    live(run_id, phase="reading context", detail="", thinking="", text="", tps=None)
+    live(run_id, phase="reading context", detail="", thinking="", text="", tps=None, since=t0, chars=0, heard=None)
     async with client.stream("POST", "/api/chat", json=payload,
                              timeout=httpx.Timeout(None, connect=10)) as resp:
         if resp.status_code != 200:
@@ -315,10 +315,10 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
                 rate = n / max(time.time() - first, 1e-3)
             if msg.get("thinking"):
                 thinking += msg["thinking"]
-                live(run_id, phase="thinking", thinking=thinking[-4000:], tps=round(rate, 1))
+                live(run_id, phase="thinking", thinking=thinking[-4000:], tps=round(rate, 1), since=first, chars=len(thinking) + len(content), heard=time.time())
             if msg.get("content"):
                 content += msg["content"]
-                live(run_id, phase="writing", text=content[-4000:], tps=round(rate, 1))
+                live(run_id, phase="writing", text=content[-4000:], tps=round(rate, 1), since=first, chars=len(thinking) + len(content), heard=time.time())
             if msg.get("tool_calls"):
                 calls.extend(msg["tool_calls"])
             if chunk.get("done"):
@@ -438,6 +438,7 @@ async def run_agent(run_id: int):
         turns = APP_TURNS if creator.is_app(pid) else MAX_TURNS
         for turn in range(turns + 2):      # two more, only for the answer, when it still asks for a tool on its last turn
             check_cancel(run_id)
+            live(run_id, round=min(turn + 1, turns), rounds=turns)
             last = turn >= turns - 1
             said = [] if last else unread(run_id)       # without another step it couldn't do anything about it
             messages += [{"role": "user", "content": f"The user writes while you work:\n{s['content']}\n\n[system] Take this into account from now on, and go on with the task."} for s in said]

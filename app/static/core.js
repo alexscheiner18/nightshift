@@ -123,6 +123,13 @@ function pretty(name) {
   return capital(n.split("/").pop().replace(/[-_]+/g, " ")) + (big && " " + big.toUpperCase());
 }
 const oneLine = (t) => t.replace(/ /g, "\u00a0");      // "5 h ago" never breaks over two lines
+/* How far a run is. far comes from the server: its round and how many it gets, and on a long thought since when and about how many words. */
+function farText(far, steps) {
+  if (!far || !far.rounds) return steps ? `${plural(steps, "step")} so far` : "";
+  const on = `Round ${far.round} of ${far.rounds}`, secs = far.since ? Date.now() / 1000 - far.since : 0;
+  if (secs < 45) return on + (steps ? `, ${plural(steps, "step")} so far` : "");
+  return `${on}. At it for ${took(secs)}` + (far.words ? `, about ${far.words.toLocaleString("en-US")} words so far` : " so far");
+}
 function took(s) {
   if (s < 90) return oneLine(Math.max(1, Math.round(s)) + " s");
   const m = Math.round(s / 60);
@@ -413,8 +420,9 @@ function drawHostPop() {
   fill(pop, el("div", { class: "pophead" }, dot(a ? "wait" : run ? "work" : h.ollama ? "" : "bad"),
       el("strong", { text: !h.ollama ? "The model server doesn’t answer" : a ? `Waiting for your OK on ${a.project}` : run ? `Working on ${run.project}` : "Nothing is running" })),
     run && el("p", { class: "soft", text: run.say + "." }),
-    el("div", { class: "bar" + (pct > 90 ? " hot" : ""), role: "img", "aria-label": `${pct}% of memory in use` }, el("span", { style: `width:${pct}%` })),
-    el("p", { class: "fine", text: `${Math.round(used / 1e9)} of ${Math.round(h.mem_total / 1e9)} GB memory in use.` }), model,
+    run && run.far && run.far.rounds && el("p", { class: "fine", text: farText(run.far) + ". A round can hold several steps. After the last one you can ask it to carry on." }),
+    el("div", { class: "bar" + (pct > 90 ? " hot" : ""), role: "img", "aria-label": `${pct}% of RAM in use` }, el("span", { style: `width:${pct}%` })),
+    el("p", { class: "fine", text: `${Math.round(used / 1e9)} of ${Math.round(h.mem_total / 1e9)} GB of RAM in use.` }), model,
     !h.loaded.length && !run && el("p", { class: "fine", text: "The model loads when a run starts, and makes room again when it has nothing to do." }),
     run && run.ctx_used ? el("p", { class: "fine", text: `This run has read and written ${kctx(run.ctx_used)} of the ${kctx(run.num_ctx)} it can keep in mind` + (run.tps ? `, at ${Math.round(run.tps)} tokens a second.` : ".") }) : null,
     el("p", { class: "fine" }, h.sandbox ? "The sandbox is up. " : el("b", { class: "bad", text: "The sandbox is down, so tools can’t run. " }), around),

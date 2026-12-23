@@ -546,6 +546,16 @@ def test_on_already():
         t0 = time.time()
         ok, t = use(pid, r2, "vm_run", command="id")
     check("on without the guest agent: says how to install it, touches nothing", not ok and "apt install -y qemu-guest-agent" in t and box.log == [] and box.on and last_use()["state"] == "done", (t, box.log))
+    # "leave it running for me", in a machine that was on already
+    fresh(on=True)
+    vm.save_settings(pid, "box", after="keep", ask=True)
+    r3 = run(pid)
+    with Answer("approve"):
+        ok, t = use(pid, r3, "vm_run", command="nohup sleep 60 > /dev/null 2>&1 & echo started")
+    over(r3), vm._finished()
+    db.ex("UPDATE vm_use SET until=? WHERE state='ready'", time.time() - 1)
+    vm._waited()
+    check("on before and left as it is: what the model left running goes on after the two hours", ok and "started" in t and last_use()["state"] == "done" and box.on and box.net == "open" and "end" not in box.log, (t, box.log, last_use()))
 
 
 def wait(cond, seconds=8):
