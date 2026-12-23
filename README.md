@@ -147,19 +147,24 @@ RE Bench asks for 1: measured 33 tokens a second instead of 21 when it thinks, a
 
 ## Not breaking the rest of the server
 
-Omada, ambient, Plex and the other containers together use about 2.5 GB of RAM.
+The server has 45.5 GB of RAM. Omada, Ambient, Plex and the other services hold about 5 GB of it and have about 4 GB more in swap.
+A virtual machine takes its own memory on top (`ubuntu-sandbox`: 8 GB).
 
 1. **Pre-flight check.** Before loading a model, the app checks free RAM and refuses to start
    if loading would leave less than `RESERVE_GB` (6 GB) for everything else. It fails with a
    clear message instead of swapping.
 2. **One run at a time.** Runs are queued.
 3. **Container limits.** The app is capped at 1 GB of RAM and 2 CPUs, the sandbox at 5 GB and 4 CPUs. Both run at low CPU priority with no Linux capabilities.
-4. **Ollama limits** (`host/50-rebench.conf`, applied with `./host/setup-host.sh`, which needs sudo once):
-   - a 32 GB memory ceiling;
+4. **Ollama limits** (`host/50-rebench.conf`, put in place with `./host/setup-host.sh`, which asks for the sudo password):
+   - 30 GB of memory, with a hard stop at 32 GB;
    - a CPU cap of 12 of 16 threads, at the lowest scheduling weight;
    - a low disk-I/O weight;
    - a raised OOM score, so if memory ever runs out the kernel kills Ollama and not your services;
    - one loaded model at a time.
+
+   To change a limit, edit that file and run the script again. Limits apply at once, without restarting Ollama. Don't use
+   `systemctl set-property`: it writes files of its own, and they lose against this one the next time systemd reads its files,
+   which every system update makes it do. `./host/setup-host.sh --check` shows whether the file, systemd and the kernel agree.
 
 ## Alerts
 
@@ -174,7 +179,7 @@ On the server:
 ```bash
 cd ~/rebench
 docker compose up -d --build
-./host/setup-host.sh      # once, needs sudo
+./host/setup-host.sh      # Ollama's limits; asks for the sudo password if something has to change
 ```
 
 ## Benchmark
