@@ -357,9 +357,11 @@ async function renderProject(pid, runId, tab) {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.ctrlKey || e.metaKey || mouse.matches)) { e.preventDefault(); if (!go.disabled) send(); }
     } });
     const go = el("button", { type: "button", class: "btn main small", onclick: () => send() }), sugs = el("div", { class: "sugs" });
-    const fit = () => { q.style.height = "auto"; q.style.overflowY = q.scrollHeight > 200 ? "auto" : "hidden"; q.style.height = q.scrollHeight ? Math.min(q.scrollHeight, 200) + "px" : ""; go.disabled = !q.value.trim(); };
+    const fit = () => { q.style.height = "auto"; q.style.overflowY = q.scrollHeight > 200 ? "auto" : "hidden"; q.style.height = q.scrollHeight ? Math.min(q.scrollHeight, 200) + "px" : ""; mark(); };
+    const mark = () => { const empty = !q.value.trim(); go.disabled = false; go.classList.toggle("notyet", empty); go.setAttribute("aria-disabled", String(empty)); };
     async function send() {
       const text = q.value.trim();
+      if (!text) return q.focus();       // grey while the box is empty, but a tap leads there
       let w = working();
       go.disabled = true;
       try {
@@ -387,7 +389,7 @@ async function renderProject(pid, runId, tab) {
         fill(sugs, busy ? [when("Tell it now", true), when("Ask it after this", false)] : list.map(([t, full]) => el("button", { type: "button", class: "pill", text: t, onclick: () => ask.put(full) })));
         q.placeholder = busy && tell ? "Tell it something" : app ? (p.runs.length || (p.versions || []).length ? "What should change?" : "Describe the app") : p.runs.length ? "Ask a follow-up" : "Ask a question";
         q.setAttribute("aria-label", q.placeholder);
-        go.textContent = busy ? (tell ? "Tell it" : "Queue") : app ? "Build" : "Ask"; go.disabled = !q.value.trim();
+        go.textContent = busy ? (tell ? "Tell it" : "Queue") : app ? "Build" : "Ask"; mark();
       } };
   })();
 

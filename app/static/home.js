@@ -29,7 +29,7 @@ function startBox(setTitle) {
     draw();
   } });
   const apart = seg("apart", "Take apart"), build = seg("build", "Build an app");
-  const q = el("textarea", { class: "q", rows: 2, value: draft.text, oninput: () => { draft.text = q.value; draw(); }, onkeydown: (e) => {
+  const q = el("textarea", { class: "q", rows: 2, value: draft.text, oninput: () => { draft.text = q.value; if (!working) say(""); draw(); }, onkeydown: (e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;        // Enter starts on a computer; on a phone it makes a new line
     if (e.ctrlKey || e.metaKey || mouse.matches) { e.preventDefault(); if (!go.disabled) start(); }
   } });
@@ -106,7 +106,7 @@ function startBox(setTitle) {
     q.placeholder = b ? (draft.rebuild ? "Add the app you have, then say what your own version should do. It studies the original first."
       : draft.source ? "Add your code (one zip, or the files), then say what should change." : APP_HINTS[draft.platform]) : `${mouse.matches ? "Drop a file here" : "Add a file"}, or say what you want to know`;
     q.setAttribute("aria-label", b ? "Describe the app" : "Your question");
-    q.style.height = "auto"; const most = phone.matches ? 220 : 300; q.style.overflowY = q.scrollHeight > most ? "auto" : "hidden"; q.style.height = Math.min(q.scrollHeight, most) + "px";
+    q.style.height = "auto"; const most = phone.matches ? 220 : 300; q.style.overflowY = q.scrollHeight > most ? "auto" : "hidden"; q.style.height = Math.min(q.scrollHeight + 2, most) + "px";      // + 2: its frame
     const own = ownName();
     name.placeholder = `Name (or it names itself${own ? ": " + own : ""})`;
     picks.hidden = !nf && !nd && !draft.vm;
@@ -121,11 +121,17 @@ function startBox(setTitle) {
     optB.replaceChild(ic(draft.lock ? "lock" : "sliders"), optB.firstChild);
     go.textContent = b ? "Build it" : text || !(nf || nd || draft.name.trim()) ? "Start" : "Create project";
     fileB.classList.toggle("word", !nf && !nd && !set && go.textContent !== "Create project");      // on a phone: while there is room for it
-    go.disabled = working || (b ? !text : !(text || nf || nd || draft.name.trim()));
+    go.disabled = working; go.classList.toggle("notyet", !ready()); go.setAttribute("aria-disabled", String(!ready()));
   }
+  /* Is there enough to start with? If not, the button stays grey, but it still says what is missing. */
+  const ready = () => !!draft.text.trim() || (draft.mode !== "build" && !!(draft.files.length || draft.devs.size || draft.name.trim()));
 
   async function start() {
     const b = draft.mode === "build", text = draft.text.trim();
+    if (!ready()) {
+      say(b ? "Write in the box above what you want to build." : "Write in the box above what you want to know, or add a file.", true);
+      return q.focus();
+    }
     if (b && (draft.rebuild || draft.source) && !draft.files.length) return say(draft.source ? "Add your code first: one zip, or the files." : "Add the app you want your own version of first.", true);
     working = true; draw(); say(draft.files.length ? "" : "Starting…");
     [hwPop, optPop].forEach((p) => p.set(false));

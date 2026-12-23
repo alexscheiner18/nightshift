@@ -37,7 +37,7 @@ input[type=checkbox]{accent-color:var(--copper);width:18px;height:18px;flex:none
 .btn[disabled]{opacity:.55;cursor:default}
 .btn.main{background:var(--copper);border-color:var(--copper);color:var(--ink)}
 @media (hover:hover){.btn.main:hover{filter:brightness(1.07)}}
-.btn.main[disabled]{background:var(--raised);border-color:var(--line);color:var(--soft);filter:none;opacity:1}
+.btn.main[disabled],.btn.main.notyet{background:var(--raised);border-color:var(--line);color:var(--soft);filter:none;opacity:1}
 .btn.ok{background:var(--wait);border-color:var(--wait);color:#231d05}
 @media (hover:hover){.btn.ok:hover{filter:brightness(1.07)}}
 .btn.quiet{border-color:transparent;font-weight:500;color:var(--soft);padding:0 10px}
@@ -163,9 +163,9 @@ label.setrow{cursor:pointer}
 .seg{display:inline-flex;align-self:flex-start;padding:3px;border-radius:11px;background:var(--ground);border:1px solid var(--line)}
 .segb{height:36px;padding:0 15px;border-radius:8px;color:var(--soft);font-weight:550;white-space:nowrap}
 .segb.on{background:var(--raised);color:var(--text)}
-.q{display:block;width:100%;flex:1 0 auto;min-height:92px;resize:none;border:0;background:none;padding:16px 6px 8px;font-size:19px;line-height:1.45;outline:none!important}
-.start:has(.q:focus-visible){border-color:var(--edge)}
-.startmsg{padding:0 6px 12px;color:var(--soft)}.startmsg.bad{color:var(--bad)}
+.q{display:block;width:100%;flex:1 0 auto;min-height:92px;resize:none;margin:12px 0;border:1px solid var(--edge);border-radius:10px;background:var(--ground);padding:13px 14px;font-size:19px;line-height:1.45;outline:none!important}
+.q:focus{border-color:var(--copper)}
+.startmsg{padding:0 2px 12px;color:var(--soft)}.startmsg.bad{color:var(--bad)}
 .starters{display:flex;flex-wrap:wrap;gap:8px;padding:0 4px 14px}
 .pill{display:inline-flex;align-items:center;gap:7px;min-height:34px;padding:4px 13px;border-radius:17px;border:1px solid var(--line);color:var(--soft);font-size:15px;font-weight:500;max-width:100%}
 @media (hover:hover){.pill:hover{border-color:var(--edge);color:var(--text)}}
@@ -620,7 +620,7 @@ dialog::backdrop{background:#050706b8}
 .det>summary,.earlier>summary,.more>summary{min-height:44px;margin-top:2px}
 .start{padding:12px}
 .seg{align-self:stretch}.segb{flex:1;text-align:center;height:40px;padding:0 6px}
-.q{min-height:78px;font-size:18px;padding:13px 4px 4px}
+.q{min-height:84px;font-size:18px;margin:10px 0;padding:11px 13px}
 .starters{flex-wrap:nowrap;overflow:auto;margin:0 -12px;padding:0 12px 12px;scrollbar-width:none}
 .starters .pill{white-space:nowrap;flex:none}
 .starters.picks{flex-wrap:wrap;overflow:visible}
