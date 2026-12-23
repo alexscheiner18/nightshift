@@ -17,6 +17,7 @@ import tarfile
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path[:0] = ["/app", "/venv/lib/python3.14/site-packages"]
@@ -1468,6 +1469,18 @@ def test_pages():
     agent.host_status = old
 
 
+def test_memory():
+    """While a machine is on, the app asks the helper every 3 seconds. That must not fill its memory (it once took 1 GB in two hours)."""
+    def now():
+        return int(re.search(r"VmRSS:\s+(\d+)", Path("/proc/self/status").read_text())[1]) // 1024
+    fresh(on=True)
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda _: vm._names(), range(60)))      # what is loaded only once
+        before = now()
+        list(pool.map(lambda _: vm._names(), range(600)))
+    check("600 questions to the helper leave the memory as it was", now() - before < 60, f"{before} MB, then {now()} MB")
+
+
 def test_run():
     """A whole run, with a pretend model."""
     fresh()
@@ -1519,7 +1532,7 @@ def test_run():
 
 
 TESTS = {"settings": test_settings, "use": test_use, "answers": test_answers, "on": test_on_already, "keep": test_keep, "yours": test_yours, "trouble": test_trouble,
-         "limits": test_limits, "commands": test_commands, "copy": test_copy, "screen": test_screen, "clicks": test_clicks, "pages": test_pages, "run": test_run}
+         "limits": test_limits, "commands": test_commands, "copy": test_copy, "screen": test_screen, "clicks": test_clicks, "pages": test_pages, "memory": test_memory, "run": test_run}
 helper()
 for name, fn in TESTS.items():
     if only and name not in only:

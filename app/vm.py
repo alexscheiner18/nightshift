@@ -91,7 +91,9 @@ def set_up() -> bool:
 
 
 def _http(timeout: float) -> httpx.Client:
-    return httpx.Client(transport=httpx.HTTPTransport(uds=SOCKET), base_url="http://vm", timeout=httpx.Timeout(timeout, connect=5))
+    # verify=False: this is a socket on the same computer, there are no certificates to check. Loading them for every call (one
+    # every 3 seconds while a machine is on) filled 1 GB of memory within two hours: they are cleared away much too late.
+    return httpx.Client(transport=httpx.HTTPTransport(uds=SOCKET, verify=False), base_url="http://vm", timeout=httpx.Timeout(timeout, connect=5))
 
 
 def _checked(r) -> httpx.Response:
