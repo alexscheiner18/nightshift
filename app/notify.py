@@ -1,8 +1,9 @@
 """Alerts to the user's own devices, through a private Discord channel (a webhook).
 
 A small watcher reads the database every few seconds and sends one short message when a run finishes or
-fails, or when the model waits for a hardware approval. It never touches the agent loop, and it sends only
-the project name and what happened: no questions, answers, findings, files or device names.
+fails, when the model waits for a hardware approval, or when selfcheck.py found a problem with the server. It never
+touches the agent loop, and it sends only the project name and what happened: no questions, answers, findings, files or
+device names.
 
 The webhook link is a secret (whoever has it can post to the channel). It lives in its own volume that the
 tool sandbox does not mount, and no API call returns it."""
@@ -16,12 +17,13 @@ import httpx
 
 import agent
 import db
+import selfcheck  # noqa: F401  (makes the table _due() reads)
 
 SECRET = Path(os.environ.get("SECRETS_DIR", "/secrets")) / "discord_webhook"
 DISCORD = os.environ.get("DISCORD_URL", "https://discord.com")   # only changed for tests
 UA = {"User-Agent": "RE-Bench (self-hosted, 1.0)"}
 LINK_RE = re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com(/api/(?:v\d+/)?webhooks/\d+/[\w-]+)/?")
-KINDS = ("done", "failed", "approval")
+KINDS = ("done", "failed", "approval", "server")
 EVERY = 3               # seconds between looks at the database
 GIVE_UP = 15 * 60       # keep trying this long when Discord or the internet is down
 APPROVAL_TIMEOUT = 30 * 60
@@ -132,6 +134,11 @@ def _open(pid: int, rid: int) -> str:
     return f"\n<{base}/#/p/{pid}/r/{rid}>" if base else ""
 
 
+def _setup() -> str:
+    base = _get("link")
+    return f"\n<{base}/#/setup>" if base else ""
+
+
 def _took(s: float) -> str:
     m = round(s / 60)
     return "under a minute" if m < 1 else f"{m} min" if m < 60 else f"{m // 60} h {m % 60} min"
@@ -146,7 +153,7 @@ async def test():
 # ---------------------------------------------------------------- the watcher
 
 def _due() -> list[tuple[str, int, str, float]]:
-    """(kind, id, message, when it happened) for everything not handled yet, approvals first."""
+    """(kind, id, message, when it happened) for everything not handled yet, approvals first, then problems with the server."""
     since, now, out = float(_get("since", "0") or 0), time.time(), []
 
     def skip(kind, ref, why):
@@ -162,6 +169,12 @@ def _due() -> list[tuple[str, int, str, float]]:
             continue
         out.append(("approval", a["id"], f"✋ {_name(a['name'])} needs your OK to use {'an MCP tool' if a['risk'] == 'mcp' else 'your virtual machine' if a['risk'] == 'vm' else 'hardware'}. {left} min left."
                     + _open(a["project_id"], a["run_id"]), a["created"]))
+    for t in db.q("SELECT t.id, t.title, t.text, t.help, t.began FROM troubles t WHERE t.ended IS NULL AND t.began>? AND NOT EXISTS "
+                  "(SELECT 1 FROM notify_log n WHERE n.kind='server' AND n.ref=t.id) ORDER BY t.id", since):
+        if _get("server", "1") != "1":
+            skip("server", t["id"], "skipped")
+            continue
+        out.append(("server", t["id"], f"⚠️ **{t['title']}.** {t['text']}\nWhat helps: {t['help']}" + _setup(), t["began"]))
     for r in db.q("SELECT r.id, r.project_id, r.status, r.started, r.finished, p.name, p.rebuild FROM runs r "
                   "JOIN projects p ON p.id=r.project_id WHERE r.status IN ('done','failed') AND r.finished>? AND NOT "
                   "EXISTS (SELECT 1 FROM notify_log n WHERE n.kind='run' AND n.ref=r.id) ORDER BY r.id", since):

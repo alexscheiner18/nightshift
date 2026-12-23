@@ -22,6 +22,7 @@ import mcp_client
 import memory
 import notify
 import pages
+import selfcheck
 import story
 import vm
 import web
@@ -45,7 +46,7 @@ async def lifespan(app):
           "WHERE status IN ('queued','running')", time.time())
     await asyncio.to_thread(addons.startup)
     await asyncio.to_thread(memory.backfill)  # index earlier runs for recall, once
-    tasks = [asyncio.create_task(f()) for f in (agent.worker, notify.watch, empty_trash, vm.watch)]
+    tasks = [asyncio.create_task(f()) for f in (agent.worker, notify.watch, empty_trash, vm.watch, selfcheck.watch)]
     yield
     for t in tasks:
         t.cancel()
@@ -72,7 +73,14 @@ async def host():
                            "FROM approvals a JOIN runs r ON r.id=a.run_id JOIN projects p ON p.id=a.project_id "
                            "WHERE a.status='pending' AND r.status='running' ORDER BY a.id")
     st["vm"] = vm.in_use()
+    st["troubles"] = selfcheck.troubles()    # what is wrong with RE Bench itself or its server, shown on every page
     return st
+
+
+@app.get("/api/server")
+def server_checks():
+    """What RE Bench found when it last looked after itself and its server."""
+    return selfcheck.state()
 
 
 @app.get("/api/home")
@@ -1122,6 +1130,7 @@ class AlertSettings(BaseModel):
     done: bool | None = None
     failed: bool | None = None
     approval: bool | None = None
+    server: bool | None = None
     hide_names: bool | None = None
 
 

@@ -1,4 +1,4 @@
-// Setup: alerts, the tools it works with, tools you added, and servers that bring more.
+// Setup: alerts, how the server is doing, the tools it works with, tools you added, and servers that bring more.
 "use strict";
 
 // What each built-in tool does, in one line. A tool that is missing here still shows up, with the server's words.
@@ -39,8 +39,8 @@ function alertsCard(s) {
     }, { cls: "small" });
     fill(card, cardHead("bell", "Alerts", el("span", { class: "tag" }, dot(s.problem ? "bad" : on ? "" : "none"), s.problem ? "Not working" : on ? "Discord connected" : "Off")),
       s.problem && el("p", { class: "bad inset", text: s.problem }),
-      on ? [flip("approval", "It needs your OK", "You have 30 minutes to answer, so keep this one on."), flip("done", "A run finishes"), flip("failed", "A run fails"), flip("hide_names", "Hide project names", "Messages just say “A project”.")]
-        : el("p", { class: "soft inset", text: "Get a Discord message on your phone and PC when a run finishes or needs you. It only says which project and what happened, never your questions, answers or files." }),
+      on ? [flip("approval", "It needs your OK", "You have 30 minutes to answer, so keep this one on."), flip("done", "A run finishes"), flip("failed", "A run fails"), flip("server", "The server has a problem", "Its memory or disk is nearly full, or Ollama’s limits changed."), flip("hide_names", "Hide project names", "Messages just say “A project”.")]
+        : el("p", { class: "soft inset", text: "Get a Discord message on your phone and PC when a run finishes or needs you, or when the server has a problem. It only says which project and what happened, never your questions, answers or files." }),
       el("div", { class: "setrow wrap" }, on ? [test, btn("Change the link", linkDialog, { cls: "small quiet" })] : btn("Connect Discord", linkDialog, { cls: "small main" }), el("span", { class: "grow" }), on && s.last_sent && el("span", { class: "soft small", text: "Last one " + ago(s.last_sent) })));
   }
   function linkDialog() {
@@ -62,6 +62,21 @@ function alertsCard(s) {
   }
   draw();
   return card;
+}
+
+// ------------------------------------------------------------------ the server: what RE Bench finds when it looks after itself
+function serverCard(s) {
+  const list = el("div"), tag = el("span", { class: "tag" });
+  function draw() {
+    const bad = s.checks.filter((c) => c.state === "bad").length;
+    fill(tag, dot(bad ? "bad" : ""), bad ? plural(bad, "problem") : "All fine");
+    fill(list, s.checks.map((c) => el("div", { class: "setrow checkrow" }, dot(c.state === "bad" ? "bad" : c.state === "ok" ? "" : "none"),
+      el("span", { class: "grow" }, el("b", { text: c.name }), el("small", { class: c.state === "bad" ? "bad" : "", text: c.text }), c.help && el("small", {}, "What helps: ", inline(c.help))))));
+  }
+  const timer = setInterval(async () => { try { s = await api("GET", "/api/server"); draw(); } catch {} }, 20000);
+  cleanup.push(() => clearInterval(timer));
+  draw();
+  return el("section", { class: "card block" }, cardHead("chip", "The server", tag), list);
 }
 
 // ------------------------------------------------------------------ tools
@@ -213,10 +228,11 @@ function serversCard() {
 }
 
 async function renderSetup() {
-  const seq = routeSeq, [alerts, tools] = await Promise.all([api("GET", "/api/alerts"), api("GET", "/api/tools")]);
+  const seq = routeSeq, [alerts, tools, server] = await Promise.all([api("GET", "/api/alerts"), api("GET", "/api/tools"), api("GET", "/api/server")]);
   if (left(seq)) return;
-  const sub = el("p", { class: "soft psub" });
-  show(el("div", { class: "page mid" }, el("h1", { class: "ptitle", text: "Setup" }), sub, alertsCard(alerts), toolsCard(tools, sub), serversCard()));
+  const sub = el("p", { class: "soft psub" }), top = [alertsCard(alerts), serverCard(server)];
+  if (server.checks.some((c) => c.state === "bad")) top.reverse();      // a problem comes first
+  show(el("div", { class: "page mid" }, el("h1", { class: "ptitle", text: "Setup" }), sub, top, toolsCard(tools, sub), serversCard()));
 }
 
 poll(); route();

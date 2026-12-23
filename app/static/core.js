@@ -364,13 +364,18 @@ function drawStatus() {
     h.sandbox ? el("span", { class: "gb", text: `${Math.floor(h.mem_available / 1e9)} GB free` }) : el("span", { class: "gb bad", text: "Sandbox is down" }));
 }
 
+/* The strip under the bar: a run that waits for the user comes first (Home shows it itself), then a problem with the server. */
 function drawNeeds() {
-  const n = $("#needs"), a = bench && bench.approvals.find((x) => x.project_id !== here.pid);
-  n.hidden = !a || here.page === "home";
-  if (!n.hidden) {
+  const n = $("#needs"), a = here.page !== "home" && bench && bench.approvals.find((x) => x.project_id !== here.pid);
+  const t = here.page !== "setup" && bench && (bench.troubles || [])[0];
+  n.hidden = !a && !t;
+  if (a) {
     n.href = `#/p/${a.project_id}/r/${a.run_id}`;
     fill(n, ic("gap"), el("span", { class: "grow" }, el("b", { text: a.project }), " needs your OK"),
       el("span", { class: "soft", text: minutesLeft(a.created + 1800) }), el("b", { class: "go", text: "Look" }));
+  } else if (t) {
+    n.href = "#/setup";
+    fill(n, ic("gap"), el("span", { class: "grow" }, el("b", { text: t.title })), el("b", { class: "go", text: "Look" }));
   }
   const badge = !!(bench && bench.approvals.length) && here.page !== "home";
   document.querySelectorAll("[data-page=home] .badge").forEach((b) => { b.hidden = !badge; });
@@ -413,6 +418,7 @@ function drawHostPop() {
     !h.loaded.length && !run && el("p", { class: "fine", text: "The model loads when a run starts, and makes room again when it has nothing to do." }),
     run && run.ctx_used ? el("p", { class: "fine", text: `This run has read and written ${kctx(run.ctx_used)} of the ${kctx(run.num_ctx)} it can keep in mind` + (run.tps ? `, at ${Math.round(run.tps)} tokens a second.` : ".") }) : null,
     el("p", { class: "fine" }, h.sandbox ? "The sandbox is up. " : el("b", { class: "bad", text: "The sandbox is down, so tools can’t run. " }), around),
+    (h.troubles || []).map((t) => el("p", { class: "fine bad" }, t.title + ". ", el("a", { class: "link", href: "#/setup", text: "What helps" }))),
     (h.vm || []).map((u) => el("p", { class: "fine" + (u.state === "stuck" ? " bad" : "") }, el("a", { class: "link", href: "#/hardware", text: u.vm }), `: ${vmUse(u)}`)),
     run && el("a", { class: "btn small", href: `#/p/${run.project_id}/r/${run.run_id}`, text: "Open it" }));
 }

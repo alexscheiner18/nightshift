@@ -165,11 +165,15 @@ A virtual machine takes its own memory on top (`ubuntu-sandbox`: 8 GB).
    To change a limit, edit that file and run the script again. Limits apply at once, without restarting Ollama. Don't use
    `systemctl set-property`: it writes files of its own, and they lose against this one the next time systemd reads its files,
    which every system update makes it do. `./host/setup-host.sh --check` shows whether the file, systemd and the kernel agree.
+5. **It watches itself.** Every 20 seconds the app looks at its own memory, Ollama's limits, the server's memory and the disk
+   (`app/selfcheck.py`). What stays wrong for 40 seconds shows up on every page and under Setup > The server, and goes to Discord
+   once. A full swap alone doesn't count: idle programs are parked there. For this the app may read two folders of the server
+   (see `docker-compose.yml`), and change nothing in them.
 
 ## Alerts
 
-Setup > Alerts sends a Discord message (private channel webhook) when a run is done or failed, or when the model
-waits for your OK (hardware, a virtual machine or an MCP tool). Only the project name and what happened are sent. The webhook link is kept in the
+Setup > Alerts sends a Discord message (private channel webhook) when a run is done or failed, when the model
+waits for your OK (hardware, a virtual machine or an MCP tool), or when the server has a problem. Only the project name and what happened are sent. The webhook link is kept in the
 `rebench-secrets` volume, which the sandbox does not mount. Code: `app/notify.py`.
 
 ## Deploy / update
@@ -213,6 +217,7 @@ app/tools_impl.py  tool implementations (run only in the sandbox)
 app/web.py         web search and page reading
 app/memory.py      notes kept from run to run, and the search over earlier work
 app/notify.py      Discord alerts
+app/selfcheck.py   looks after RE Bench itself and its server: memory, limits, disk
 app/story.py       a run in plain words: steps, story, headline, proof lines
 app/pages.py       what each page shows, put together from the database
 app/db.py          SQLite schema
