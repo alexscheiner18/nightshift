@@ -10,6 +10,7 @@ bench/results/<timestamp>-<model>.json and a table is printed. Stdlib only."""
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -156,6 +157,7 @@ def run_case(base, case, model, ctx, gpu, timeout, image="rebench:latest"):
     proj = call(base, "GET", f"/api/projects/{pid}")
     findings = [f for f in proj["findings"] if f["run_id"] == rid]
     text = (r.get("answer") or "") + "\n" + "\n".join(f["title"] + "\n" + f["detail"] for f in findings)
+    text += "\n" + re.sub(r"(?<=\d)[, \u00a0\u202f](?=\d{3}(?!\d))", "", text)       # "57,600" is 57600 too
     missing = [e for e in case.get("expect", []) if e not in text]
     graded = grade_html(base, pid, case["grade_html"], image) if case.get("grade_html") else None
     if graded is not None and not graded.get("pass"):

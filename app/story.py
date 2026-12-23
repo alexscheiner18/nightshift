@@ -185,9 +185,13 @@ PLACES = ("click", "double", "triple", "right", "middle", "move", "drag", "scrol
 def _each(given) -> list:
     """The actions in what the model gave: a list of them, a single one, or either as JSON text."""
     if isinstance(given, str):
-        try:
-            given = json.loads(given)
-        except ValueError:
+        for end in ("", "]", "}", "}]"):        # now and then it forgets to close them
+            try:
+                given = json.loads(given + end)
+                break
+            except ValueError:
+                continue
+        else:
             return [given]
     return [x for y in given for x in _each(y)] if isinstance(given, list) else [given]
 
@@ -485,7 +489,7 @@ def build(steps: list[dict], status: str, approvals: dict[int, dict] | None = No
     """steps: rows from db.steps_after. -> {"steps": [...], "rows": [...], "call": tool call in progress or None}
 
     A row ends at each finding ("found"), and at each run of failures ("stuck"). "first" marks a finding the model
-    later replaced. Steps left over at the end form a plain "steps" row, or the "now" row while the run works."""
+    later replaced, "said" what the user wrote while it worked. Steps left over at the end form a plain "steps" row, or the "now" row while the run works."""
     approvals, replaced = approvals or {}, replaced or set()
     live = status in ("queued", "running")
     out, rows, open_, call, asked = [], [], [], None, None
@@ -561,6 +565,10 @@ def build(steps: list[dict], status: str, approvals: dict[int, dict] | None = No
                     close("stuck", words, s["created"])
             else:
                 open_.append(step)
+        elif k == "said":                      # the user wrote something while it worked
+            if open_:
+                close("steps", open_[-1]["say"], open_[-1]["at"])
+            rows.append({"kind": "said", "title": cut(s["content"], 1000), "steps": [], "secs": None, "read": bool(s["meta"])})
         elif k == "answer":
             if open_:
                 close("steps", open_[-1]["say"], open_[-1]["at"])

@@ -197,6 +197,7 @@ class Helper(http.server.BaseHTTPRequestHandler):
                 return self.answer({"id": self.start(b, body)})
             if op == "act":
                 b.log.append(json.dumps(body["actions"]))
+                b.told = body.get("size")
                 b.dark = b.dark == "for good" and b.dark
                 for a in body["actions"]:
                     b.does(*next(iter(a.items())))
@@ -940,6 +941,54 @@ def test_trouble():
     check("a model that needs the memory gets it", vm.give_memory_back() == 1 and not box.on and last_use()["state"] == "done" and vm.give_memory_back() == 0, last_use())
 
 
+def test_limits():
+    """How long a command may take, and what it is told when its time was up."""
+    fresh()
+    pid = project()
+    vm.save_settings(pid, "box", ask=False)
+    rid = run(pid)
+    ok, t = use(pid, rid, "vm_run", command="echo OK; timeout 1 sleep 5; echo EXIT=$?")
+    check("its own timeout was up: said in words, 124 alone was read as a success once", ok and re.search(r"(?m)^exit code: 0 \(.* s\)\. The 124 comes from timeout: it stopped a program that was still running after 1 s\.$", t), t)
+    ok, t = use(pid, rid, "vm_run", command="timeout 1 sleep 5")
+    check("... also when that is all there was", ok and t.startswith("exit code: 124 (") and "still running after 1 s" in t, t)
+    ok, t = use(pid, rid, "vm_run", command="timeout 1 sleep 5; echo $?")
+    check("... and when only the number is printed", ok and "it stopped a program that was still running after 1 s" in t, t)
+    ok, t = use(pid, rid, "vm_run", command="timeout 9 echo status 124")
+    check("... not when it was done in time", ok and "timeout" not in t, t)
+    for command, want in [
+        ("cd /srv/rebench && timeout 280 python3 -u test_logic.py; echo \"EXIT=$?\"", (["test_logic.py"], False, 280)),
+        ("cat > test_a.py <<'EOF'\nimport os\nos.system('pip install x; sleep 5')\nEOF\npython3 -m py_compile test_a.py && python3 test_a.py 2>&1 | tail -5", (["test_a.py"], False, 0)),
+        ("timeout 90 python3 -u - <<'EOF'\nprint('timeout 300 ./test')\nEOF\necho EXIT=$?", ([""], False, 90)),
+        ("python3 -m pytest -q", (["pytest"], False, 0)), ("bash -c 'python3 test_a.py'", ([""], False, 0)), ("python3 -m http.server", ([], False, 0)),
+        ("for i in 1 2; do LANG=C timeout -k 5 2m ./check.sh; done", (["check.sh"], False, 120)),
+        ("pip install x && python3 test_a.py", (["test_a.py"], True, 0)), ("python3 -m pip install x", ([], True, 0)), ("sudo -n apt-get install -y gcc", ([], True, 0)),
+        ("nohup python3 test_a.py >log 2>&1 & sleep 90; tail log", (["test_a.py"], True, 0)), ("./install.sh", (["install.sh"], True, 0)),
+        ("ls -la; cat /etc/os-release | head -3; /usr/bin/fc-list", ([], False, 0)), ("", ([], False, 0)), ("python3 'my test.py", ([""], False, 0)),
+    ]:
+        check(f"what it runs: {command[:50]!r}", vm._scripts(command) == want, vm._scripts(command))
+    tool = lambda r: {s["function"]["name"]: s["function"]["description"] for s in tools.schemas(r)}
+    other = tool(run(project(vm_name=None)))
+    check("the tools that could be either say where they work, only next to a machine", all(tool(rid)[n].startswith("Works in the sandbox, not in the virtual machine") for n in ("python", "run", "app_test"))
+          and not any("virtual machine" in d for d in other.values()) and "vm_run" not in other, other["python"][:200])
+    was, vm.PATIENCE = vm.PATIENCE, 1
+    vm.HUNG.clear()
+    test = "cat > test_x.sh <<'E'\necho begun; sleep 30\nE\nbash test_x.sh"
+    t0, (ok, t) = time.time(), use(pid, rid, "vm_run", command=test, timeout=20)
+    check("a test that hangs is stopped much sooner, and why", ok and "stopped after 1 s" in t and "It got 1 s instead of 20" in t and "nohup" in t and "begun" in t and time.time() - t0 < 8, t)
+    ok, t = use(pid, rid, "vm_run", command="sleep 2; " + test.replace("sleep 30", "true"), timeout=20)
+    check("... not when something in it takes its time", ok and "exit code: 0" in t, t)
+    slow = "bash - <<'E'\nsleep 2; echo came through\nE"
+    ok, t = use(pid, rid, "vm_run", command=slow, timeout=20)
+    check("another script gets the time it asks for", ok and "came through" in t, t)
+    use(pid, rid, "vm_run", command=slow, timeout=1)
+    ok, t = use(pid, rid, "vm_run", command=slow, timeout=20)
+    check("... until two have hung", ok and "It got 1 s instead of 20" in t, t)
+    vm.run_starts(rid, pid)
+    ok, t = use(pid, rid, "vm_run", command=slow, timeout=20)
+    check("... and in the next run again", ok and "came through" in t, t)
+    vm.PATIENCE = was
+
+
 def test_commands():
     fresh()
     pid = project()
@@ -948,7 +997,7 @@ def test_commands():
     ok, t = use(pid, rid, "vm_run", command="true")
     check("no output is said", ok and t.endswith("(no output)") and "exit code: 0" in t, t)
     ok, t = use(pid, rid, "vm_run", command="echo begun; sleep 9", timeout=1)
-    check("too long: says how to go on", ok and "stopped after 1 s" in t and "nohup" in t and "begun" in t, t)
+    check("too long: says how to go on", ok and "stopped after 1 s" in t and "Give a longer timeout" in t and "nohup" in t and "begun" in t, t)
     ok, t = use(pid, rid, "vm_run", command="for i in $(seq 4000); do echo line $i; done")
     check("a long output: beginning and end are shown", "line 4000" in tools.shown("vm_run", t, 7) and "line 1\n" in tools.shown("vm_run", t, 7) and len(tools.shown("vm_run", t, 7)) < 9300, len(t))
     threading.Timer(0.7, box.turn, [False]).start()
@@ -1154,6 +1203,7 @@ def test_screen():
     ok, t = use(pid, rid, "vm_screen", actions=[{"action": "click", "x": 100, "y": 50}, {"action": "left_click", "coordinate": [10, 20]}, {"scroll": [800, 450, 3]}, {"scroll": [1, 1]}, {"action": "type", "text": "a"},
                                                  {"type": "click", "x": 5, "y": 5}, {"action": "wait"}, {"double_click": {"x": 1, "y": 2}}], wait=0)
     did = sent()
+    check("the helper is told how large the screen is, so it needs no picture of its own to find out", box.told == [2560, 1440], box.told)
     check("a large screen is shown smaller, and clicks still land", "1600 x 900" in t and did == [{"click": [160, 80]}, {"click": [16, 32]}, {"scroll": [1280, 720, 3]}, {"scroll": [2, 2, 5]}, {"type": "a"}, {"click": [8, 8]}, {"wait": 1.0}, {"double": [2, 3]}], (t, did))
     ok, t = use(pid, rid, "vm_screen", actions=[{"drag": [100, 100, 200, 300]}, {"drag": [[1, 2], [3, 4]]}, {"drag": {"to": [30, 40], "from": [10, 20]}}, {"action": "left_click_drag", "coordinate": [30, 40], "start_coordinate": [10, 20]},
                                                  {"action": "drag", "x1": 10, "y1": 20, "x2": 30, "y2": 40}, {"middle_click": [5, 5]}, {"hover": [10, 10]}, {"action": "mouse_move", "coordinate": [100, 50]}, {"drag": [100, 100, 800, 450]}], wait=0)
@@ -1171,7 +1221,7 @@ def test_screen():
     did = sent()
     check("several things in one action are done one after the other", ok and did == [{"click": [8, 8]}, {"wait": 0.1}, {"wait": 0.1}, {"double": [8, 8]}, {"click": [8, 8], "hold": "shift"}, {"type": "north"}, {"key": "Return"},
           {"key": "Tab"}, {"type": "move"}, {"wait": 1.0}, {"click": [8, 8]}, {"wait": 0.1}, {"type": "wait"}, {"key": "ctrl+s"}, {"wait": 0.1}], (t, did))
-    for text in ('{"key": "ctrl+s"}', '[{"key": "ctrl+s"}]'):
+    for text in ('{"key": "ctrl+s"}', '[{"key": "ctrl+s"}]', '[{"key": "ctrl+s"}', '[{"key": "ctrl+s"', '{"key": "ctrl+s"'):       # the last three as the model wrote them: not closed
         ok, t = use(pid, rid, "vm_screen", actions=text, wait=0)
         did = sent()
         check("actions given as text are understood", ok and did == [{"key": "ctrl+s"}], (t, did))
@@ -1448,6 +1498,9 @@ def test_run():
     r = db.one("SELECT * FROM runs WHERE id=?", rid)
     check("a run that uses the machine", r["status"] == "done" and len(user.asked) == 1 and any("I am a program" in m["content"] for m in seen[-1] if m["role"] == "tool"), (r["status"], r["error"]))
     check("the model saw the screen", any(m.get("images") for m in seen[-1]))
+    go(pid, [call("vm_screen"), call("vm_run", command="ls"), call("vm_screen"), call("vm_run", command="id"), "Seen."])
+    same = [i for i in range(1, len(seen)) if seen[i][:len(seen[i - 1])] != seen[i - 1]]
+    check("earlier pictures stay: what it read once never changes, so it isn't read again", not same and sum(len(m.get("images") or []) for m in seen[-1]) == 2, (same, [m["role"] for m in seen[-1]]))
     check("it knew about the machine from the start", "Virtual machine: 'box'" in seen[0][0]["content"], seen[0][0]["content"][-600:])
     s = pages.run_story(rid)
     says = [x["say"] for x in s["steps"]]
@@ -1466,7 +1519,7 @@ def test_run():
 
 
 TESTS = {"settings": test_settings, "use": test_use, "answers": test_answers, "on": test_on_already, "keep": test_keep, "yours": test_yours, "trouble": test_trouble,
-         "commands": test_commands, "copy": test_copy, "screen": test_screen, "clicks": test_clicks, "pages": test_pages, "run": test_run}
+         "limits": test_limits, "commands": test_commands, "copy": test_copy, "screen": test_screen, "clicks": test_clicks, "pages": test_pages, "run": test_run}
 helper()
 for name, fn in TESTS.items():
     if only and name not in only:

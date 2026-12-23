@@ -332,6 +332,7 @@ pre.cmd{display:block;font-size:14.5px;max-height:190px}
 .part.now>.psum .via,.part.found>.psum .via,.story .part.last>.psum .via{border-color:var(--copper)}
 .pt{flex:1;min-width:0;font-weight:550;line-height:1.45;text-wrap:pretty;overflow-wrap:anywhere}
 .also{display:block;margin-top:3px}
+.own{font-weight:400}
 .pm{color:var(--soft);font-size:15px;white-space:nowrap;padding-top:1px;display:flex;gap:7px;align-items:flex-start}
 .pm .ic{margin-top:3px;transition:transform .15s}
 .part[open]>.psum .pm .ic{transform:rotate(90deg)}

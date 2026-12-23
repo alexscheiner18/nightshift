@@ -61,7 +61,9 @@ def run(cmd: list[str], timeout=120, cwd=None, stdin: bytes | None = None, env=N
                            env=env, preexec_fn=pre)
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode("utf-8", "replace")
-        raise ToolError(f"timed out after {timeout}s: {shlex.join(cmd)}\n{out[-4000:]}")
+        late = ToolError(f"timed out after {timeout}s: {shlex.join(cmd)}\n{out[-4000:]}")
+        late.so_far = out, (e.stderr or b"").decode("utf-8", "replace")
+        raise late
     except FileNotFoundError:
         raise ToolError(f"tool not installed: {cmd[0]}")
     out = r.stdout.decode("utf-8", "replace")
@@ -226,6 +228,18 @@ def _pe_summary(p: Path) -> str:
     return "\n".join(L)
 
 
+def _cortex_m(p: Path) -> tuple[int, int, int] | None:
+    """The firmware of an ARM Cortex-M chip starts with the first address of its stack, then where it begins, then its other handlers. Such chips
+    run Thumb code only, which is why those are odd. -> the first two, and where it is loaded as far as they tell; None for any other file"""
+    size = p.stat().st_size
+    with p.open("rb") as f:
+        stack, start, *more = [int.from_bytes(f.read(4), "little") for _ in range(4)]
+    base = start & -(1 << max(8, (size - 1).bit_length()))
+    code = lambda x: x & 1 and 8 <= x - 1 - base < size
+    known = size <= 16 << 20 and 0x10000000 <= stack < 0x40000000 and stack % 4 == 0 and code(start)
+    return (stack, start, base) if known and (start - base < 16 or all(not x or code(x) for x in more)) else None
+
+
 def _hints(ft: str, die: list[str], info: str, p: Path) -> list[str]:
     t = (ft + "\n" + "\n".join(die) + "\n" + info).lower()
     try:
@@ -236,29 +250,37 @@ def _hints(ft: str, die: list[str], info: str, p: Path) -> list[str]:
     h = []
     if "upx" in t:
         h.append("packed with UPX: extract unpacks it, then analyse the unpacked file")
-    if "packer" in t or "protector" in t or "cryptor" in t:
+    python = "pyinstaller" in t or b"MEIPASS" in head or b"PyInstaller" in head or b"pyi-runtime" in head
+    electron = "electron" in t or p.suffix.lower() == ".asar" or b"electron.asar" in head
+    bundle = python or electron        # the program is what is packed inside: what its shell was compiled with leads the wrong way
+    if ("packer" in t or "protector" in t or "cryptor" in t) and not python:
         h.append("a packer/protector was detected: static analysis sees the stub only; try extract, run with trace, or gdb to dump it after unpacking")
-    if "pyinstaller" in t or b"MEIPASS" in head or b"PyInstaller" in head or b"pyi-runtime" in head:
-        h.append("PyInstaller bundle: extract unpacks the .pyc files, decompile_managed turns them back into Python")
-    if "compiler: go" in t or "lang     go" in t or b"Go build ID" in head or b"\xff Go buildinf:" in head:
+    if python:
+        h.append("PyInstaller bundle, so a Python program, whatever compiler is named above: extract unpacks the .pyc files, decompile_managed turns them back into Python")
+    if not bundle and ("compiler: go" in t or "lang     go" in t or b"Go build ID" in head or b"\xff Go buildinf:" in head):
         h.append("Go binary: goresym first (real function names even if stripped), then decompile those addresses")
-    if "rust" in t or b"rustc" in head or b"/rustc/" in head:
+    if not bundle and ("rust" in t or b"rustc" in head or b"/rustc/" in head):
         h.append("Rust binary: function names are mangled (_ZN..17h.. or _R..); demangle them, capa for behaviour")
     if ".net" in t or "mono/.net" in t:
         h.append(".NET assembly: decompile_managed (C# source); run executes it")
     if "android" in t or "apk" in t or "dalvik" in t or p.suffix.lower() in (".apk", ".dex", ".jar", ".class"):
         h.append("Java/Android: decompile_managed (Java source)")
-    if "electron" in t or p.suffix.lower() == ".asar" or b"electron.asar" in head:
+    if electron:
         h.append("Electron app: the JavaScript lives in app.asar; extract it")
     if head[:2] == b"MZ" and ".net" not in t:
         h.append("Windows PE: imports/sections/resources are above; extract method=resources saves resources and "
                  "the overlay; decompile for the code")
     if "webassembly" in t or head[:4] == b"\0asm":
-        h.append("WebAssembly module: decompile_managed decompiles it")
+        h.append("WebAssembly module: decompile_managed decompiles it, run calls its functions")
     if ("elf" in t or "pe32" in t or "mach-o" in t) and not h:
         h.append("native executable: decompile (list functions, then main), capa for what it does, xrefs to trace who uses what")
     if ("data" == ft.strip().lower() or "unknown" in t or "firmware" in t or "u-boot" in t or "squashfs" in t) and not h:
-        h.append("raw blob/firmware: binwalk_scan and entropy, then extract")
+        if m := _cortex_m(p):
+            h.append(f"firmware of an ARM Cortex-M chip, nothing to extract: its stack starts at {m[0]:#010x} and its code at {m[1] - 1:#010x} (Thumb), so it is loaded at "
+                     f"{m[2]:#010x}, or a little above if a bootloader comes first. svd mode=accesses with the chip's name shows which registers it sets and to what; "
+                     "decompile (without function: lists them) and r2 recognize it, no processor needed")
+        else:
+            h.append("raw blob/firmware: binwalk_scan and entropy, then extract")
     if "pcap" in t or "capture file" in t:
         h.append("network capture: pcap")
     return h
@@ -337,7 +359,7 @@ def t_search(pid, a, out, work):
         raise ToolError("pattern is required")
     try:
         if mode == "hex":
-            needles = [bytes.fromhex(re.sub(r"[\s:]", "", pat))]
+            needles = [bytes.fromhex(re.sub(r"\\x|0x|[\s:,]", "", pat))]
         elif mode == "regex":
             rx = re.compile(pat.encode(), re.S)
         else:
@@ -446,6 +468,14 @@ R2_FORBIDDEN = set("!`|><$#")
 R2_BLOCKED = re.compile(r"^pf\s*\.")  # persistent format definitions
 
 
+def _from_shell(c: str) -> str:
+    """What a model adds out of habit from the shell, in r2's own words: 2>/dev/null, | grep x, | head -5, | wc -l"""
+    c = re.sub(r"\s*\d?>\s*(/dev/null|&\d)", "", c)
+    if m := re.fullmatch(r"([^|]+?)\s*\|\s*(?:grep\s+(-i\s+)?(['\"]?)([\w. -]+)\3|head(?:\s+-(?:n\s*)?(\d+))?|(wc)\s+-l)\s*", c):
+        c = m[1] + (f"~{'+' if m[2] else ''}{m[4].strip()}" if m[4] else "~?" if m[6] else f"~:..{m[5] or 10}")
+    return c
+
+
 class R2Pool:
     """One long-lived radare2 per (file, arch options), so 'aaa' runs only once."""
 
@@ -471,7 +501,7 @@ class R2Pool:
         return self.sessions[key]
 
     def cmd(self, path: Path, command: str, arch=None, bits=None, base=None, timeout=180) -> str:
-        parts = [c.strip() for c in command.split(";") if c.strip()]
+        parts = [_from_shell(c.strip()) for c in command.split(";") if c.strip() and not re.match(r"echo\b", c.strip())]    # each stands above its output anyway
         if not parts:
             raise ToolError("empty command")
         for c in parts:
@@ -485,12 +515,22 @@ class R2Pool:
                                 "'af @ addr' to define a function), p* (print/disassemble), / (search), "
                                 "ax*/axt/axf (xrefs), f* (flags), s, ?v. Writes and shell are blocked.")
 
+        def one(r, c):
+            """A listing from the middle of an instruction shows others that don't exist, without a word about it: start where that one starts"""
+            if m := re.fullmatch(r"(p[dDiI]\s+\d+)\s*(?:@\s*(0x[0-9a-fA-F]+))?\s*(~.*)?", c):
+                at = int(m[2] or r.cmd("s"), 16)
+                for b in r.cmdj(f"afbj @ {at}") or []:
+                    if b["addr"] < at < b["addr"] + b["size"]:
+                        for o in r.cmdj(f"pDj {b['size']} @ {b['addr']}") or []:
+                            start = o.get("addr", o.get("offset"))
+                            if start < at < start + o.get("size", 1):
+                                return f"[{at:#x} is in the middle of an instruction, so this starts with it, at {start:#x}]\n" + r.cmd(f"{m[1]} @ {start}{m[3] or ''}")
+            return r.cmd(c)
+
         def work():
             with self.lock:
                 r = self._open(path, arch, bits, base)
-                if len(parts) == 1:
-                    return r.cmd(parts[0])
-                return "\n".join(f"[{c}]\n{r.cmd(c)}" for c in parts)
+                return one(r, parts[0]) if len(parts) == 1 else "\n".join(f"[{c}]\n{one(r, c)}" for c in parts)
 
         fut = self.pool.submit(work)
         try:
@@ -537,6 +577,15 @@ def _parse_addr(s) -> int | None:
         return None
 
 
+def _r2_as(p: Path, a: dict) -> tuple[tuple, str]:
+    """-> arch, bits and load address for radare2, and a note where the file itself says something else than the call"""
+    arch, bits, base = a.get("arch"), a.get("bits"), a.get("base_address")
+    if (arch or "arm") == "arm" and (arch, bits) != ("arm", 16) and (m := _cortex_m(p)):
+        base = base or f"{m[2]:#010x}"
+        return ("arm", 16, base), f"[firmware of an ARM Cortex-M chip, which runs Thumb code only: read with arch=arm, bits=16, base_address={base}]\n"
+    return (arch, bits, base), ""
+
+
 def t_read_symbol(pid, a, out, work):
     """Bytes of a global variable/array by symbol name or address, sized from the symbol table."""
     p = resolve(pid, a["path"])
@@ -548,17 +597,31 @@ def t_read_symbol(pid, a, out, work):
     if g:  # a Ghidra auto-name is just an address
         want = "0x" + g.group(1)
 
+    shown, go = None, re.match(r"[&*]*(gostr_|slice[\[_]\d)", want)
+    if _parse_addr(want) is None:
+        shown = _shown_name(p, a, want)
+
     def work(r):
         syms = r.cmdj("isj") or []
         addr = _parse_addr(want)
         note = ""
+        if addr is None and shown is not None and (go or not any(want in (s.get("name"), s.get("realname")) for s in syms)):
+            addr = shown
+            note = f"({want} is a name from decompile, for 0x{shown:x})\n"
         if addr is not None:
             secs = [(s["vaddr"], s["vaddr"] + s.get("vsize", s.get("size", 0))) for s in (r.cmdj("iSj") or [])
                     if s.get("vaddr")]
             inside = lambda x: any(lo <= x < hi for lo, hi in secs)
             if secs and not inside(addr) and addr >= 0x100000 and inside(addr - 0x100000):
-                note = f"(0x{addr:x} is a Ghidra address; this PIE is loaded at 0 here, so read 0x{addr - 0x100000:x})\n"
+                note += f"(0x{addr:x} is a Ghidra address; this PIE is loaded at 0 here, so read 0x{addr - 0x100000:x})\n"
                 addr -= 0x100000
+        if addr is not None and go:         # what it is about is what the header points at
+            at = _Loaded(r)
+            head = at.read(addr, (2 if go[1] == "gostr_" else 3) * at.wide)
+            if head and (v := at.go_value(head)):
+                about, text, start, n = v
+                data = b"" if text else at.read(start, min(n, maxlen)) or b""
+                return note + f"{want} @ 0x{addr:x} ({about}): " + (text or f"\nbytes at 0x{start:x} ({len(data)} of {n}, if its elements are bytes):\n{hexrows(data, start)}")
         match = None
         if addr is not None:
             for s in syms:
@@ -582,7 +645,7 @@ def t_read_symbol(pid, a, out, work):
                     match = {"name": hits[0]["name"], "vaddr": hits[0]["offset"], "size": hits[0].get("size") or 32,
                              "type": "flag"}
         if match is None and addr is None:
-            raise ToolError(f"no symbol named '{want}' (try r2 'is' to list symbols)")
+            raise ToolError(f"no symbol named '{want}' (r2 'is' lists the symbols; for a name from decompile, xrefs shows its address)")
         if match is None:
             size = int(a["max_bytes"]) if a.get("max_bytes") else 32
             start, label = addr, f"0x{addr:x} (no symbol covers it; showing {min(size, maxlen)} bytes, set max_bytes for more)"
@@ -594,51 +657,125 @@ def t_read_symbol(pid, a, out, work):
         n = max(1, min(size, maxlen))
         hx = (r.cmd(f"p8 {n} @ {start}") or "").strip()
         data = bytes.fromhex(hx) if hx else b""
-        lines = [label, f"bytes at 0x{start:x} ({len(data)} of {size}):", hexrows(data, start)]
+        place = _Loaded(r).offset(start)
+        lines = [label, f"bytes at 0x{start:x} ({len(data)} of {size}" + (f", file offset 0x{place:x}" if place is not None else "") + "):", hexrows(data, start)]
         if data and all(32 <= b < 127 or b in (9, 10, 13) for b in data.rstrip(b"\0")) and data.rstrip(b"\0"):
             lines.append(f"as text: {data.rstrip(bytes([0])).decode('ascii', 'replace')!r}")
         if size > n:
             lines.append(f"[{size - n} more bytes; raise max_bytes]")
         return note + "\n".join(lines)
 
-    return R2.raw(p, work, a.get("arch"), a.get("bits"), a.get("base_address"))
+    how, said = _r2_as(p, a)
+    return said + R2.raw(p, work, *how)
 
 
 def t_r2(pid, a, out, work):
-    return R2.cmd(resolve(pid, a["path"]), str(a.get("command", "")), a.get("arch"),
-                  a.get("bits"), a.get("base_address")) or "(no output)"
+    p = resolve(pid, a["path"])
+    how, said = _r2_as(p, a)
+    return said + (R2.cmd(p, str(a.get("command", "")), *how) or "(no output)")
 
 # ---------------------------------------------------------------- Ghidra decompiler
 
-DATA_LINE = re.compile(r"^//   (\S+) @ 0x([0-9a-fA-F]+) \((\d+) bytes; [^)]*\): ([0-9a-f ]+?)  \|.*$")
+DATA_LINE = re.compile(r"^//   (\S+) @ 0x([0-9a-fA-F]+) \((\d+) bytes; ([^)]*)\): ([0-9a-f ]+?)  (\|.*)$")
+
+
+def _in_c(name: str) -> str:
+    """A name the way Ghidra writes it in C: slice[3]_006a0e00 is slice_3__006a0e00 there"""
+    return re.sub(r"\W", "_", name)
+
+
+class _Loaded:
+    """The bytes of a program at the addresses it is loaded to (as r2 knows them, or Ghidra with its base), and where they lie in the file"""
+
+    def __init__(self, r, ghidra_base=0):
+        info = (r.cmdj("ij") or {}).get("bin", {})
+        self.r, self.delta = r, ghidra_base - int(info.get("baddr") or 0) if ghidra_base else 0
+        self.wide, self.order = (8 if info.get("bits") == 64 else 4), info.get("endian") or "little"
+        self.parts = [x for x in (r.cmdj("iSSj") or r.cmdj("iSj") or []) if x.get("size") and x.get("vaddr") is not None] or [
+            {"vaddr": x["from"], "paddr": x.get("delta", 0), "size": x["to"] - x["from"] + 1} for x in r.cmdj("omj") or []]
+
+    def offset(self, at: int) -> int | None:
+        at -= self.delta
+        return next((x["paddr"] + at - x["vaddr"] for x in self.parts if x["vaddr"] <= at < x["vaddr"] + x["size"]), None)
+
+    def read(self, at: int, n: int) -> bytes | None:
+        if n <= 0 or self.offset(at) is None or self.offset(at + n - 1) is None:
+            return None
+        return bytes.fromhex((self.r.cmd(f"p8 {n} @ {at - self.delta}") or "").strip())
+
+    def word(self, b: bytes, i: int) -> int:
+        return int.from_bytes(b[i * self.wide:(i + 1) * self.wide], self.order)
+
+    def go_value(self, header: bytes) -> tuple[str, str | None, int, int] | None:
+        """Go keeps a string as pointer and length, a slice as pointer, length and capacity: -> what such a header is, the text it stands for, where, how long"""
+        def text(at, n):
+            b = self.read(at, min(n, 300)) if n else b""
+            try:
+                t = b.decode() if b is not None else None
+            except UnicodeDecodeError:
+                return None
+            return None if t is None or any(ord(c) < 32 and c not in "\t\r\n" for c in t) else json.dumps(t, ensure_ascii=False) + (f" (the first 300 of {n} bytes)" if n > 300 else "")
+        at, n = self.word(header, 0), self.word(header, 1)
+        if self.offset(at) is None or not n:
+            return None
+        there = f"at 0x{at:x}, file offset 0x{self.offset(at):x}"
+        if len(header) == 2 * self.wide:
+            return f"Go string, {n} bytes {there}", text(at, n), at, n
+        if n <= 64 and (b := self.read(at, n * 2 * self.wide)):
+            items = [text(self.word(b, 2 * k), self.word(b, 2 * k + 1)) for k in range(n)]
+            if None not in items and any(x != '""' for x in items):
+                return f"Go slice of {n} strings {there}", ", ".join(items), at, n
+        return f"Go slice, {n} elements {there}", None, at, n
 
 
 def _fix_data_sizes(p: Path, section: str, header: str, a: dict) -> str:
-    """Ghidra often doesn't know a global's size. The binary's symbol table usually does:
-    trim each referenced-data line to the exact object, and drop references that just point
-    inside an object already listed (e.g. secret+1 from an indexed loop)."""
+    """The data a function uses, below its C code. Ghidra often doesn't know a global's size, the binary's symbol table usually does: each line is
+    cut to the exact object, and references that just point inside an object already listed are dropped (e.g. secret+1 from an indexed loop).
+    Names are written as in the C code, with the place in the file, and what Go keeps as pointer and length is followed to what it says."""
     if "---- global data referenced" not in section:
         return section
+    code, _, _ = section.partition("---- global data referenced")
+    lines = [(line, DATA_LINE.match(line)) for line in section.splitlines()]
+    is_go = lambda m: m and m[4] in ("string", "runtime.slice")
+
+    def look(r):
+        at, go = _Loaded(r, int(re.search(r"base: ([0-9a-fA-F]+)", header).group(1), 16)), {}
+        for m in (m for _, m in lines if is_go(m)):
+            if v := at.go_value(bytes.fromhex(m[5])):
+                about, text, start, n = v
+                first = "" if text else (at.read(start, min(n, 64)) or b"").hex(" ")
+                go[m[2]] = f"({about}): {text or first}" + (f"  (the first 64 if they are bytes; read_symbol 0x{start:x} max_bytes={n} for all)" if first and n > 64 else "")
+        ends = [(s["vaddr"], s["vaddr"] + s["vsize"], s.get("name")) for s in r.cmdj("iSj") or [] if s.get("vaddr") and s.get("vsize")]
+        return r.cmdj("isj") or [], at.delta, {m[2]: at.offset(int(m[2], 16)) for _, m in lines if m}, go, ends
     try:
-        syms, info = R2.raw(p, lambda r: (r.cmdj("isj") or [], r.cmdj("ij") or {}),
-                            a.get("arch"), a.get("bits"), a.get("base_address"), timeout=60)
-        gbase = int(re.search(r"base: ([0-9a-fA-F]+)", header).group(1), 16)
-        delta = gbase - int(info.get("bin", {}).get("baddr", 0))
+        syms, delta, offsets, go, ends = R2.raw(p, look, a.get("arch"), a.get("bits"), a.get("base_address"), timeout=60)
     except Exception:
         return section
     sized = [s for s in syms if s.get("size") and s.get("type") in ("OBJ", "OBJECT", "NOTYPE", None)]
-    shown_ranges, out = [], []
-    for line in section.splitlines():
-        m = DATA_LINE.match(line)
+    shown_ranges = [(int(m[2], 16), int(m[2], 16) + int(m[3])) for _, m in lines if is_go(m) and go.get(m[2])]
+    text = lambda b: "".join(chr(x) if 32 <= x < 127 else "." for x in b)
+    out = []
+    for line, m in lines:
         if not m:
             out.append(line)
             continue
-        name, gaddr, hexs = m.group(1), int(m.group(2), 16), m.group(4).split()
+        name, gaddr, hexs = m[1], int(m[2], 16), m[5].split()
+        if name not in code and _in_c(name) in code:
+            name = _in_c(name)
+        where = f"//   {name} @ 0x{m[2]}" + (f", file offset 0x{offsets[m[2]]:x}" if offsets.get(m[2]) is not None else "")
+        if go.get(m[2]):
+            out.append(f"{where} {go[m[2]]}")
+            continue
         raddr = gaddr - delta
         if any(lo <= gaddr < hi for lo, hi in shown_ranges):
             continue  # element of an object already shown
+        line = where + line[m.end(2):]
         sym = next((s for s in sized if s["vaddr"] <= raddr < s["vaddr"] + s["size"]), None)
         if sym is None:
+            end, part = next(((hi, n) for lo, hi, n in ends if lo <= raddr < hi), (None, ""))
+            if end and raddr + len(hexs) > end:         # what follows there is something else
+                b = bytes.fromhex("".join(hexs[:end - raddr]))
+                line = f"{where} ({len(b)} bytes, up to the end of {part}): {b.hex(' ')}  |{text(b)}|"
             out.append(line)
             continue
         if sym["vaddr"] != raddr:
@@ -647,11 +784,26 @@ def _fix_data_sizes(p: Path, section: str, header: str, a: dict) -> str:
         size = sym["size"]
         shown_ranges.append((gaddr, gaddr + size))
         b = bytes(int(h, 16) for h in hexs[:size])
-        asc = "".join(chr(x) if 32 <= x < 127 else "." for x in b)
         more = "" if size <= len(hexs) else f"  (first {len(hexs)} of {size} shown; use read_symbol for all)"
-        out.append(f"//   {name} @ 0x{gaddr:x} ({size} bytes, exact size from symbol table): "
-                   f"{' '.join(hexs[:size])}  |{asc}|{more}")
+        out.append(f"{where} ({size} bytes, exact size from symbol table): "
+                   f"{' '.join(hexs[:size])}  |{text(b)}|{more}")
     return "\n".join(out)
+
+
+def _shown_name(p: Path, a: dict, want: str) -> int | None:
+    """The address of a name that only decompile shows: Ghidra's own ones, and those the model gave with annotate"""
+    key, _ = _gkey(p, a)
+    dump = GHIDRA_CACHE / f"{key}.c"
+    if not dump.exists():
+        return None
+    want = want.lstrip("&*")
+    for x in reversed(_annots(key)):
+        want = next((old for old, new in x.get("renames", []) if new == want), want)
+    for m in re.finditer(r"(?m)^// (?:  |==== FUNCTION )(\S+) @ 0x([0-9a-fA-F]+) ", dump.read_text(errors="replace")):
+        if want in (m[1], _in_c(m[1])):
+            return int(m[2], 16)
+    m = re.fullmatch(r"\w+?_([0-9a-fA-F]{8,16})", want)      # most of them end with the address
+    return int(m[1], 16) if m else None
 
 
 def _annots(key: str) -> list:
@@ -685,24 +837,32 @@ def _decompile_at(p: Path, key: str, gproj: Path, addr: str, work) -> str:
     return body
 
 
-def t_decompile(pid, a, out, work):
-    p = resolve(pid, a["path"])
-    proc, base = a.get("processor"), a.get("base_address")
-    pre = ""
+def _ghidra_as(p: Path, a: dict) -> tuple[str | None, str | None, str]:
+    """-> processor and load address for Ghidra, and what the model should know about them"""
+    proc, base = a.get("processor") or None, a.get("base_address") or None
     with open(p, "rb") as fh:
         magic = fh.read(4)
-    if (proc or base) and (magic == b"\x7fELF" or magic[:2] == b"MZ" or
-                           magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")):
+    if magic == b"\x7fELF" or magic[:2] == b"MZ" or magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
         # Executable formats carry their own architecture and load address; forcing a processor
         # would load them as a raw blob (BinaryLoader) and lose all structure.
-        pre = "(processor/base_address ignored: this is an ELF/PE/Mach-O file, so Ghidra detects them itself)\n"
-        proc = base = None
-    script = (Path(GHIDRA_SCRIPTS) / "DecompileDump.java").read_bytes()
-    key = hashlib.sha256(f"{sha256(p)}|{proc}|{base}|".encode() + script).hexdigest()[:24]
+        return None, None, "(processor/base_address ignored: this is an ELF/PE/Mach-O file, so Ghidra detects them itself)\n" if proc or base else ""
+    if re.match(r"ARM:LE:32:|$", proc or "") and (m := _cortex_m(p)):
+        at, said = m[2], proc == "ARM:LE:32:Cortex" and base
+        if base:
+            with contextlib.suppress(ValueError):
+                at = base if isinstance(base, int) else int(str(base), 16)
+        base = f"{at:#010x}"        # always written the same way: another spelling would be analysed again
+        return "ARM:LE:32:Cortex", base, "" if said else f"(firmware of an ARM Cortex-M chip, so read as ARM:LE:32:Cortex, loaded at {base})\n"
+    return proc, base, ""
+
+
+def t_decompile(pid, a, out, work):
+    p = resolve(pid, a["path"])
+    proc, base, pre = _ghidra_as(p, a)
+    key, gproj = _gkey(p, a)          # the project is kept, so decompiling an address later skips analysis
     GHIDRA_CACHE.mkdir(parents=True, exist_ok=True)
     dump = GHIDRA_CACHE / f"{key}.c"
     note = pre
-    gproj = STATE / "ghidra/projects" / key  # kept, so decompiling an address later skips analysis
     if not dump.exists():
         shutil.rmtree(gproj, ignore_errors=True)
         gproj.mkdir(parents=True)
@@ -712,6 +872,8 @@ def t_decompile(pid, a, out, work):
         if proc:
             cmd += ["-processor", proc]
             cmd += ["-loader", "BinaryLoader"] + (["-loader-baseAddr", str(base)] if base else [])
+            if proc == "ARM:LE:32:Cortex" and _cortex_m(p):
+                cmd += ["-preScript", "CortexM.java"]
         rc, o, e = run(cmd, timeout=2400, allow_fail=True, cwd=str(work))
         tmp = Path(str(dump) + ".tmp")
         if not tmp.exists() or tmp.stat().st_size == 0:
@@ -751,22 +913,33 @@ def t_decompile(pid, a, out, work):
             tip = ("No functions found automatically in this raw image. For Cortex-M firmware the image starts with "
                    "the vector table: word 0 is the initial stack pointer, word 1 the reset handler (odd = Thumb; "
                    "decompile that address minus 1), then the exception/IRQ handlers. hexdump the first 64 bytes. ")
+        if proc and base:       # Ghidra calls it 0 for a raw file, wherever that was loaded
+            header = re.sub(r"base: 0+\b", f"base: {base}", header, count=1)
         return (note + header.strip() + f"\n{len(idx)} functions (name @ address size): named ones first, "
                 f"then unnamed FUN_ ones largest first. {tip}Call decompile again with "
                 "function=<name or address>.\n" + "\n".join(named + anon))
-    w = want.lower().removeprefix("0x").lstrip("0")
-    hits = []
-    for s in funcs:
-        h = s.splitlines()[0]
-        m = re.match(r"// ==== FUNCTION (\S+) @ 0x(\S+)", h)
-        if not m:
-            continue
-        name, addr = m.group(1).lower(), m.group(2).lower().lstrip("0")
-        if want.lower() == name or (w and w == addr):
-            hits = [s]
-            break
-        if want.lower() in name:
-            hits.append(s)
+
+    def find(want, part=True):
+        w = want.lower().removeprefix("0x").lstrip("0")
+        hits = []
+        for s in funcs:
+            m = re.match(r"// ==== FUNCTION (\S+) @ 0x(\S+)", s.splitlines()[0])
+            if not m:
+                continue
+            name, addr = m.group(1).lower(), m.group(2).lower().lstrip("0")
+            if want.lower() in (name, _in_c(name)) or (w and w == addr):
+                return [s]
+            if part and want.lower() in name:
+                hits.append(s)
+        return hits
+    if re.fullmatch(r"entry\d*|_?start", want):         # r2 calls the entry point entry0
+        hits = find(want, part=False) or find("entry", part=False) or find("_start", part=False)
+        if not hits and (at := R2.raw(p, lambda r: next((x["vaddr"] + _Loaded(r, int((re.search(r"base: ([0-9a-fA-F]+)", header) or [0, "0"])[1], 16)).delta for x in r.cmdj("iej") or []), None))):
+            hits = find(want := f"0x{at:x}")
+    else:
+        hits = find(want)
+        for other in re.findall(r"^(?:sym|dbg|loc|method|obj|reloc)\.(?:imp\.|go\.)?(.+)", want):         # what it puts in front of names
+            hits = hits or find(other)
     if ann and hits:
         # annotated program: decompile fresh from the saved Ghidra project so names, types and comments show
         fresh = []
@@ -790,11 +963,7 @@ def t_decompile(pid, a, out, work):
     return note + "\n".join(hits) + (f"\n[{more} more matches not shown]" if more > 0 else "")
 
 def _gkey(p: Path, a: dict) -> tuple[str, Path]:
-    proc, base = a.get("processor"), a.get("base_address")
-    with open(p, "rb") as fh:
-        magic = fh.read(4)
-    if magic == b"\x7fELF" or magic[:2] == b"MZ" or magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
-        proc = base = None
+    proc, base, _ = _ghidra_as(p, a)
     script = (Path(GHIDRA_SCRIPTS) / "DecompileDump.java").read_bytes()
     key = hashlib.sha256(f"{sha256(p)}|{proc}|{base}|".encode() + script).hexdigest()[:24]
     return key, STATE / "ghidra/projects" / key
@@ -805,6 +974,7 @@ def t_xrefs(pid, a, out, work):
     target = str(a.get("target") or "").strip()
     if not target:
         raise ToolError("give target: a function name, address (0x...), global name, or str:<text of a string>")
+    target = re.sub(r"^(?:(?:sym|dbg|loc|reloc)\.(?:imp\.)?|[\w-]+\.(?:dll|DLL|so)[._](?=[A-Za-z_]))", "", target)      # as r2 and the import list write them
     mode = (a.get("mode") or "refs").strip()
     if mode not in ("refs", "callees", "callers"):
         raise ToolError("mode must be refs, callees or callers")
@@ -814,21 +984,27 @@ def t_xrefs(pid, a, out, work):
     if not (gproj / "p.gpr").exists() or not (GHIDRA_CACHE / f"{key}.c").exists():
         t_decompile(pid, {k: a[k] for k in ("path", "processor", "base_address") if a.get(k)}, out, work)
         note = "(ran Ghidra analysis first; later calls are fast)\n"
-    ck = hashlib.sha256(f"{mode}|{target}|{depth}|{len(_annots(key))}".encode() + (Path(GHIDRA_SCRIPTS) / "Xrefs.java").read_bytes()).hexdigest()[:16]
-    cached = GHIDRA_CACHE / f"{key}.xrefs.{ck}.txt"
-    if not cached.exists():
-        tmp = Path(str(cached) + ".tmp")
-        cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless"), str(gproj), "p", "-process", p.name,
-               "-noanalysis", "-readOnly", "-scriptPath", GHIDRA_SCRIPTS,
-               "-postScript", "Xrefs.java", str(tmp), mode, target, str(depth)]
-        rc, o, e = run(cmd, timeout=600, allow_fail=True, cwd=str(work))
-        if not tmp.exists() or tmp.stat().st_size == 0:
-            tail = "\n".join((o + e).splitlines()[-20:])
-            raise ToolError(f"Ghidra xrefs failed (exit {rc}):\n{tail}")
-        tmp.rename(cached)
-    text = cached.read_text(errors="replace")
+
+    def ask(target):
+        ck = hashlib.sha256(f"{mode}|{target}|{depth}|{len(_annots(key))}".encode() + (Path(GHIDRA_SCRIPTS) / "Xrefs.java").read_bytes()).hexdigest()[:16]
+        cached = GHIDRA_CACHE / f"{key}.xrefs.{ck}.txt"
+        if not cached.exists():
+            tmp = Path(str(cached) + ".tmp")
+            cmd = [str(GHIDRA_HOME / "support" / "analyzeHeadless"), str(gproj), "p", "-process", p.name,
+                   "-noanalysis", "-readOnly", "-scriptPath", GHIDRA_SCRIPTS,
+                   "-postScript", "Xrefs.java", str(tmp), mode, target, str(depth)]
+            rc, o, e = run(cmd, timeout=600, allow_fail=True, cwd=str(work))
+            if not tmp.exists() or tmp.stat().st_size == 0:
+                tail = "\n".join((o + e).splitlines()[-20:])
+                raise ToolError(f"Ghidra xrefs failed (exit {rc}):\n{tail}")
+            tmp.rename(cached)
+        return cached.read_text(errors="replace")
+    text = ask(target)
     if text.startswith("NOTFOUND "):
         raise ToolError(text[9:].strip() + ". Call decompile without function to list function names.")
+    if re.fullmatch(r"str:[A-Za-z_]\w+", target) and "  no references to it" in text:        # the text may only be the name of a function
+        if not (named := ask(target[4:])).startswith("NOTFOUND "):
+            text = f"No code uses this text itself, it is the name of a function. That one:\n{named}"
     return note + _page(text, a, 16000)
 
 
@@ -890,7 +1066,7 @@ def _svd_chips() -> dict:
 
 
 def _svd_parse(xml: bytes) -> dict:
-    """Minimal CMSIS-SVD parser: peripherals (derivedFrom), registers, clusters, dim arrays, fields."""
+    """Minimal CMSIS-SVD parser: peripherals (derivedFrom), registers, clusters, dim arrays, fields: [name, first bit, width, what it is, {value: meaning}]"""
     from defusedxml import ElementTree as ET
     root = ET.fromstring(xml)
 
@@ -935,7 +1111,12 @@ def _svd_parse(xml: bytes) -> dict:
                 hi, _, lo_s = br.partition(":")
                 lo = int(lo_s or 0)
                 w = int(hi or 0) - lo + 1
-            out.append([nm, lo, w])
+            means = {}
+            for e in f.iter("enumeratedValue"):
+                with contextlib.suppress(ValueError):
+                    v, n, t = txt(e, "value").lower().replace("#", "0b"), txt(e, "name"), txt(e, "description")
+                    means[str(int(v, 0 if v[:2] in ("0x", "0b") else 10))] = (n if not t or t.lower() == n.lower() else f"{n}: {t}")[:70]
+            out.append([nm, lo, w, txt(f, "description")[:90], means])
         return out[:40]
 
     def regs(container, base_off=0, prefix=""):
@@ -990,7 +1171,7 @@ def _svd_load(pid, a) -> dict:
         raw = lzma.decompress(chips[hit[0]].read_bytes())
         label = hit[0]
     key = hashlib.sha256(raw).hexdigest()[:20]
-    cf = SVD_CACHE / f"{key}.json"
+    cf = SVD_CACHE / f"{key}-2.json"
     if cf.exists():
         d = json.loads(cf.read_text())
     else:
@@ -1025,8 +1206,19 @@ def _fields_txt(r, val, how):
         m = ((1 << f[2]) - 1) << f[1]
         if val & m:
             v = (val & m) >> f[1]
-            out.append(f[0] if f[2] == 1 else f"{f[0]}={v}")
+            means = (f[4] if len(f) > 4 else {}).get(str(v))         # raw bits as the manuals write them: PPRE1=0b100 is "divided by 2", not by 4
+            out.append((f[0] if f[2] == 1 else f"{f[0]}={v:#0{f[2] + 2}b}" if f[2] <= 4 else f"{f[0]}={v}") + (f" ({means})" if means else ""))
     return " ".join(out[:16])
+
+
+def _fields_list(r) -> str:
+    """The fields of a register, one per line, with what is known about them"""
+    out = []
+    for name, low, width, *more in r[4]:
+        what, means = (more + ["", {}])[:2]
+        out.append(f"  [{low + width - 1}:{low}] {name}" if width > 1 else f"  [{low}] {name}")
+        out[-1] += (f"  {what}" if what else "") + ("  | " + ", ".join(f"{int(v):#0{width + 2}b} {t}" if width <= 4 else f"{v} {t}" for v, t in list(means.items())[:16]) if means else "")
+    return "\n".join(out)
 
 
 def _svd_accesses(pid, a, d) -> str:
@@ -1037,7 +1229,7 @@ def _svd_accesses(pid, a, d) -> str:
     p = resolve(pid, a["path"])
     blob = p.read_bytes()
     try:
-        base = int(str(a.get("base_address") or "0x08000000"), 0)
+        base = int(str(a.get("base_address") or (_cortex_m(p) or (0, 0, 0x08000000))[2]), 0)
     except ValueError:
         raise ToolError("base_address must be a number like 0x08000000")
     md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB | capstone.CS_MODE_MCLASS)
@@ -1144,7 +1336,8 @@ def _svd_accesses(pid, a, d) -> str:
             regs.pop(d0, None); ops[d0] = []
     head = (f"{d['label']}: register accesses found by following constants through the Thumb code "
             f"(load address 0x{base:08x}; linear sweep from 0x{base + start:08x}, approximate: verify key ones "
-            "in the decompile). W = write, R = read; |= sets bits, &=~ clears bits.\n")
+            "in the decompile). W = write, R = read; |= sets bits, &=~ clears bits. FIELD=0b100 are its raw bits: what they stand for is in "
+            "the chip's manual, or in lookup where the register map says it.\n")
     if not rows:
         return head + "no peripheral accesses resolved (not Thumb code? wrong base_address? addresses computed in loops?)"
     summ = "peripherals used: " + "; ".join(f"{k} ({', '.join(sorted(v))})" for k, v in sorted(touched.items()))
@@ -1167,13 +1360,18 @@ def t_svd(pid, a, out, work):
         items = a.get("addresses") or []
         if isinstance(items, str):
             items = re.split(r"[,\s]+", items)
-        L = []
-        for it in [str(x).strip() for x in items if str(x).strip()][:80]:
+        L, items = [], [str(x).strip() for x in items if str(x).strip()][:80]
+        few = len(items) <= 6          # then with every field on a line of its own and what it does
+
+        def shown(r):
+            fl = " ".join(f"{f[0]}[{f[1]}{':' + str(f[1] + f[2] - 1) if f[2] > 1 else ''}]" for f in r[4][:24])
+            return ("\n" + _fields_list(r) if few else "  fields: " + fl) if fl else ""
+        for it in items:
             if "." in it and not re.fullmatch(r"(0x)?[0-9a-fA-F]+", it):  # NAME.REG -> address
                 pn, _, rn = it.partition(".")
                 pe = next((x for x in d["peripherals"] if x["name"].lower() == pn.lower()), None)
                 r = next((r for r in (pe or {}).get("regs", []) if r[0].lower() == rn.lower()), None) if pe else None
-                L.append(f"{it} = 0x{pe['base'] + r[1]:08x} ({r[3]})" if r else f"{it}: not found")
+                L.append(f"{it} = 0x{pe['base'] + r[1]:08x} ({r[3]}){shown(r)}" if r else f"{it}: not found")
                 continue
             try:
                 v = int(it, 16) if not it.lower().startswith("0x") else int(it, 0)
@@ -1186,8 +1384,7 @@ def t_svd(pid, a, out, work):
             elif not r:
                 L.append(f"0x{v:08x}: {pe['name']} + 0x{v - pe['base']:x} ({pe['desc']}), no register at that offset")
             else:
-                fl = " ".join(f"{f[0]}[{f[1]}{':' + str(f[1] + f[2] - 1) if f[2] > 1 else ''}]" for f in r[4][:24])
-                L.append(f"0x{v:08x} = {pe['name']}.{r[0]} ({r[3]}){'  fields: ' + fl if fl else ''}")
+                L.append(f"0x{v:08x} = {pe['name']}.{r[0]} ({r[3]}){shown(r)}")
         return head + "\n".join(L or ["give addresses=[...] (hex) or names like RCC.CR"])
     if mode == "accesses":
         return head + _svd_accesses(pid, a, d)
@@ -1935,24 +2132,113 @@ def runner_for(ft: str) -> str | None:
     raise ToolError(f"don't know how to run this file type: {ft}")
 
 
+SCRIPT = "_script.py"       # what the model's code is called; its folder also holds the project's files
+
+
+def _beside(base: Path, work: Path) -> dict:
+    """Puts the project's files where a script starts, so open('fw.bin') and open('out/key.bin') just work: as links, which can't be written to.
+    What is in out/ is copied instead, since scripts write there again. Returns those, to tell afterwards which of them changed."""
+    from itertools import islice
+    left, had = 64 << 20, {}
+    for top in sorted(base.iterdir()):
+        to, inside = work / top.name, []
+        if top.name in (SCRIPT, "_start.py"):
+            continue
+        if top.is_dir() and not top.is_symlink():       # real folders, so that a script can walk through them; very large ones are one link
+            inside = list(islice(top.rglob("*"), 20001))
+        if not top.is_dir() or top.is_symlink() or len(inside) > 20000 and top.name != "out":
+            to.symlink_to(top)
+            continue
+        to.mkdir(exist_ok=True)
+        for x in sorted(inside[:20000]):
+            y = work / x.relative_to(base)
+            if x.is_dir() and not x.is_symlink():
+                y.mkdir()
+            elif top.name == "out" and x.is_file() and x.stat().st_size <= left:
+                left -= x.stat().st_size
+                shutil.copy2(x, y)
+                had[y] = _state(y)
+            else:
+                y.symlink_to(x)
+                had[y] = None
+    return had
+
+
+def _around(base: Path, p: Path, work: Path):
+    """What a program finds where it is started: the files beside it and those of the project. The small ones are copies, so that it may write to them
+    (nothing of that is kept); the rest are links to what can't be changed."""
+    left = 64 << 20
+    for folder in dict.fromkeys((p.parent, base)):
+        there = sorted(folder.iterdir())
+        for x in there:
+            to = work / x.name
+            if to.exists() or to.is_symlink():
+                continue
+            size = x.stat().st_size if x.is_file() else left + 1
+            if size <= left and len(there) <= 200:
+                shutil.copyfile(x, to)
+                to.chmod(0o755)
+                left -= size
+            else:
+                to.symlink_to(x)
+
+
+def _state(x: Path):
+    s = x.lstat()
+    return s.st_mtime_ns, s.st_size, s.st_ino
+
+
+def _where(pid, err: str) -> str:
+    """What to do about a script that tried to change a project file in place"""
+    if m := re.search(rf"Read-only file system: '(?:{re.escape(str(proj(pid)))}/|\./)?([^/'][^']*)'", err):
+        if m[1].startswith("out/"):         # a large one, so it is only linked
+            return f"\n(That one is read-only here. Write to another name in ./out/ instead: it is saved to the project.)"
+        return f"\n(Project files are read-only here. Write it to ./out/{m[1]} instead: that is saved to the project.)"
+    return ""
+
+
+def _cores() -> int:
+    """How many processor cores a job may use: the limit of its container (docker-compose.yml), not all that the computer has"""
+    try:
+        most, per = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        return max(1, int(most) // int(per))
+    except (OSError, ValueError):       # no limit, or not in a container
+        return os.cpu_count() or 1
+
+
 def t_python(pid, a, out, work):
     code = a.get("code") or ""
     if not code.strip():
         raise ToolError("code is required")
+    had = _beside(proj(pid), work)
     (work / "out").mkdir(exist_ok=True)
-    (work / "main.py").write_text(code)
+    (work / SCRIPT).write_text(code)
     env = {"PATH": "/venv/bin:/usr/bin:/bin:/opt/inventory/bin", "PROJECT": str(proj(pid)), "HOME": str(work),
            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
            "PYTHONIOENCODING": "utf-8"}
     t = clamp(a.get("timeout"), 1, 300, 60)
-    start = "main.py"
-    if a.get("_site"):    # packages the user added: found after the built-in ones
+    start = SCRIPT
+    # Since Python 3.14 the helpers of multiprocessing run the script again from its first line, and one without 'if __name__ == ...' fails.
+    # Here they start as they always did on Linux, as copies of it: that is what scripts expect.
+    helpers = "import multiprocessing.context as m\nm._default_context._default_context = m._default_context.get_context('fork')\ndel m\n" if re.search(r"\b(multiprocessing|concurrent)\b", code) else ""
+    if a.get("_site") or helpers:    # packages the user added: found after the built-in ones
         start = "_start.py"
-        (work / start).write_text("import sys\n" f"sys.path += {[str(s) for s in a['_site']]!r}\n"
-                                  "__file__ = 'main.py'\nsys.argv = [__file__]\n"
+        (work / start).write_text("import sys\n" f"sys.path += {[str(s) for s in a.get('_site') or []]!r}\n" + helpers +
+                                  f"__file__ = {SCRIPT!r}\nsys.argv = [__file__]\n"
                                   "exec(compile(open(__file__, encoding='utf-8').read(), __file__, 'exec'))\n")
-    rc, o, e = run(["/venv/bin/python", "-I", start], timeout=t, cwd=str(work), env=env,
-                   allow_fail=True, limit_mem=2 << 30)
+    try:
+        rc, o, e = run(["/venv/bin/python", "-I", "-u", "-X", f"cpu_count={_cores()}", start], timeout=t, cwd=str(work), env=env,      # -u: what it printed is there also when it had to be stopped
+                       allow_fail=True, limit_mem=2 << 30)
+    except ToolError as late:
+        if not hasattr(late, "so_far"):
+            raise
+        said = "\n".join(x[-4000:] for x in late.so_far if x.strip())
+        raise ToolError(f"stopped after {t} s, it was still running (" + ("the most a script gets here" if t >= 300 else "timeout can be up to 300") + "). "
+                        + (f"It had printed:\n{said}" if said else "It had printed nothing.")
+                        + f"\n(If it was computing: there are {_cores()} cores, multiprocessing.Pool uses them. gcc is there too, through subprocess: simple steps are 10 to 1,000 times as fast in C.)")
+    for x, was in had.items():
+        if x.is_symlink() if was is None else x.is_file() and _state(x) == was:
+            x.unlink()          # as it was, so the project has it already
     produced = [x for x in (work / "out").rglob("*") if x.is_file()]
     if produced:
         shutil.copytree(work / "out", out / "out", dirs_exist_ok=True)
@@ -1960,7 +2246,7 @@ def t_python(pid, a, out, work):
     if e.strip():
         res += ("\n--- stderr ---\n" if o else "") + e[-6000:]
     if rc != 0:
-        res += f"\n[exit code {rc}]"
+        res += f"\n[exit code {rc}]" + _where(pid, e)
     if produced:
         res += "\n[saved to project: " + ", ".join("out/" + x.relative_to(work / "out").as_posix()
                                                      for x in produced[:30]) + "]"
@@ -2139,7 +2425,7 @@ def _app_prepare(pid, a, work):
                               + _tail(e or o, 3000))
         notes.append("installed requirements.txt from the offline cache")
     env = {"PATH": f"{site}/bin:/venv/bin:/usr/lib/go/bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(work),
-           "PYTHONPATH": str(site), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
+           "PYTHONPATH": str(site), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
            "TMPDIR": "/tmp", "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1",
            "GOPATH": str(work / "go"), "GOCACHE": "/tmp/gocache", "GOFLAGS": "-mod=mod -modcacherw", "GOPROXY": "off",
            "GOTOOLCHAIN": "local", "GOTELEMETRY": "off", "CGO_ENABLED": "0"}
@@ -2217,7 +2503,8 @@ def t_app_test(pid, a, out, work):
 def _app_exec(pid, app, env, notes, cmd, a, out, work, gui=False):
     t = clamp(a.get("timeout"), 5, 600, 180)
     t0 = time.time()
-    argv = ["dbus-run-session", "--", "sh", "-c", cmd] if gui else ["sh", "-c", cmd]
+    (work / "_command.sh").write_text(cmd)      # from a file: "pkill -f app.py" would end its own shell too if that had the words in its command line
+    argv = ["dbus-run-session", "--"] * gui + ["sh", str(work / "_command.sh")]
     pr = subprocess.Popen(argv, cwd=str(app), env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
@@ -2312,7 +2599,7 @@ WINE_REGS = ("system.reg", "user.reg", "userdef.reg")
 
 def _wine_env(work: Path, trace: bool) -> dict:
     return {"PATH": "/usr/bin:/bin", "HOME": str(STATE / "home"), "WINEPREFIX": str(WINE_PREFIX),
-            "WINEDEBUG": "+loaddll,+process,+file,+reg" if trace else "-all",
+            "WINEDEBUG": "+pid,+loaddll,+process,+file,+reg" if trace else "-all",
             "WINEDLLOVERRIDES": "mscoree,mshtml=;winedbg.exe=d", "XDG_RUNTIME_DIR": str(work),
             "WINEARCH": "win64"}
 
@@ -2345,6 +2632,80 @@ def _wine(work: Path):
                     shutil.copy(snap / r, WINE_PREFIX / r)
 
 
+# What Wine does by itself for every program: keys it sets, and more that it only opens
+WINE_SETS = r"(?i)software\\wine\b|\\TimeZoneInformation|\\Keyboard Layout\\Preload"
+WINE_OPENS = WINE_SETS + r"|Control Panel\\(International|Desktop)$|Session Manager|Environment$|Control\\Nls|\\Time Zones|\\MUI Cache|\\Hardware Profiles\\Current"
+
+
+def _wine_did(trace: str, folder: str) -> tuple[list[str], list[str]]:
+    """-> what the program itself wrote to stderr, and what it and the processes it started did, a line each. Wine's services write a hundred times
+    as much as the program, and one that does nothing has to be told from one that does."""
+    said, did, seen, dlls, own, keys, asked = [], [], set(), [], {}, {}, {}
+    plain = lambda t: t.replace("\\\\", "\\").removeprefix("\\??\\")
+    def path(t):
+        t = plain(t)
+        return t[len(folder):] or "its folder" if t.lower().startswith(folder.lower()) else t
+    def key(t):
+        return re.sub(r"(?i)^\\Registry\\(Machine|User\\S-1-5-21-[\d-]+)", lambda m: "HKLM" if m[1].lower() == "machine" else "HKCU", t)
+    def event(pid, text):
+        text = (f"{own[pid]}: " if own[pid] else "") + text
+        if text not in seen:
+            seen.add(text)
+            did.append(text)
+    for l in trace.splitlines():
+        m = re.match(r"([0-9a-f]{4}):([0-9a-f]{4}):(\w+):(\w+):(\S+) ?(.*)", l)
+        if not m:
+            said.append(l)
+            continue
+        pid, tid, kind, _, call, rest = m.groups()
+        own = own or {pid: ""}                  # the first one is the program
+        if pid not in own:
+            continue
+        text = re.findall(r'L"((?:[^"\\]|\\.)*)"', rest)
+        if call == "NtCreateUserProcess" and text and not re.search(r"(?i)\\(wineboot|conhost|services)\.exe$", text[0]):
+            if m := re.search(r'" pid ([0-9a-f]{4}) ', rest):
+                own[m[1]] = text[0].rsplit("\\", 1)[-1]
+            else:
+                event(pid, "starts: " + plain(text[-1]))
+        elif " at " in rest and rest.startswith("Loaded ") and text:
+            dlls += [plain(text[0]).rsplit("\\", 1)[-1]] if rest.endswith("builtin") else []
+            if rest.endswith("native"):
+                event(pid, "loads " + path(text[0]))
+        elif call in ("DeleteFileW", "RemoveDirectoryW") and text:
+            event(pid, "deletes " + path(text[0]))
+        elif call == "MoveFileWithProgressW" and len(text) > 1:
+            event(pid, f"moves {path(text[0])} to {path(text[1])}")
+        elif call == "NtCreateFile" and text:
+            f, how = path(text[0]), re.search(r"access=([0-9a-f]+) .* options=([0-9a-f]+)", rest)
+            system = re.search(r"(?i)^\w:\\windows\\|\\?unix\\|\\share\\wine\\|\.nls$|\.manifest$", f)
+            if not how and "not found" in rest:
+                verb = next((v for v in ("reads ", "writes ") if did and did[-1].endswith(v + f)), None)
+                if verb:            # that one didn't work out
+                    seen.discard(did.pop())
+                    missing = re.search(r"\(c00000(34|3a)\)", rest)
+                    if not (missing and f.lower().endswith(".dll")):
+                        event(pid, f"looks for {f}: not there" if missing and verb == "reads " else f"fails to {verb.strip()[:-1]} {f}" + (": no such folder" if missing else ""))
+            elif how and (writes := int(how[1], 16) & 0x50000006) or how and int(how[1], 16) & 0x80000001 and not system:
+                event(pid, ("writes " if writes else "lists " if int(how[2], 16) & 1 else "reads ") + f)
+        elif call in ("NtCreateKey", "NtOpenKeyEx", "NtOpenKey"):
+            if rest.startswith("<- "):
+                keys[pid, rest[3:]] = asked.pop(tid, "")
+            elif text:
+                parent = rest[1:].split(",")[0]
+                asked[tid] = (keys.get((pid, parent), "?") + "\\" if parent != "(nil)" else "") + plain(text[0])
+                if call == "NtCreateKey" and not re.search(WINE_OPENS, asked[tid]) and "\\" in key(asked[tid]):
+                    event(pid, "opens or creates the registry key " + key(asked[tid]))
+        elif call in ("NtSetValueKey", "NtDeleteValueKey", "NtDeleteKey"):
+            at = keys.get((pid, rest[1:].split(",")[0].rstrip(")")), "?")
+            if not re.search(WINE_SETS, at):
+                event(pid, ("sets " if call == "NtSetValueKey" else "deletes ") + key(at) + (f"\\{plain(text[0])}" if text else "") + " in the registry")
+    if not own:
+        return said, ["(nothing was traced: it did not get as far as starting)"]
+    if not any(re.search(r"(^|: )(writes|sets|deletes|moves|starts|opens or creates)[ :]", x) for x in did):
+        did.append("It wrote no files, changed nothing in the registry and started no other program.")
+    return said, did + (["loaded from Windows itself: " + ", ".join(dict.fromkeys(dlls))] if dlls else [])
+
+
 def _run_wine(pid, p: Path, a: dict, work: Path) -> str:
     """Windows PE under Wine."""
     trace = bool(a.get("trace"))
@@ -2353,38 +2714,25 @@ def _run_wine(pid, p: Path, a: dict, work: Path) -> str:
         note = "(created the Wine prefix: first run takes longer)\n" if new else ""
         exe = work / p.name
         shutil.copy(p, exe)
-        for sib in p.parent.iterdir():  # DLLs and config next to it
-            if sib.is_file() and sib != p and sib.suffix.lower() in (".dll", ".ini", ".cfg", ".dat", ".json", ".xml", ".config"):
-                shutil.copy(sib, work / sib.name)
+        _around(proj(pid), p, work)     # DLLs and config next to it, and what it reads
         args = [str(x) for x in (a.get("args") or [])]
         t = clamp(a.get("timeout"), 1, 120, 30)
         try:
             rc, o, e = run(["wine64", str(exe)] + args, timeout=t, cwd=str(work),
                            stdin=(a.get("stdin") or "").encode(), env=env, allow_fail=True)
         except ToolError as err:
-            rc, o, e = -1, "", str(err)
-    err_lines = [l for l in e.splitlines() if not re.search(r"XDG_RUNTIME_DIR|nodrv_CreateWindow|Make sure that your display|"
-                                                            r"fixme:|elf_search_auxv", l)]
-    if trace:  # keep what the program itself does: DLLs, files outside C:\windows, registry writes, processes
-        keep = []
-        for l in err_lines:
-            if ":trace:" not in l and ":err:" not in l:
-                keep.append(l)
-            elif "loaddll" in l and "Loaded" in l:
-                keep.append(re.sub(r"^[0-9a-f]+:trace:loaddll:\S+ ", "dll: ", l))
-            elif ":file:" in l and re.search(r"CreateFileW|NtCreateFile|DeleteFile|MoveFile", l) and \
-                    not re.search(r"(?i)\\windows\\|\\\?\?\\unix|\\nls\\|\.nls", l):
-                keep.append(l)
-            elif ":reg:" in l and re.search(r"RegCreateKey|RegSetValue|RegDeleteKey|RegDeleteValue|NtSetValueKey|NtCreateKey", l) \
-                    and "Software\\Wine" not in l:
-                keep.append(l)
-            elif ":process:" in l and re.search(r"CreateProcess|create_process|exec", l, re.I):
-                keep.append(l)
-        err_lines = keep
+            if not hasattr(err, "so_far"):
+                raise
+            rc, (o, e) = None, err.so_far
+    said, did = _wine_did(e, "Z:" + str(work).replace("/", "\\") + "\\") if trace else (e.splitlines(), [])
+    err_lines = [l for l in said if not re.search(r"XDG_RUNTIME_DIR|nodrv_CreateWindow|Make sure that your display|fixme:|elf_search_auxv", l)]
     res = [note + "runner: Wine (Windows PE; no display, so console programs only)" + (" + Wine trace" if trace else ""),
-           f"exit code: {rc}", "--- stdout ---", o[-20000:] or "(empty)"]
+           _ended(rc, t), "--- stdout ---", o[-20000:] or "(empty)"]
     if err_lines:
-        res += ["--- stderr" + (" + trace" if trace else "") + " ---", "\n".join(err_lines)[-25000:]]
+        res += ["--- stderr ---", "\n".join(err_lines)[-25000:]]
+    if trace:
+        res += [f"--- what it did{' until then' if rc is None else ''} (from Wine's trace of the program and what it starts, in this order) ---",
+                "\n".join(did[:300]) + (f"\n[{len(did) - 300} more]" if len(did) > 300 else "")]
     if rc == 5 or "page fault" in e:
         res.append("(the program crashed under Wine: an unsupported API, an anti-emulation check, or a real crash)")
     return "\n".join(res)
@@ -2454,6 +2802,193 @@ def _script(p: Path) -> str | None:
     return SCRIPTS.get(re.sub(r"[\d.]+$", "", name))
 
 
+def _ended(rc, limit) -> str:
+    return f"exit code: {rc}" if rc is not None else f"still running after {limit} s, so it was stopped: this is what it did until then (timeout: up to 120; a program that waits for input gets it from stdin)"
+
+
+# ---- WebAssembly: node runs it. A function of a module takes numbers only, so a text is put into its memory first.
+
+def _wasm(b: bytes) -> dict:
+    """What a WebAssembly module takes, offers and starts with: {"imports", "exports", "data": [(address in its memory, place in the file, length)]}"""
+    kinds = {0x7f: "i32", 0x7e: "i64", 0x7d: "f32", 0x7c: "f64", 0x7b: "v128", 0x70: "funcref", 0x6f: "externref"}
+    at = 8
+
+    def byte():
+        nonlocal at
+        at += 1
+        return b[at - 1]
+
+    def num(signed=False):
+        r = s = 0
+        while True:
+            x = byte()
+            r |= (x & 127) << s
+            s += 7
+            if x < 128:
+                return r - (1 << s) if signed and x & 64 else r
+
+    def name():
+        nonlocal at
+        n = num()
+        at += n
+        return b[at - n:at].decode("utf-8", "replace")
+    listed = lambda f: [f() for _ in range(num())]
+
+    def limits():
+        flag = byte()
+        return {"initial": num(), **({"maximum": num()} if flag & 1 else {})}
+
+    def func():
+        byte()
+        return listed(lambda: kinds.get(byte(), "?")), listed(lambda: kinds.get(byte(), "?"))
+
+    def imported():
+        x = {"module": name(), "name": name(), "kind": byte()}
+        if x["kind"] == 0:
+            x["type"] = types[num()]
+            funcs.append(x["type"])
+        elif x["kind"] == 1:
+            byte()
+            x["limits"] = limits()
+        elif x["kind"] == 2:
+            x["limits"] = limits()
+        else:
+            x["value"], x["mutable"] = kinds.get(byte(), "i32"), bool(byte())
+        return x
+
+    def segment():
+        nonlocal at
+        flag, where = num(), None
+        if flag == 2:
+            num()
+        if flag != 1:
+            if byte() == 0x41:          # i32.const
+                where = num(True) & 0xffffffff
+            while byte() != 0x0b:       # the end of the expression
+                pass
+        n = num()
+        at += n
+        return where, at - n, n
+    types, funcs, r = [], [], {"imports": [], "exports": {}, "data": []}
+    try:
+        while at < len(b):
+            kind, size = byte(), num()
+            end = at + size
+            if kind == 1:
+                types = listed(func)
+            elif kind == 2:
+                r["imports"] = listed(imported)
+            elif kind == 3:
+                funcs += [types[i] for i in listed(num)]
+            elif kind == 7:
+                for n, k, i in listed(lambda: (name(), byte(), num())):
+                    r["exports"][n] = funcs[i] if k == 0 else ("table", "memory", "global")[k - 1]
+            elif kind == 11:
+                r["data"] = listed(segment)
+            at = end
+    except (IndexError, TypeError):
+        pass            # damaged or newer than this: what was read until here
+    return r
+
+
+def _wasm_data(b: bytes) -> str:
+    """The data a module starts with as bytes: its decompiler shows them as text with escapes"""
+    L = [f"//   {'(placed by the code)' if where is None else f'0x{where:x}'}, file offset 0x{at:x} ({n} bytes): {b[at:at + min(n, 64)].hex(' ')}" + ("  (the first 64)" if n > 64 else "")
+         for where, at, n in _wasm(b)["data"][:40] if n]
+    return "\n// ---- the data it starts with: address in its memory, place in the file, bytes ----\n" + "\n".join(L) if L else ""
+
+
+WASM_RUN = r'''
+import fs from "node:fs";
+const C = JSON.parse(process.argv[2]), mod = await WebAssembly.compile(fs.readFileSync(C.file)), lib = {};
+let memory = null, room = 0, end = 0;
+const all = () => new Uint8Array(memory.buffer), hex = (b) => Buffer.from(b).toString("hex").replace(/(..)(?=.)/g, "$1 ");
+function text(at, n) {                                  // readable text at an address, up to its 0 or n bytes long
+  at = Number(at); if (!memory || !(at > 0 && at < memory.buffer.byteLength)) return null;
+  const m = all(), to = n === undefined ? m.indexOf(0, at) : at + Number(n);
+  if (to - at < 2 || to - at > 4000 || to > m.length) return null;
+  try { const t = new TextDecoder("utf-8", { fatal: true }).decode(m.slice(at, to)); return /^[^\p{Cc}]+$/u.test(t.replace(/[\t\r\n]/g, "")) ? JSON.stringify(t) : null; } catch { return null; }
+}
+const shown = (v, next) => { const t = next === undefined ? null : text(v, next); return String(v) + (t ? " " + t : ""); };
+for (const x of C.imports) {
+  const zero = (t) => t === "i64" ? 0n : 0, box = lib[x.module] ??= {};
+  if (x.kind === 0) box[x.name] = (...a) => {
+    console.log("  it calls " + x.module + "." + x.name + "(" + a.map((v, i) => shown(v, a[i + 1]) + (a.length === 1 && text(v) ? " " + text(v) : "")).join(", ") + ")" + (x.type[1].length ? ", which returns 0 here" : ""));
+    return x.type[1].length > 1 ? x.type[1].map(zero) : x.type[1].length ? zero(x.type[1][0]) : undefined;
+  };
+  else if (x.kind === 1) box[x.name] = new WebAssembly.Table({ element: "anyfunc", ...x.limits });
+  else if (x.kind === 2) box[x.name] = memory = new WebAssembly.Memory(x.limits);
+  else box[x.name] = new WebAssembly.Global({ value: x.value, mutable: x.mutable }, zero(x.value));
+}
+let wasi = null;
+if (C.wasi) { const { WASI } = await import("node:wasi"); wasi = new WASI({ version: "preview1", args: [C.name, ...(C.program ? C.args : [])], env: {}, preopens: {} }); Object.assign(lib, wasi.getImportObject()); }
+const it = await WebAssembly.instantiate(mod, lib);
+memory = Object.values(it.exports).find((x) => x instanceof WebAssembly.Memory) ?? memory;
+if (C.program) process.exit(wasi.start(it) ?? 0);
+if (wasi && it.exports._initialize) wasi.initialize(it);
+function put(b) {                                       // into a new page at the end, which nothing of the module uses
+  if (!memory) throw new Error("it has no memory to put a text in: give numbers");
+  if (room + b.length + 1 > end) { const pages = Math.ceil((b.length + 1) / 65536); try { room = memory.grow(pages) * 65536; } catch { throw new Error("its memory cannot grow, so there is no room for a text: give numbers"); } end = room + pages * 65536; }
+  all().set(b, room); const at = room; room += (b.length + 16) & ~15; return at;
+}
+for (const { name, params, args } of C.calls) {
+  const isNumber = (a) => /^[-+]?(0x[0-9a-f]+|\d+(\.\d+)?(e[-+]?\d+)?)$/i.test(a), bytes = (a) => a.startsWith("hex:") ? Buffer.from(a.slice(4).replace(/\s/g, ""), "hex") : Buffer.from(a.replace(/^text:/, ""));
+  const texts = args.filter((a) => !isNumber(a)).length, n = params.length;
+  const how = args.length === n ? [false, false] : args.length + texts === n ? [false, true] : 2 * args.length === n ? [true, true] : null;     // are numbers texts too?  does a text's length follow it?
+  if (!how) { console.log(name + " takes " + n + " value(s) (" + params.join(", ") + "), and these are " + args.length + ": a text counts as one (its address) or two (address and length)"); process.exitCode = 1; break; }
+  const given = [], said = [];
+  for (const a of args) {
+    if (isNumber(a) && !how[0]) { given.push(a); said.push(a); continue; }
+    const b = bytes(a), at = put(b); given.push(at); if (how[1]) given.push(b.length);
+    said.push((a.startsWith("hex:") ? a : JSON.stringify(b.toString())) + " at 0x" + at.toString(16) + (how[1] ? ", " + b.length : ""));
+  }
+  const before = memory && memory.buffer.byteLength <= 1 << 26 ? all().slice() : null;
+  const values = given.map((v, i) => params[i] === "i64" ? BigInt(v) : Number(v));
+  let r; try { r = it.exports[name](...values); } catch (e) { console.log(name + "(" + said.join(", ") + ") stopped: " + e.message + "\n" + String(e.stack).split("\n").filter((x) => x.includes("wasm")).slice(0, 6).join("\n")); process.exitCode = 1; break; }
+  const t = typeof r === "number" ? text(r) : null;
+  console.log(name + "(" + said.join(", ") + ") -> " + (r === undefined ? "nothing" : String(r)) + (typeof r === "number" && r > 255 ? " = 0x" + r.toString(16) : "") + (t ? ", where its memory says " + t : ""));
+  if (before) {                                         // what it left in its memory
+    const m = all(), spots = []; for (let i = 0; i < before.length && spots.length < 9; i++) if (m[i] !== before[i]) { const s = spots.at(-1); if (s && i - s[1] < 16) s[1] = i; else spots.push([i, i]); }
+    for (const [a, b] of spots.slice(0, 8)) console.log("  changed in its memory: 0x" + a.toString(16) + " (" + (b - a + 1) + " bytes): " + hex(m.slice(a, Math.min(b + 1, a + 64))) + (text(a, b - a + 1) ? "  " + text(a, b - a + 1) : ""));
+    if (spots.length > 8) console.log("  [and more]");
+  }
+}
+'''
+
+
+def _run_wasm(p: Path, a: dict, work: Path) -> str:
+    b, args = p.read_bytes(), [str(x) for x in (a.get("args") or [])]
+    m = _wasm(b)
+    funcs = {n: t for n, t in m["exports"].items() if isinstance(t, tuple)}
+    wasi = any(x["module"].startswith("wasi_") for x in m["imports"])
+    program = wasi and "_start" in funcs
+    if not args and not program:
+        sig = lambda n, t: f"  {n}({', '.join(t[0])})" + (f" -> {', '.join(t[1])}" if t[1] else "")
+        return "\n".join(["WebAssembly module. It exports:"] + [sig(n, t) for n, t in list(funcs.items())[:80]] + [f"  {n}: {t}" for n, t in m["exports"].items() if n not in funcs]
+                         + (["It takes from outside: " + ", ".join(f"{x['module']}.{x['name']}" for x in m["imports"][:60])] if m["imports"] else [])
+                         + ['To call a function, give it in args: ["check", "some text"]. A text is put into its memory and passed as its address, or as address and length if the function takes two values for it. '
+                            '"hex:00ff10" are bytes, "text:123" is a number as text. Several calls in a row, on the same memory: ["init", ";", "check", "abc"].'])
+    calls, part = [], []
+    for x in [] if program else args + [";"]:
+        if x != ";":
+            part.append(x)
+        elif part:
+            if part[0] not in funcs:
+                raise ToolError(f"it exports no function '{part[0]}'. It has: {', '.join(list(funcs)[:60]) or 'none'}")
+            calls.append({"name": part[0], "params": funcs[part[0]][0], "args": part[1:]})
+            part = []
+    (work / "run.mjs").write_text(WASM_RUN)
+    job = {"file": str(p), "name": p.name, "wasi": wasi, "program": program, "args": args, "calls": calls, "imports": [x for x in m["imports"] if not x["module"].startswith("wasi_")]}
+    t = clamp(a.get("timeout"), 1, 120, 20)
+    try:
+        rc, o, e = run(["node", "--no-warnings", str(work / "run.mjs"), json.dumps(job)], timeout=t, cwd=str(work), stdin=(a.get("stdin") or "").encode(), env={"PATH": "/usr/bin:/bin", "HOME": str(work)}, allow_fail=True)
+    except ToolError as err:
+        if not hasattr(err, "so_far"):
+            raise
+        rc, (o, e) = None, err.so_far
+    return "\n".join(["runner: node (WebAssembly)", _ended(rc, t), "--- stdout ---", o[-20000:] or "(empty)"] + (["--- stderr ---", e[-6000:]] if e.strip() else []))
+
+
 def t_run(pid, a, out, work):
     if a.get("system"):
         return _boot_kernel(pid, a, work)
@@ -2468,10 +3003,12 @@ def t_run(pid, a, out, work):
         managed = "java"
     elif "PE32" in ft and "MS Windows" in ft:
         return _run_wine(pid, p, a, work)
+    elif "WebAssembly" in ft:
+        return _run_wasm(p, a, work)
     elif "ELF" not in ft:
         script = _script(p)
         if not script:
-            raise ToolError(f"can run ELF executables, scripts (sh, bash, Python, Perl, Node), Windows PE (Wine), .NET assemblies and .jar files; this is: {ft}")
+            raise ToolError(f"can run ELF executables, scripts (sh, bash, Python, Perl, Node), Windows PE (Wine), WebAssembly, .NET assemblies and .jar files; this is: {ft}")
     q = None if managed or script else runner_for(ft)
     exe = work / p.name
     shutil.copy(p, exe)
@@ -2484,6 +3021,7 @@ def t_run(pid, a, out, work):
         if not rc_json.exists():
             rc_json.write_text('{"runtimeOptions":{"tfm":"net10.0","rollForward":"Major","framework":'
                                '{"name":"Microsoft.NETCore.App","version":"6.0.0"}}}')
+    _around(proj(pid), p, work)
     args = [str(x) for x in (a.get("args") or [])]
     t = clamp(a.get("timeout"), 1, 120, 20)
     trace = bool(a.get("trace"))
@@ -2492,7 +3030,7 @@ def t_run(pid, a, out, work):
         cmd = [q] + (["-L", sysroot] if sysroot else []) + (["-strace"] if trace else []) + [str(exe)] + args
     else:
         launch = [script, str(p)] if script else {"dotnet": ["dotnet", str(exe)], "java": ["java", "-jar", str(exe)]}.get(managed, [str(exe)])
-        cmd = (["strace", "-f", "-s", "200", "-o", str(work / "trace.txt")] if trace else []) + launch + args
+        cmd = (["strace", "-f", "-s", "200", "-o", str(work / ".strace")] if trace else []) + launch + args
     stdin = (a.get("stdin") or "").encode()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
     if script:      # started where it lies, so it finds the files beside it; it can't write there
@@ -2505,15 +3043,205 @@ def t_run(pid, a, out, work):
     try:
         rc, o, e = run(cmd, timeout=t, cwd=str(work), stdin=stdin, env=env, allow_fail=True)
     except ToolError as err:
-        return f"{err}"
-    res = [f"runner: {managed or script or q or 'native'}{' + syscall trace' if trace else ''}", f"exit code: {rc}",
+        if not hasattr(err, "so_far"):
+            return f"{err}"
+        rc, (o, e) = None, err.so_far
+    res = [f"runner: {managed or script or q or 'native'}{' + syscall trace' if trace else ''}", _ended(rc, t),
            "--- stdout ---", o[-20000:] or "(empty)"]
     if e.strip():
         res += ["--- stderr ---", e[-20000:]]
-    tf = work / "trace.txt"
+    tf = work / ".strace"
     if tf.exists():
         res += ["--- strace ---", tf.read_text(errors="replace")[-30000:]]
     return "\n".join(res)
+
+
+# ---- gdb: a script inside gdb starts the program, stops it at its first instruction and then gives the model's commands one by one, so
+# x86-64 programs and those of other processors (under qemu) behave the same, and every command stands right above what it printed.
+
+GDB_BLOCKED = ("shell", "!", "pipe", "|", "python", "source", "dump", "restore", "target", "attach", "file ",
+               "exec-file", "symbol-file", "add-symbol-file", "remote")
+GDB_BEFORE = re.compile(r"(un)?set\s+(args|env\w*|cwd|exec-wrapper|startup-with-shell|disable-randomization)\b|cd\b")      # has to come before the start
+GDB_READS = re.compile(r"(x|disas\w*|info\s+(files|functions|symbol|line|variables|types|address|target)|p|print|output|echo|printf|l|list|ptype|whatis|set|show|q|quit)\b")
+GDB_DRIVER = r'''
+import gdb, json, os, re, signal, socket, subprocess, threading, time
+C = json.load(open(os.environ["GDB_JOB"]))
+bias, pid, untouched, running, late = 0, 0, True, False, False
+MOVES = re.compile(r"(c|cont|continue|fg|fin|finish|u|until|adv|advance|j|jump|signal|r|run|start)\b")
+
+
+def out(text):
+    """A line of its own, whatever the program or gdb printed last"""
+    gdb.flush()
+    with open(C["log"], "rb") as f:
+        n = f.seek(0, 2)
+        f.seek(max(0, n - 1))
+        gdb.write(("\n" if n and f.read(1) != b"\n" else "") + text + "\n")
+    gdb.flush()
+
+
+def in_file(address):
+    """-> the offset from $base, for an address as r2 or Ghidra shows it, where nothing is loaded while the program runs"""
+    return next((x for x in (int(address, 16), int(address, 16) - 0x100000) if bias and 0 < x < C["size"]), None)
+
+
+def do(command, quiet=False):
+    try:
+        text = gdb.execute(command, to_string=quiet)
+        gdb.flush()
+        return text or True
+    except (gdb.error, KeyboardInterrupt) as e:
+        if not quiet:
+            m = re.search(r"Cannot access memory at address (0x[0-9a-f]+)", str(e))
+            at = in_file(m[1]) if m else None
+            out(str(e) + (f" (the program was loaded at $base: write $base+{at:#x})" if at else ""))
+    return None
+
+
+def listening(port, p):
+    """Never by connecting: qemu takes exactly one debugger, and a try would be that one."""
+    while p.poll() is None:
+        if any(f":{port:04X} " in x and x.split()[3] == "0A" for x in open("/proc/net/tcp").read().splitlines()[1:]):
+            return True
+        time.sleep(0.02)
+
+
+def begin(typed):
+    """Start the program with these arguments, stopped at its first instruction, and find out where it was loaded"""
+    global bias, pid, untouched
+    if gdb.selected_inferior().pid:
+        do("kill", True)
+    again = []
+    for b in gdb.breakpoints() if bias else ():       # started before: this time it is loaded somewhere else, and they go with it
+        if b.type == gdb.BP_BREAKPOINT and (b.location or "").startswith("*"):
+            again.append((b.location, b.temporary, b.enabled, b.condition, b.commands))
+            b.delete()
+    if C["qemu"]:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = dict(x.split("=", 1) for x in gdb.execute("show environment", to_string=True).splitlines() if "=" in x)
+        p = subprocess.Popen(["/bin/sh", "-c", f"exec {C['qemu'].replace('PORT', str(port), 1)} {typed}"], env=env, stdin=subprocess.DEVNULL)
+        ok = listening(port, p) and do(f"target remote 127.0.0.1:{port}")
+    else:
+        ok = do("starti " + typed)
+    if not ok or not gdb.selected_inferior().pid:
+        return out("[the program could not be started]")
+    untouched, pid = True, p.pid if C["qemu"] else gdb.selected_inferior().pid
+    entry = re.search(r"AT_ENTRY.*?(0x[0-9a-f]+|\d+)\s*$", do("info auxv", True) or "", re.M)
+    bias = int(entry[1], 0) - C["entry"] if entry else 0
+    do(f"set $base = {bias}", True)
+    out(f"[started, stopped at its first instruction. $base = {bias:#x}: " + ("where it was loaded]" if bias else "it has fixed addresses, use them as they are]"))
+    for where, temporary, enabled, condition, commands in again:
+        b = gdb.Breakpoint(where, temporary=temporary)
+        b.enabled, b.condition = enabled, condition
+        if commands:
+            b.commands = commands
+    return True
+
+
+def moves(event):
+    global untouched, running
+    untouched, running = False, True
+
+
+def stopped(event):
+    global running
+    running = False
+    if getattr(event, "exit_code", 0) > 7:       # gdb shows it in octal
+        out(f"[exit code {event.exit_code} in decimal]")
+
+
+def interrupt():
+    global late
+    late = True
+    if command.startswith("while"):         # a loop of steps: gdb itself has to stop it
+        return os.kill(os.getpid(), signal.SIGINT)
+    for _ in range(99):
+        if running:             # qemu only hands on signals that would dump core, any other ends it
+            return os.kill(pid, signal.SIGTRAP if C["qemu"] else signal.SIGINT)
+        time.sleep(0.02)
+
+
+gdb.events.cont.connect(moves)
+gdb.events.stop.connect(stopped)
+gdb.events.exited.connect(stopped)
+do("set breakpoint pending on")
+do("unset environment GDB_JOB")
+if C["sysroot"]:
+    do("set sysroot " + C["sysroot"])
+steps, command = C["steps"], ""
+for command in C["before"]:
+    out("(gdb) " + command)
+    do(command)
+if C["live"] and not begin(C["typed"]):
+    steps = []
+timer = threading.Timer(C["seconds"], interrupt)
+timer.daemon = True
+timer.start()
+for command, how, typed in steps:
+    out("(gdb) " + command.replace("\n", "\n> "))
+    if command in ("q", "quit"):
+        break
+    was = late
+    if late and MOVES.match(command):
+        out(f"[not done: the {C['seconds']} s for this call are over]")
+    elif not how:
+        m = re.match(r"(b|br|break|tb|tbreak)\s+(?:(main)|\*\s*\(?(0x[0-9a-fA-F]+)\)?)(\s.*)?$", command)
+        at = in_file(m[3]) if m and m[3] else None
+        if m and m[2] and not do("info address main", True):
+            out('Function "main" not defined: the program has no symbols. Use addresses from r2 or decompile, or start, which stops at its entry point.')
+        elif at:
+            out(f"[the program was loaded at $base, so this is $base+{at:#x}]")
+            do(f"{m[1]} *($base+{at:#x}){m[4] or ''}")
+        else:
+            do(command)
+    elif (untouched and typed == C["typed"]) or begin(typed):
+        at_main = how == "start" and do("info address main", True)
+        if how == "starti" or how == "start" and not at_main and int(gdb.parse_and_eval("$pc")) == C["entry"] + bias:
+            out("[it is there]" if how == "starti" else "[it is at its entry point already, and has no symbols that say where main is]")
+        else:
+            if how == "start":
+                do("tbreak main" if at_main else f"tbreak *{C['entry'] + bias}", True)
+            do("continue")
+    if late and not was:
+        out(f"[it was still running after {C['seconds']} s, so it was interrupted here]")
+gdb.flush()
+if gdb.selected_inferior().pid:
+    do("kill", True)
+'''
+
+
+def _gdb_steps(cmds, a: dict) -> tuple[list[str], list[list]]:
+    """The model's commands -> those that have to come before the start, and the others as [command, how it starts the program, with which
+    arguments]. Arguments are what 'run …' or 'set args …' say, or args; a redirection after run comes on top of them."""
+    lines = [x.strip() for c in ([cmds] if isinstance(cmds, str) else cmds) for x in str(c).splitlines() if x.strip()]
+    whole, depth = [], 0        # commands … end, while … end and so on are one command
+    for x in lines:
+        if x.startswith(GDB_BLOCKED):
+            raise ToolError(f"gdb command not allowed: {x}")
+        if depth:
+            whole[-1] += "\n" + x
+        else:
+            whole.append(x)
+        word = x.split()[0]
+        depth += (word in ("commands", "if", "while", "define", "document")) - (word == "end" and depth > 0)
+    typed, before, steps = shlex.join(str(x) for x in a.get("args") or []), [], []
+    for c in whole:
+        if m := re.fullmatch(r"set\s+args\b\s*(.*)", c):
+            typed = m[1]
+        m = re.fullmatch(r"(run|r|starti|start)(?:\s+(.*))?", c)
+        if m and m[2]:
+            typed = f"{typed} {m[2]}".strip() if re.match(r"\d?[<>]", m[2]) else m[2]
+        if GDB_BEFORE.match(c) and not any(how for _, how, _ in steps):
+            before.append(c)
+        else:
+            steps.append([c, m and m[1], typed])
+    if a.get("stdin"):
+        for s in steps:
+            if "<" not in re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.", "", s[2]):
+                s[2] = f"{s[2]} < .gdb/input".strip()
+    return before, steps
 
 
 def t_gdb(pid, a, out, work):
@@ -2521,116 +3249,46 @@ def t_gdb(pid, a, out, work):
     ft = filetype(p)
     if "ELF" not in ft:
         raise ToolError(f"gdb debugs ELF executables; this is: {ft}")
-    if "x86-64" not in ft:
-        return _gdb_qemu(pid, p, ft, a, work)
-    exe = work / p.name
-    shutil.copy(p, exe)
-    exe.chmod(0o755)
-    (work / "input.txt").write_text(a.get("stdin") or "")
-    cmds = a.get("commands") or []
-    if isinstance(cmds, str):
-        cmds = [c for c in cmds.splitlines() if c.strip()]
-    gcmd = ["gdb-multiarch", "-batch", "-nx", "-ex", "set pagination off", "-ex", "set confirm off",
-            "-ex", "set disable-randomization on"]
-    for c in cmds:
-        if c.strip().startswith(GDB_BLOCKED):
-            raise ToolError(f"gdb command not allowed: {c}")
-    if any("$base" in c for c in cmds):
-        # Stop at the first instruction, read where the binary got loaded, expose it as $base, then let
-        # the model's own run/start continue the same process (restarting would move the base again).
-        first_run = next((c.strip() for c in cmds if c.strip() and c.split()[0] in ("run", "r", "start")), "run")
-        gcmd += ["-ex", "starti " + first_run.partition(" ")[2], "-ex",
-                 "python m=[l.split()[0] for l in gdb.execute('info proc mappings',to_string=True)"
-                 f".splitlines() if l.strip().endswith('{exe}')]; gdb.execute('set $base='+m[0])",
-                 "-ex", "printf \"[$base = 0x%lx: load address of the binary]\\n\", $base"]
-        cmds = [("continue" if c.strip().split()[0] in ("run", "r", "start") else c)
-                for c in cmds if c.strip() and c.strip().split()[0] != "starti"]
-    for c in cmds:
-        gcmd += ["-ex", c]
-    gcmd += ["--args", str(exe)] + [str(x) for x in (a.get("args") or [])]
-    t = clamp(a.get("timeout"), 1, 180, 60)
-    rc, o, e = run(gcmd, timeout=t, cwd=str(work), env={"PATH": "/usr/bin:/bin", "HOME": str(work)},
-                   allow_fail=True)
-    return (o + ("\n--- stderr ---\n" + e if e.strip() else ""))[-40000:] or "(no output)"
-
-
-GDB_BLOCKED = ("shell", "!", "pipe", "|", "python", "source", "dump", "restore", "target", "attach", "file ",
-               "exec-file", "symbol-file", "add-symbol-file", "remote")
-
-
-def _gdb_qemu(pid, p: Path, ft: str, a: dict, work: Path) -> str:
-    """Non-x86 ELF: run it under qemu-user with its gdb stub on loopback and drive gdb-multiarch."""
-    import socket
-    import subprocess
     q = runner_for(ft)
-    exe = work / p.name
+    before, steps = _gdb_steps(a.get("commands") or [], a)
+    if not steps:
+        raise ToolError("give the gdb commands to run, e.g. ['break *($base+0x12ee)', 'run', 'info registers']")
+    head = p.open("rb").read(64)
+    wide, order = head[4] == 2, "little" if head[5] == 1 else "big"
+    exe, own = work / p.name, work / ".gdb"
     shutil.copy(p, exe)
     exe.chmod(0o755)
-    cmds = a.get("commands") or []
-    if isinstance(cmds, str):
-        cmds = [c for c in cmds.splitlines() if c.strip()]
-    for c in cmds:
-        if c.strip().startswith(GDB_BLOCKED):
-            raise ToolError(f"gdb command not allowed: {c}")
-    with socket.socket() as so:
-        so.bind(("127.0.0.1", 0))
-        port = so.getsockname()[1]
-    sysroot = str(resolve(pid, a["sysroot"])) if a.get("sysroot") else None
-    (work / "input.txt").write_text(a.get("stdin") or "")
-    qcmd = [q, "-g", str(port)] + (["-L", sysroot] if sysroot else []) + [str(exe)] + [str(x) for x in (a.get("args") or [])]
-    pout = open(work / "prog.out", "wb")
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
-    proc = subprocess.Popen(qcmd, cwd=str(work), stdin=open(work / "input.txt", "rb"), stdout=pout,
-                            stderr=subprocess.STDOUT, env=env, start_new_session=True)
-    try:
-        # the program is already started (stopped at its first instruction): run/start mean continue
-        body = [("continue" if c.strip().split()[0] in ("run", "r", "start", "starti") else c)
-                for c in cmds if c.strip()]
-        base_py = ("python\n"
-                   "import re\n"
-                   "b=0\n"
-                   "try:\n"
-                   "    av=gdb.execute('info auxv',to_string=True)\n"
-                   "    ent=int(re.search(r'AT_ENTRY\\s.*?(0x[0-9a-f]+)',av).group(1),16)\n"
-                   "    st=int(re.search(r'Entry point: (0x[0-9a-f]+)',gdb.execute('info files',to_string=True)).group(1),16)\n"
-                   "    b=ent-st\n"
-                   "except Exception:\n"
-                   "    pass\n"
-                   "gdb.execute('set $base=%d' % b)\n"
-                   "end\n")
-        script = work / "cmds.gdb"
-        script.write_text("set pagination off\nset confirm off\nset architecture auto\n"
-                          f"target remote 127.0.0.1:{port}\n" + base_py +
-                          'printf "[$base = 0x%lx: load address of the binary (0 if not position-independent)]\\n", $base\n' +
-                          "\n".join(body) + "\n")
-        import time as _t
-        # Wait for the stub to listen. Never probe it by connecting: qemu accepts exactly one debugger
-        # connection, so a probe would take gdb's place and let the program run free.
-        want = f":{port:04X} "
-        for _ in range(100):
-            try:
-                if any(want in ln and ln.split()[3] == "0A" for ln in open("/proc/net/tcp").read().splitlines()[1:]):
-                    break
-            except OSError:
-                _t.sleep(0.5)
-                break
-            if proc.poll() is not None:
-                break
-            _t.sleep(0.05)
-        t = clamp(a.get("timeout"), 1, 180, 60)
-        rc, o, e = run(["gdb-multiarch", "-batch", "-nx", "-x", str(script), str(exe)], timeout=t,
-                       cwd=str(work), env=env, allow_fail=True)
-    finally:
+    own.mkdir()
+    (own / "input").write_text(a.get("stdin") or "")
+    _around(proj(pid), p, work)
+    t = clamp(a.get("timeout"), 1, 180, 60)
+    sysroot = str(resolve(pid, a["sysroot"])) if a.get("sysroot") and q else None
+    job = {"log": str(own / "log"), "steps": steps, "before": before, "seconds": t, "size": p.stat().st_size, "sysroot": sysroot,
+           "typed": next((typed for _, how, typed in steps if how), steps[-1][2]),
+           "live": any(how or "$" in c or not GDB_READS.match(c) for c, how, _ in steps),        # only looking at the file needs no running program
+           "entry": int.from_bytes(head[24:32] if wide else head[24:28], order),
+           "qemu": q and shlex.join([q, "-g", "PORT", *(["-L", sysroot] if sysroot else []), str(exe)])}
+    (own / "job.json").write_text(json.dumps(job))
+    (own / "driver.py").write_text(GDB_DRIVER)
+    with open(own / "log", "ab") as log:         # gdb and the program write to one file, so everything stands where it happened
+        g = subprocess.Popen(["gdb-multiarch", "-batch", "-nx", "-x", str(own / "driver.py"), str(exe)], cwd=str(work), stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=log, env={"PATH": "/usr/bin:/bin", "HOME": str(work), "GDB_JOB": str(own / "job.json")}, start_new_session=True)
+        end, why = time.time() + t + 5, ""
         try:
-            os.killpg(proc.pid, 9)
-        except Exception:
-            pass
-        proc.wait(timeout=10)
-        pout.close()
-    prog = (work / "prog.out").read_text(errors="replace")
-    head = f"[{q} gdb stub; {ft.split(',')[1].strip() if ',' in ft else ft}]\n"
-    return (head + o + ("\n--- gdb stderr ---\n" + e if e.strip() else "") +
-            ("\n--- program output ---\n" + prog[-8000:] if prog.strip() else ""))[-40000:]
+            while g.poll() is None and not why:
+                time.sleep(0.05)
+                why = f"stopped after {t} s" if time.time() > end else "stopped: more than 64 MB of output" if os.fstat(log.fileno()).st_size > 64 << 20 else ""
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(g.pid, 9)
+            g.wait()
+    text = (own / "log").read_text(errors="replace")
+    if len(text) > 40000:
+        text = text[:10000] + f"\n[{len(text) - 40000} characters left out]\n" + text[-30000:]
+    text = re.sub(r"(?m)^(qemu-.*Terminated via GDBstub|warning: Error disabling address space randomization.*|\[Thread debugging using .*|Using host libthread_db .*|\n?Program stopped\.\n0x.*)\n|^0x.*\n(?=\[started, )", "", text)
+    if q and not sysroot and "Could not open '/lib" in text:
+        text += "\n[it needs the libraries of its own system: give sysroot=<the folder with its extracted root filesystem>]"
+    return f"[{ft.split(',')[1].strip()}" + (f", run by {q}" if q else "") + "]\n" + text + (f"\n[{why}]" if why else "")
 
 
 # ---------------------------------------------------------------- managed code: Java/Android, .NET
@@ -2836,7 +3494,7 @@ def t_decompile_managed(pid, a, out, work):
             parts.append(f"// ==== {r} ({len(src)} chars) ====\n{body}"
                          + (f"\n// [{more} more chars: call again with offset={start + len(body)}]" if more > 0 else ""))
         extra = f"\n[{len(hits) - 3} more matches: {', '.join(r for r, _ in hits[3:12])}]" if len(hits) > 3 else ""
-        return note + "\n".join(parts) + extra
+        return note + "\n".join(parts) + extra + (_wasm_data(p.read_bytes()) if kind == "wasm" else "")
     import sys as _sys
     std = set(getattr(_sys, "stdlib_module_names", ())) | {"pyimod01_archive", "pyimod02_importers",
                                                           "pyimod03_ctypes", "pyimod04_pywin32", "pyiboot01_bootstrap"}
@@ -2873,6 +3531,10 @@ def t_decompile_managed(pid, a, out, work):
     if man:
         head += "AndroidManifest.xml (start):\n" + man.read_text(errors="replace")[:3000] + "\n----\n"
     lines = [f"{r}\t{f.stat().st_size} bytes" for r, f in sorted(app, key=lambda x: x[0])][:600]
+    if kind == "wasm":
+        small = next((f for _, f in app if f.suffix == ".dcmp" and f.stat().st_size <= 12000), None)
+        return head + "\n".join(lines) + (f"\n\n// ==== {small.name} ====\n{small.read_text(errors='replace')}" if small else "") + _wasm_data(p.read_bytes()) + \
+            "\n\nCall again with class=<name> to read " + ("the other one" if small else "one") + ", or grep=<regex> to search both. run calls its functions."
     return head + "\n".join(lines) + ("\n[list truncated at 600]" if len(app) > 600 else "") + \
         "\nCall again with class=<name or path> to read one, or grep=<regex> to search all sources."
 

@@ -15,6 +15,7 @@ services:
       VRAM_GB: "12"        # usable GPU memory, RTX 2070 + P2000
       RESERVE_GB: "6"      # RAM the pre-flight check always leaves for other services
       KEEP_ALIVE: "30m"    # unload the model after 30 min idle
+      DRAFT_TOKENS: "1"    # how many words ahead a model guesses that can (Qwen 4); empty: as its makers set it (4, a third slower here)
       SEARX_URL: http://rebench-searxng:8080
       COCKPIT_PORT: "${COCKPIT_PORT-9090}"   # where the button "Go in and look" leads; empty: no Cockpit here
     volumes:

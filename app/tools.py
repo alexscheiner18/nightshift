@@ -80,7 +80,7 @@ SCHEMAS = [
         "'pdf @ main' disassemble function, 'pdc @ fcn' rough pseudo-C, 'axt @ addr' xrefs to, 'axf @ addr' "
         "xrefs from, 'px 64 @ addr' hex, 'pz @ addr' string at addr, '/ text' search, '/x 9090' hex search, "
         "'af @ addr' define a function, 'pd 40 @ addr' N instructions. Filter with ~ (afl~main), no pipes. "
-        "For raw firmware blobs set arch (arm, mips, x86, ppc, riscv...), bits (16/32/64) and base_address.",
+        "For raw firmware blobs set arch (arm, mips, x86, ppc, riscv...), bits (16/32/64) and base_address (not for ARM Cortex-M firmware: it is recognized).",
         {"path": P, "command": S, "arch": S, "bits": I,
          "base_address": {"type": "string", "description": "Load address for raw blobs, e.g. 0x08000000"}},
         ["path", "command"]),
@@ -90,7 +90,7 @@ SCHEMAS = [
         "decompiled C, followed by the actual bytes of every global variable/array the function references "
         "(so you can read keys, tables and secrets directly). The first call on a file runs full Ghidra analysis (can take 1-20 minutes for big static binaries); later calls "
         "are instant. ONLY for raw blobs (not ELF/PE/Mach-O, which are detected automatically) give processor (Ghidra language id, e.g. 'ARM:LE:32:v7', "
-        "'MIPS:BE:32:default', 'x86:LE:32:default') and base_address.",
+        "'MIPS:BE:32:default', 'x86:LE:32:default') and base_address; ARM Cortex-M firmware is recognized and needs neither.",
         {"path": P, "function": S, "processor": S, "base_address": S}, ["path"]),
     _fn("decompile_managed", "Decompile managed code and bytecode to readable source: Java/Android (APK, DEX, JAR, AAR, .class) with jadx, .NET assemblies (C#/VB EXE or DLL with a CLR header) with ILSpy, Python .pyc (pycdc; a .pyasm disassembly where it fails), JavaScript (beautified), WebAssembly .wasm (wasm-decompile + .wat), or a whole extracted FOLDER of .pyc/.js/.wasm (e.g. a PyInstaller or Electron extraction). Use this instead of decompile for those. Without class/grep: lists the app's source files (library packages hidden) and, for APKs, the start of AndroidManifest.xml. class=<name, full name or path part>: returns that class's source (page long ones with offset). grep=<regex>: searches all decompiled sources (libraries included), e.g. for keys, URLs, crypto calls or native method declarations. First call decompiles the whole file (seconds to a few minutes); later calls are instant.",
         {"path": P, "class": S, "grep": S, "offset": I}, ["path"]),
@@ -149,15 +149,20 @@ SCHEMAS = [
     # ---- compute and run (isolated sandbox, no network)
     _fn("python", "Run a Python 3 script for exact computation: decoding/decrypting bytes, XOR, checksums, "
         "struct unpacking, emulating snippets. ALWAYS use this instead of doing byte math in your head. "
-        "Project files are readable under os.environ['PROJECT']. Libraries: capstone, unicorn, pycryptodome "
+        "It starts in a folder with the project's files, so open('name') works; they are read-only. "
+        "What you write to ./out/ is saved to the project's out/ (the same path replaces the file); variables and other files are gone after the call. Libraries: capstone, unicorn, pycryptodome "
         "(Crypto), pyelftools, lief, z3 (constraint solving), numpy, scipy, Pillow (PIL), scapy, cantools (CAN/DBC). "
-        "Via subprocess: aarch64-linux-gnu-gcc/g++ (-static for standalone programs), vol --offline (Volatility 3, "
+        "It has 4 processor cores. To search for a key or password, multiprocessing.Pool with the ready ciphers and hashes is enough: about 300,000 RC4 or AES "
+        "keys (Crypto; ARC4 has drop=) or 3 million hashes (hashlib) a second, so 3 unknown key bytes take a minute. For larger searches gcc -O2 via subprocess, "
+        "with -lcrypto, is 10 times as fast. Also via subprocess: aarch64-linux-gnu-gcc/g++ (-static for standalone programs), vol --offline (Volatility 3, "
         "supply matching symbols), cve-bin-tool --offline for defensive inventory with a trusted database imported "
-        "in the same job. Files written to ./out/ are saved to the project. Print your results.",
-        {"code": S, "timeout": I}, ["code"]),
-    _fn("run", "Execute a program in an isolated sandbox (no network) and capture stdout/stderr/exit code: ELF binaries, "
-        "scripts (sh, bash, Python, Perl, Node), .NET assemblies (.dll/.exe, run with dotnet), .jar files, and Windows PE programs (.exe, under Wine: "
-        "console programs; trace=true shows DLL loads, file and registry access). "
+        "in the same job. Print your results.",
+        {"code": S, "timeout": {"type": "integer", "description": "seconds, default 60, at most 300"}}, ["code"]),
+    _fn("run", "Execute a program in an isolated sandbox (no network) and capture stdout/stderr/exit code. It starts in a folder with the files beside it and "
+        "the project's, so it finds them by name; what it writes there is not kept. ELF binaries, "
+        "scripts (sh, bash, Python, Perl, Node), .NET assemblies (.dll/.exe, run with dotnet), .jar files, WebAssembly (.wasm: args = the exported "
+        "function and what it gets, a text is put into its memory; without args it lists them), and Windows PE programs (.exe, under Wine: "
+        "console programs; trace=true lists which files it reads and writes, what it sets in the registry and starts). "
         "Non-x86-64 binaries (ARM, MIPS, PPC, RISC-V...) run under QEMU; give sysroot (an extracted firmware "
         "root folder) for dynamically linked ones. trace=true logs syscalls. Use it to verify conclusions, "
         "e.g. try a recovered password. For full-system Linux boot set system and path to a matching kernel "
@@ -165,20 +170,19 @@ SCHEMAS = [
         "include console=ttyAMA0 for ARM or console=ttyS0 otherwise). Serial log only, 512 MiB, max 90s. "
         "Omit args, stdin, sysroot and trace for system boot.",
         {"path": P, "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "sysroot": S,
-         "trace": {"type": "boolean"}, "timeout": I,
+         "trace": {"type": "boolean"}, "timeout": {"type": "integer", "description": "seconds, default 20, at most 120"},
          "system": {"type": "string", "enum": ["arm", "aarch64", "mips", "mipsel", "x86_64"]},
          "initrd": P, "disk": P, "append": S}, ["path"]),
     _fn("gdb", "Debug an ELF binary with gdb in batch mode (sandboxed): x86-64 natively; ARM, AArch64, MIPS, "
-        "RISC-V, PowerPC and others under qemu's gdb stub (the program is already stopped at its first "
-        "instruction, 'run' continues it; a dynamically linked firmware binary needs sysroot=<its extracted root "
-        "filesystem>). Give a list of gdb commands, e.g. "
-        "['break *0x401136', 'run', 'info registers', 'x/16bx $rsp']. Program stdin comes from 'stdin' "
-        "(use 'run < input.txt'). Address randomization is on, so for PIE binaries write addresses relative "
-        "to $base, the load address: Ghidra address 0x1012ee (base 0x100000) or r2 address 0x12ee is "
-        "'break *($base+0x12ee)'. E.g. ['break *($base+0x12ee)', 'run', 'x/78bx $rsp+0x60', 'x/s $rdi']. "
-        "Useful to dump a buffer after the program decrypted it.",
+        "RISC-V, PowerPC and others with qemu (a dynamically linked firmware binary needs sysroot=<its extracted root "
+        "filesystem>). Give a list of gdb commands, e.g. ['break *($base+0x12ee)', 'run', 'x/78bx $rsp+0x60', 'x/s $rdi']; "
+        "the result shows each one with what it printed. Every call starts the program anew: put the breakpoints, run and all "
+        "you want to see in one list. The program's arguments: args, or 'run ONE TWO'. stdin: what it reads. Write addresses "
+        "as $base+address, because a PIE binary is loaded somewhere else each time: r2 address 0x12ee or Ghidra address "
+        "0x1012ee (base 0x100000) is $base+0x12ee. In a binary with fixed addresses $base is 0, so $base+0x401136 is right "
+        "there. Useful to dump a buffer after the program decrypted it.",
         {"path": P, "commands": {"type": "array", "items": {"type": "string"}},
-         "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "timeout": I, "sysroot": S},
+         "args": {"type": "array", "items": {"type": "string"}}, "stdin": S, "timeout": {"type": "integer", "description": "seconds, default 60, at most 180"}, "sysroot": S},
         ["path", "commands"]),
     _fn("xrefs", "Ghidra cross-references and call trees (uses the decompile analysis). mode refs (default): for a "
         "function, who calls it (with call sites), what it calls, and the globals/strings it reads or writes; for "
@@ -202,10 +206,10 @@ SCHEMAS = [
     _fn("svd", "Microcontroller register maps (CMSIS-SVD) for firmware: turn addresses like 0x40021000 into "
         "RCC.CR with field names. chip=<STM32F103, STM32F4xx, nrf52840, rp2040, esp32, ATSAMD21, LPC1768, "
         "GD32VF103... (mode chips lists all)> or svd=<a vendor .svd in the project>. mode lookup: addresses=[hex "
-        "values, or names like 'USART2.BRR'] -> register + fields. mode peripherals: list peripherals with base "
+        "values, or names like 'USART2.BRR'] -> register + fields, with what each does when you ask for up to 6. mode peripherals: list peripherals with base "
         "addresses (grep filters). mode scan: path=<firmware> finds every 32-bit constant that points at a "
         "peripheral register (bases only). mode accesses (best for ARM Cortex-M firmware): path=<firmware>, "
-        "base_address (default 0x08000000) follows base+offset arithmetic through the code and lists every "
+        "base_address (default: what its vector table says) follows base+offset arithmetic through the code and lists every "
         "register read/write with the bits set, e.g. 'W USART2.BRR = 0x271'. Never name a peripheral from "
         "memory: take it from this tool.",
         {"chip": S, "svd": S, "mode": {"type": "string", "enum": ["accesses", "lookup", "peripherals", "scan", "chips"]},
@@ -380,7 +384,9 @@ def schemas(run_id: int | None = None) -> list[dict]:
     r = db.one("SELECT project_id FROM runs WHERE id=?", run_id) if run_id else None
     if not r:
         return out
-    out = out + vm.schemas(r["project_id"])
+    if machine := vm.schemas(r["project_id"]):       # two computers: the tools that could be either say where they work
+        out = [{**s, "function": {**s["function"], "description": "Works in the sandbox, not in the virtual machine (vm_run does that). " + s["function"]["description"]}}
+               if s["function"]["name"] in ("python", "run", "app_test") else s for s in out] + machine
     return out + mcp_client.schemas(r["project_id"], {s["function"]["name"] for s in out})
 
 # ---------------------------------------------------------------- local tools
@@ -412,13 +418,16 @@ def t_record_finding(pid, run_id, title, detail, evidence, confidence="medium", 
     ids = [int(e) for e in (evidence or [])]
     if not ids:
         raise ToolError("a finding needs at least one evidence step id")
-    ok = {r["id"] for r in db.q(
-        f"SELECT s.id FROM steps s JOIN runs r ON r.id=s.run_id WHERE r.project_id=? "
-        f"AND s.kind='tool_result' AND s.id IN ({','.join('?' * len(ids))})", pid, *ids)}
-    bad = [i for i in ids if i not in ok]
+    steps = {r["id"]: r for r in db.q(
+        f"SELECT s.id, s.kind, s.tool FROM steps s JOIN runs r ON r.id=s.run_id WHERE r.project_id=? "
+        f"AND s.id IN ({','.join('?' * len(ids))})", pid, *ids)}
+    # A call that failed shows something too ("the port is busy"); the model's own notes do not
+    shows = lambda s: s and s["kind"] in ("tool_result", "tool_error") and s["tool"] not in ("record_finding", "remember")
+    bad = [i for i in ids if not shows(steps.get(i))]
     if bad:
-        raise ToolError(f"evidence step(s) {bad} are not successful tool results in this project; "
-                        f"cite the [step N] numbers shown on tool results")
+        what = lambda s: f"your own {s['tool']} call" if s and s["tool"] and not shows(s) else "not the result of a tool"
+        raise ToolError("not evidence: " + "; ".join(f"step {i} is {what(steps.get(i))}" for i in bad) + ". Cite the [step N] numbers shown on tool results, "
+                        "of the calls where it can be seen")
     if confidence not in ("low", "medium", "high"):
         confidence = "medium"
     note = ""
@@ -605,9 +614,12 @@ def execute(pid: int, run_id: int, name: str, args: dict) -> str:
             else:
                 args["_uploads"] = [f["name"] for f in creator.added(pid)]
         try:
-            return sandbox.call(pid, name, args, TIMEOUTS.get(name, 200))
+            out = sandbox.call(pid, name, args, TIMEOUTS.get(name, 200))
         except sandbox.SandboxError as e:
             raise ToolError(str(e))
+        if name == "python" and "[exit code" in out and re.search(rf"No such file or directory: '{vm.FOLDER}|No module named 'gi'", out) and vm.names(pid):
+            out += "\n(This ran in the sandbox, not in the virtual machine: use vm_run for that.)"
+        return out
     try:
         out = mcp_client.call(pid, run_id, name, args)
     except mcp_client.McpError as e:

@@ -686,6 +686,20 @@ async def create_run(pid: int, body: NewRun):
     return {"id": rid}
 
 
+@app.post("/api/runs/{rid}/say")
+def say_to_run(rid: int, body: NewRun):
+    """Something for a run that is at work: the model reads it before its next step."""
+    if not body.prompt.strip():
+        raise HTTPException(400, "empty message")
+    with agent.SAY:
+        r = db.one("SELECT status FROM runs WHERE id=?", rid)
+        if not r:
+            raise HTTPException(404)
+        if r["status"] not in ("queued", "running"):
+            raise HTTPException(409, "it has just finished")
+        return {"id": db.add_step(rid, "said", body.prompt.strip())}
+
+
 @app.post("/api/runs/{rid}/cancel")
 def cancel(rid: int):
     r = db.one("SELECT status FROM runs WHERE id=?", rid)
@@ -1171,7 +1185,7 @@ def report(pid: int):
         out += [f"### #{f['id']} {f['title']}  ({f['confidence']} confidence)", "", f["detail"], "",
                 "Evidence:", ""]
         for sid in f["evidence"]:
-            s = db.one("SELECT tool,args,full FROM steps WHERE id=?", sid)
+            s = db.one("SELECT tool, args, coalesce(full, content) AS full FROM steps WHERE id=?", sid)
             if s:
                 args = json.loads(s["args"]) if s["args"] else {}
                 body = (s["full"] or "")[:1500]
@@ -1180,6 +1194,8 @@ def report(pid: int):
     for r in db.q("SELECT * FROM runs WHERE project_id=? ORDER BY id", pid):
         out += [f"### Run {r['id']} — {r['status']} ({r['model']}, {r['num_ctx'] // 1024}K)", "",
                 f"**Q:** {r['prompt']}", ""]
+        for s in db.q("SELECT content FROM steps WHERE run_id=? AND kind='said' ORDER BY id", r["id"]):
+            out += [f"**Said while it worked:** {s['content']}", ""]
         if r["answer"]:
             out += [r["answer"], ""]
         if r["error"]:

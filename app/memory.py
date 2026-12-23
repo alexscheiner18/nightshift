@@ -304,6 +304,8 @@ def reflection_input(run_id: int) -> str | None:
     for s in steps:
         if s["kind"] == "tool_call":
             traj.append(f"> {s['tool']} {(s['args'] or '')[:160]}")
+        elif s["kind"] == "said":
+            traj.append(f"  THE USER SAID: {(s['content'] or '')[:400]}")
         elif s["kind"] == "tool_error":
             traj.append(f"  ERROR: {(s['content'] or '')[:220]}")
         elif s["kind"] == "tool_result":

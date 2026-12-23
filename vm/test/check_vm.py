@@ -71,6 +71,8 @@ def commands():
     ok("quotes and special characters arrive as they are", run("printf '%s|' \"a b\" 'c\"d' $((2+3)) 'ü€'; echo \"$HOME\"")["out"] == 'a b|c"d|5|ü€|/root\n')
     x = run("sleep 30; echo late", timeout=1)
     ok("a command that takes too long is ended", x["code"] == 124 and "late" not in x["out"], x)
+    x = run("python3 -c \"import time; print('begun'); time.sleep(30)\"", timeout=1)
+    ok("... what a script had printed until then is there", x["code"] == 124 and "begun" in x["out"], x)
     t = time.time()
     x = run("(sleep 300; echo x) & echo started")
     ok("a program left in the background doesn't hold things up", x["out"] == "started\n" and time.time() - t < 3, x)
@@ -78,6 +80,8 @@ def commands():
     post("end")
     time.sleep(0.5)
     ok("ending everything ends it", run("pgrep -c -f '^sleep 300$'")["out"].strip() == "0")
+    x = run("pgrep -fc no_such_app.py; pkill -f no_such_app.py; pkill -f 'REBENCH|loginctl'; echo alive\ncat <<'REBENCH'\n$HOME\nREBENCH\necho \"$0\" $#")
+    ok("it can look for and end programs by name without finding itself", x["code"] == 0 and x["out"].startswith("0\nalive\n$HOME\n/run/rebench/"), x)
     x = run("head -c 3000000 /dev/zero | tr '\\0' x; echo END")
     ok("very long output: the end is kept", x["out"].endswith("xEND\n") and len(x["out"]) == 400_000 and x["left_out"][0] > 2_500_000, (len(x["out"]), x["left_out"]))
     ok("binary output doesn't break it", run("head -c 2000 /dev/urandom")["code"] == 0)
@@ -159,7 +163,7 @@ def screen():
     r = call("GET", "screen")
     w, h = struct.unpack(">II", r.content[16:24])
     ok(f"a picture of {w} x {h} in {time.time() - t:.2f} s", r.content[:8] == b"\x89PNG\r\n\x1a\n" and w >= 640)
-    run("rm -f /tmp/typed*")
+    run("rm -f /tmp/typed*; pkill weston-terminal; sleep 0.5")       # one that is still open from the last time may not be the one that gets the keys
     chars = "".join(map(chr, range(32, 127)))
     t = time.time()                  # the panel may not be there yet when the desktop is
     while not run("pgrep -u tester bash")["out"].strip() and time.time() - t < 40:
@@ -183,6 +187,12 @@ def screen():
     ok("a key that can't be held is refused", C.post(f"/vm/{N}/act", json={"actions": [{"click": [10, 10], "hold": "a"}]}).status_code == 400 == C.post(f"/vm/{N}/act", json={"actions": [{"type": "x", "hold": "ctrl"}]}).status_code)
     ok("a drag that ends outside the screen is refused before it begins", C.post(f"/vm/{N}/act", json={"actions": [{"drag": [10, 10, w + 5, 5]}]}).status_code == 400)
     ok("a click outside the screen is refused", C.post(f"/vm/{N}/act", json={"actions": [{"click": [w + 5, 5]}]}).status_code == 400)
+    ok("... also when it is told how large the screen is", C.post(f"/vm/{N}/act", json={"actions": [{"click": [w + 5, 5]}], "size": [w, h]}).status_code == 400)
+    ok("nonsense for a size is ignored", all(C.post(f"/vm/{N}/act", json={"actions": [{"move": [w - 1, h - 1]}], "size": x}).status_code == 200 for x in ("big", [0, 0], [w], [1.5, 2], [1 << 40, 9], None)))
+    secs = lambda **k: min(b - a for a, _, b in ((time.time(), C.post(f"/vm/{N}/act", json={"actions": [{"move": [10, 10]}], **k}), time.time()) for _ in range(3)))
+    slow, fast = secs(), secs(size=[w, h])
+    ok(f"told the size it is faster, it needs no picture then: {fast:.2f} s instead of {slow:.2f} s", fast < slow, (fast, slow))
+    ok("the keys for a screenshot and so on are known", all(C.post(f"/vm/{N}/act", json={"actions": [{"key": k}, {"key": "Escape"}]}).status_code == 200 for k in ("Print", "Page_Up", "ArrowDown", "ctrl+plus")))
     ok("an unknown key is refused", C.post(f"/vm/{N}/act", json={"actions": [{"key": "Hyper"}]}).status_code == 400)
     ok("an unknown action is refused", C.post(f"/vm/{N}/act", json={"actions": [{"shell": "id"}]}).status_code == 400)
 

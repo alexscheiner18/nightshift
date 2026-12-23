@@ -76,7 +76,7 @@ async function api(method, path, body, isForm) {
   if (!r.ok) {
     let msg = r.status + " " + r.statusText;
     try { msg = whatsWrong(await r.json()) || msg; } catch {}
-    throw new Error(capital(msg));
+    throw Object.assign(new Error(capital(msg)), { status: r.status });
   }
   return (r.headers.get("content-type") || "").includes("json") ? r.json() : r.text();
 }

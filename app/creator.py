@@ -125,11 +125,19 @@ def check_tool(pid: int, name: str, analysis_tools: set):
                        "missing something, say so in your answer (the user can run a new spec step).")
 
 
+def goes_on(pid: int) -> bool:
+    """Does the build run follow the run that is ending? It does after a spec run that wrote its spec."""
+    return STAGE.get(pid) == "spec" and (app_dir(pid) / SPEC).is_file()
+
+
 def after_run(pid: int, run_id: int, status: str, request: str) -> int | None:
     """After a successful spec run, queue the build run. -> new run id."""
-    st = STAGE.pop(pid, None)
-    if st != "spec" or status != "done" or not (app_dir(pid) / SPEC).is_file():
+    on = goes_on(pid)
+    STAGE.pop(pid, None)
+    if status != "done" or not on:
         return None
+    for s in db.q("SELECT content FROM steps WHERE run_id=? AND kind='said' ORDER BY id", run_id):
+        request += f"\nWhile the spec was written, the user added: {s['content']}"
     p = db.one("SELECT model, num_ctx, num_gpu FROM projects WHERE id=?", pid)
     prompt = (f"Build the app described in {SPEC} (clean room: work only from the spec, not from the original app). "
               f"Stop as soon as tests for everything in the spec pass. The user's request was:\n{request}")

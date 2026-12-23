@@ -4,9 +4,12 @@ Every phase is explicit and visible (queued -> loading model -> reading context 
 thinking -> writing -> running tool -> done/failed/cancelled), and every step is
 saved before the next one starts."""
 import asyncio
+import base64
 import json
 import os
 import re
+import struct
+import threading
 import time
 
 import httpx
@@ -25,6 +28,10 @@ import tools
 OLLAMA = os.environ.get("OLLAMA_URL", "http://host.docker.internal:11434")
 KEEP_ALIVE = os.environ.get("KEEP_ALIVE", "30m")
 NUM_THREAD = int(os.environ.get("NUM_THREAD", "8"))
+# How many words ahead a model guesses that can (it checks each of them, so this changes how fast it is, not how good). Empty: as its makers set it.
+# Qwen 4 on this server, mostly on the processor: 33 tokens a second with 1, 30 with 2, 24 with 3, 21 with their 4, 27 without. Reading in larger
+# portions (num_batch) was tried too: the graphics card ran out of memory.
+DRAFT_TOKENS = os.environ.get("DRAFT_TOKENS", "1")
 MAX_TURNS = int(os.environ.get("MAX_TURNS", "80"))
 APP_TURNS = int(os.environ.get("APP_TURNS", "120"))   # building takes more steps than looking: write, test, fix, look again
 ROOM = 0.7        # of the context: from here on older tool results are shortened (get_output shows them in full again)
@@ -35,16 +42,35 @@ RESERVE_GB = float(os.environ.get("RESERVE_GB", "6"))  # RAM always left for oth
 LIVE: dict[int, dict] = {}   # run_id -> live state for the UI
 CANCEL: set[int] = set()
 QUEUE: asyncio.Queue = asyncio.Queue()
+SAY = threading.Lock()       # what the user writes while it works gets in before the run ends, or not at all
 
 client = httpx.AsyncClient(base_url=OLLAMA, timeout=httpx.Timeout(30, connect=5))
 NUM_GPU: dict[int, int | None] = {}  # run_id -> forced GPU layer count (None = Ollama decides)
+PACE: dict[int, dict] = {}           # run_id -> what makes its model faster: the same in every request, or Ollama loads the model again
+ABOUT: dict[str, dict] = {}
 
 
 def options(run_id: int, num_ctx: int) -> dict:
-    o = {"num_ctx": num_ctx, "num_thread": NUM_THREAD}
+    o = {"num_ctx": num_ctx, "num_thread": NUM_THREAD, **PACE.get(run_id, {})}
     if NUM_GPU.get(run_id) is not None:
         o["num_gpu"] = NUM_GPU[run_id]
     return o
+
+
+async def about(model: str) -> dict:
+    """What Ollama knows about a model: whether it can look at images, and whether it guesses its next words ahead. Asked once."""
+    if model not in ABOUT:
+        try:
+            d = (await client.post("/api/show", json={"model": model})).raise_for_status().json()
+            ABOUT[model] = {"vision": "vision" in (d.get("capabilities") or []),
+                            "ahead": any(k.endswith(".nextn_predict_layers") and v for k, v in (d.get("model_info") or {}).items())}
+        except Exception:
+            return {}
+    return ABOUT[model]
+
+
+async def pace(model: str) -> dict:
+    return {"draft_num_predict": int(DRAFT_TOKENS)} if DRAFT_TOKENS and (await about(model)).get("ahead") else {}
 
 
 class RunError(Exception):
@@ -173,9 +199,10 @@ def earlier(pid: int, task: str, n: int = 3) -> str:
     """The last questions and what was answered: without them "now change that" or "explain it simpler" makes no sense.
     Not when the same thing is asked once more: that is meant to be a fresh start."""
     words = lambda t: " ".join(t.lower().split())
-    rows = [r for r in db.q("SELECT prompt, answer FROM runs WHERE project_id=? AND status NOT IN ('queued','running') ORDER BY id DESC LIMIT 12", pid)
+    rows = [r for r in db.q("SELECT id, prompt, answer FROM runs WHERE project_id=? AND status NOT IN ('queued','running') ORDER BY id DESC LIMIT 12", pid)
             if words(r["prompt"]) != words(task)][:n]
-    L = [f"The user: {story.cut(r['prompt'], 600)}\nYou: {story.cut(r['answer'], 500 if i else 1500) if r['answer'] else '(stopped before an answer)'}" for i, r in enumerate(rows)]
+    also = lambda r: "".join(f"\nThe user, while you worked: {story.cut(s['content'], 300)}" for s in db.q("SELECT content FROM steps WHERE run_id=? AND kind='said' ORDER BY id DESC LIMIT 5", r["id"])[::-1])
+    L = [f"The user: {story.cut(r['prompt'], 600)}{also(r)}\nYou: {story.cut(r['answer'], 500 if i else 1500) if r['answer'] else '(stopped before an answer)'}" for i, r in enumerate(rows)]
     return "What the user asked before in this project, oldest first, and your answers (shortened; check again what your new answer depends on):\n" + "\n".join(L[::-1]) + "\n\n" if L else ""
 
 
@@ -213,8 +240,8 @@ main via the entry point (decompile the entry function: the first argument to __
 and decompile it by address; decompile works on ANY code address. Recognise standard algorithms from their \
 shape (e.g. a 256-entry swap loop then a keystream XOR is RC4) and re-implement them in python with the \
 real key and data rather than reverse-engineering the optimised assembly. Each decompiled function ends \
-with the actual bytes of the globals it uses, so read them there; for any other global use read_symbol. \
-Never guess file offsets to hexdump: follow symbols and references. Use r2 for disassembly and xrefs \
+with the globals it uses, their actual bytes and their offset in the file (for python), so read them there; for any \
+other global use read_symbol. Never guess file offsets: follow symbols and references. Use r2 for disassembly and xrefs \
 ('axt @ sym' to see who uses something). For firmware: binwalk_scan, entropy, extract, then list_files. For captures: pcap or sigrok. \
 On an unknown executable, capa tells you what it does and where (verbose=true gives addresses). For a Go \
 binary (file_info or strings show 'Go build ID' or runtime.*), run goresym first: it gives the real function \
@@ -311,39 +338,58 @@ async def chat_turn(run_id: int, model: str, num_ctx: int, messages: list, use_t
     live(run_id, ctx_used=ctx_used, num_ctx=num_ctx, last_stats=stats)
     return {"thinking": thinking, "content": content, "tool_calls": calls, "stats": stats}
 
+def own_turn(res: dict) -> dict:
+    """A turn of the model as it goes back into the conversation: with its thoughts, as it was trained and as Ollama's own loop does it.
+    Without them it finds that it did every step without a thought, no longer knows what it had worked out, and thinks less: asked for the
+    next step at ten points of a recorded run, it began with a thought 47 of 60 times without them and 59 of 60 times with them."""
+    m = {"role": "assistant", "content": res["content"]}
+    if res["thinking"].strip():
+        m["thinking"] = res["thinking"]
+    if res["tool_calls"]:
+        m["tool_calls"] = res["tool_calls"]
+    return m
+
+
+def _tokens(png: str) -> int:
+    """About how many tokens a picture (base64) takes: one for every 32 x 32 pixels, 1,000 for a screen of 1280 x 800"""
+    w, h = struct.unpack(">II", base64.b64decode(png[:32])[16:24])
+    return w * h // 1024
+
+
 def make_room(messages: list[dict], num_ctx: int, keep: int = 16) -> tuple[int, int]:
-    """Shortens older, long tool results in what the model sees. -> (how many, about how many tokens that freed)
-    All or nothing: a changed history has to be read again from the start, so it must be worth it."""
+    """Shortens older, long tool results in what the model sees and takes out older pictures, and when that isn't enough its older thoughts, to how
+    they ended. -> (how many, about how many tokens that freed). All or nothing: a changed history has to be read again, so it must be worth it."""
     old = [m for m in messages[:-keep] if m["role"] == "tool" and len(m["content"]) > 1500 and m["content"].startswith("[step ")]
-    freed = sum(len(m["content"]) - 700 for m in old) // 4
+    long = [m for m in messages[:-keep] if len(m.get("thinking") or "") > 900]
+    seen = [m for m in messages[:-keep] if m.get("images")]
+    freed = sum(len(m["content"]) - 700 for m in old) // 4 + sum(_tokens(p) for m in seen for p in m["images"])
+    if freed >= 0.08 * num_ctx:
+        long = []
+    else:
+        freed += sum(len(m["thinking"]) - 500 for m in long) // 4
     if freed < 0.08 * num_ctx:
         return 0, 0
     for m in old:
         sid = m["content"][6:m["content"].index("]")]
         m["content"] = (m["content"][:600].rstrip()
                         + f"\n[the rest was left out to make room: get_output(step_id={sid}) shows it again]")
-    return len(old), freed
+    for m in seen:
+        del m["images"]
+        m["content"] = "[system] (What was on the screen then was left out to make room. The picture is still in the project.)"
+    for m in long:
+        m["thinking"] = "[…] " + m["thinking"][-490:].lstrip()
+    return len(old) + len(seen) + len(long), freed
 
 
 # ---------------------------------------------------------------- the run
 
-VISION: dict[str, bool] = {}
-
-
 async def has_vision(model: str) -> bool:
     """Whether the model can look at images (Ollama reports a 'vision' capability)."""
-    if model not in VISION:
-        try:
-            r = await client.post("/api/show", json={"model": model})
-            VISION[model] = "vision" in (r.json().get("capabilities") or [])
-        except Exception:
-            return False
-    return VISION[model]
+    return bool((await about(model)).get("vision"))
 
 
 def images_in(pid: int, out: str) -> list[str]:
     """[image: path] markers in a tool result -> base64 PNGs (project files only, at most 4 MB each)."""
-    import base64
     base = db.project_dir(pid).resolve()
     pics = []
     for m in re.finditer(r"\[image: ([^\]\n]+\.png)\]", out):
@@ -351,6 +397,16 @@ def images_in(pid: int, out: str) -> list[str]:
         if base in p.parents and p.is_file() and p.stat().st_size < 4 << 20:
             pics.append(base64.b64encode(p.read_bytes()).decode())
     return pics
+
+
+def unread(run_id: int) -> list[dict]:
+    """What the user wrote while it worked, and it hasn't read yet."""
+    return db.q("SELECT id, content FROM steps WHERE run_id=? AND kind='said' AND meta IS NULL ORDER BY id", run_id)
+
+
+def read(said: list[dict]):
+    for s in said:
+        db.ex("UPDATE steps SET meta=? WHERE id=?", json.dumps({"read": time.time()}), s["id"])
 
 
 async def run_agent(run_id: int):
@@ -367,6 +423,7 @@ async def run_agent(run_id: int):
     status, error, answer = "done", None, None
     try:
         await asyncio.to_thread(vm.run_starts, run_id, pid)
+        PACE[run_id] = await pace(model)
         await ensure_loaded(run_id, model, num_ctx)
         if creator.is_app(pid) and creator.begin(pid) == "spec":
             db.add_step(run_id, "status", "Clean-room step 1 of 2: studying the original app and writing SPEC.md "
@@ -382,12 +439,15 @@ async def run_agent(run_id: int):
         for turn in range(turns + 2):      # two more, only for the answer, when it still asks for a tool on its last turn
             check_cancel(run_id)
             last = turn >= turns - 1
+            said = [] if last else unread(run_id)       # without another step it couldn't do anything about it
+            messages += [{"role": "user", "content": f"The user writes while you work:\n{s['content']}\n\n[system] Take this into account from now on, and go on with the task."} for s in said]
+            read(said)
             ctx_used = LIVE.get(run_id, {}).get("ctx_used", 0)
             if ctx_used > ROOM * num_ctx:
                 n, freed = make_room(messages, num_ctx)
                 if n:
                     ctx_used = max(0, ctx_used - freed)
-                    db.add_step(run_id, "status", f"Shortened {n} older results to make room for more work.")
+                    db.add_step(run_id, "status", f"Shortened {n} older results and thoughts to make room for more work.")
             if not wrap_up_sent and (ctx_used > 0.8 * num_ctx or turn >= turns - 4):
                 why = "context is nearly full" if ctx_used > 0.8 * num_ctx else "step limit is near"
                 messages.append({"role": "user", "content": f"[system] The {why}. " + (
@@ -415,6 +475,10 @@ async def run_agent(run_id: int):
                 db.add_step(run_id, "thinking", res["thinking"].strip(), meta=res["stats"])
             calls = res["tool_calls"]
             if not calls:
+                if res["content"].strip() and turn < turns - 2 and unread(run_id):       # written while it was answering: that comes first
+                    db.add_step(run_id, "assistant", res["content"].strip(), meta=res["stats"])
+                    messages.append(own_turn(res))
+                    continue
                 if res["content"].strip():
                     answer = res["content"].strip()
                     db.add_step(run_id, "answer", answer, meta=res["stats"])
@@ -422,6 +486,8 @@ async def run_agent(run_id: int):
                 empty_nudges += 1
                 if empty_nudges > 1:
                     raise RunError("model stopped without an answer or a tool call")
+                if res["thinking"].strip():
+                    messages.append(own_turn(res))
                 messages.append({"role": "user", "content":
                                  "[system] Continue: call a tool, or give your final answer."})
                 continue
@@ -430,14 +496,14 @@ async def run_agent(run_id: int):
                     answer = res["content"].strip()
                     db.add_step(run_id, "answer", answer, meta=res["stats"])
                     break
-                messages.append({"role": "assistant", "content": res["content"], "tool_calls": calls})
+                messages.append(own_turn(res))
                 messages += [{"role": "tool", "tool_name": c.get("function", {}).get("name", "?"), "content":
                               "[not run] No steps are left, so no more tools. Write your final answer now, in plain text."} for c in calls]
                 db.add_step(run_id, "status", "No steps are left: asked the model for its answer.")
                 continue
             if res["content"].strip():
                 db.add_step(run_id, "assistant", res["content"].strip(), meta=res["stats"])
-            messages.append({"role": "assistant", "content": res["content"], "tool_calls": calls})
+            messages.append(own_turn(res))
             pics = []
             for call in calls:
                 check_cancel(run_id)
@@ -490,9 +556,8 @@ async def run_agent(run_id: int):
                     registry.remember(run_id, name, args, sid, ok)
                 messages.append({"role": "tool", "tool_name": name, "content": f"[step {sid}]\n{tools.shown(name, out, sid)}"})
                 pics += images_in(pid, out) if vision else []
-            if pics:   # screenshots go to the model as images; only the newest are kept in the context
-                for m in messages:
-                    m.pop("images", None)
+            if pics:   # screenshots go to the model as images. Earlier ones stay where they are (make_room): with one taken out, the model has to read
+                       # everything after it again, 200 s for every look at the screen in a long run instead of 7
                 messages.append({"role": "user", "content": "[system] Screenshot(s) from the tool results above:",
                                  "images": pics[-2:]})
             hint = registry.loop_hint(run_id)
@@ -514,8 +579,16 @@ async def run_agent(run_id: int):
         status, error = "failed", f"internal error: {type(e).__name__}: {e}"
         db.add_step(run_id, "error", error)
     finally:
-        db.ex("UPDATE runs SET status=?, error=?, answer=?, finished=? WHERE id=?",
-              status, error, answer, time.time(), run_id)
+        with SAY:
+            left = unread(run_id) if status == "done" else []
+            db.ex("UPDATE runs SET status=?, error=?, answer=?, finished=? WHERE id=?",
+                  status, error, answer, time.time(), run_id)
+        if left and creator.goes_on(pid):       # the build run that follows gets it with the request (creator.after_run)
+            read(left)
+        elif left:                              # it was done before it could read this: then it is the next question
+            db.ex(f"DELETE FROM steps WHERE id IN ({','.join('?' * len(left))})", *[s["id"] for s in left])
+            QUEUE.put_nowait(db.ex("INSERT INTO runs(project_id,prompt,model,num_ctx,num_gpu,status,created) VALUES(?,?,?,?,?,?,?)",
+                                   pid, "\n\n".join(s["content"] for s in left), model, num_ctx, run.get("num_gpu"), "queued", time.time()))
         if creator.is_app(pid):     # also when it was stopped: what it changed until then is in the app folder
             try:
                 n = creator.snapshot(pid, run_id, creator.summary(answer, run["prompt"]))
@@ -544,6 +617,7 @@ async def run_agent(run_id: int):
         mcp_client.finish(run_id)
         LIVE.pop(run_id, None)
         NUM_GPU.pop(run_id, None)
+        PACE.pop(run_id, None)
 
 
 async def reflect(run_id: int, model: str, num_ctx: int):

@@ -14,10 +14,8 @@ Automatic extraction is unchanged.
 The Python tool can compile a small ARM64 Linux program from a project source file.
 
 ```python
-import os, subprocess
-from pathlib import Path
-project = Path(os.environ["PROJECT"])
-subprocess.run(["aarch64-linux-gnu-gcc", "-static", project / "hello.c", "-o", "out/hello"], check=True)
+import subprocess
+subprocess.run(["aarch64-linux-gnu-gcc", "-static", "hello.c", "-o", "out/hello"], check=True)
 ```
 
 Use `run` on `out/hello` after the job completes. C++ uses `aarch64-linux-gnu-g++`.
@@ -56,11 +54,8 @@ home directory. Use a project folder with trusted matching Volatility symbols fo
 the OS being inspected. No online symbol downloads are available.
 
 ```python
-import os, subprocess
-from pathlib import Path
-project = Path(os.environ["PROJECT"])
-subprocess.run(["vol", "--offline", "-s", project / "symbols", "-f", project / "memory.raw",
-                "windows.info"], check=True)
+import subprocess
+subprocess.run(["vol", "--offline", "-s", "symbols", "-f", "memory.raw", "windows.info"], check=True)
 ```
 
 For maintenance of your own software, supply a trusted database snapshot from the same
@@ -70,11 +65,9 @@ No database is bundled or updated automatically. Import and check a component in
 in the same Python job. Use a CSV with vendor, product and version columns.
 
 ```python
-import os, subprocess
-from pathlib import Path
-project = Path(os.environ["PROJECT"])
-subprocess.run(["cve-bin-tool", "--offline", "--import", project / "inventory.db"], check=True)
-r = subprocess.run(["cve-bin-tool", "--offline", "--input-file", project / "components.csv"])
+import subprocess
+subprocess.run(["cve-bin-tool", "--offline", "--import", "inventory.db"], check=True)
+r = subprocess.run(["cve-bin-tool", "--offline", "--input-file", "components.csv"])
 print("Inventory check exit code", r.returncode)
 ```
 

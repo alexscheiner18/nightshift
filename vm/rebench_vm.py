@@ -318,11 +318,16 @@ def forget(dom, name: str):
 
 # Runs one command, keeps its output in files (so a program left running in the background does not hold things up),
 # ends it when its time is over, and prints the sizes and the ends of both outputs. As root, or in the session of
-# the person who is logged in to the desktop.
-RUN = r"""id=$1; w=$2; t=$3; cap=$4; how=$5; cmd=$6
+# the person who is logged in to the desktop. The shell gets this script and the command as its input and the command goes into a file, so neither
+# is in the list of processes: "pkill -f test.py" would end the very shell that runs it, and "pgrep -f test.py" always find something.
+RUN = r"""{ shift; id=$1; w=$2; t=$3; cap=$4; how=$5
 umask 022; mkdir -p "$w" /run/rebench && cd "$w" || exit 97
 d=/run/rebench/$id; mkdir "$d" || exit 97
+cat >"$d/c" <<'REBENCH-@ID@'
+@COMMAND@
+REBENCH-@ID@
 export HOME=/root LANG=C.UTF-8 TERM=dumb NO_COLOR=1 PAGER=cat SYSTEMD_PAGER=cat DEBIAN_FRONTEND=noninteractive
+export PYTHONUNBUFFERED=1      # what a program printed is there also when it had to be stopped
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 sh=$(command -v bash || echo sh); in=
 [ -d /run/systemd/system ] && command -v systemd-run >/dev/null && in="systemd-run --scope --quiet --collect --unit=rebench-$id"
@@ -347,11 +352,12 @@ if [ "$how" = desktop ]; then
   $in runuser -u "$u" -- bash -c 'set -a; eval "$(systemctl --user show-environment)"
     for s in "$XDG_RUNTIME_DIR"/wayland-*; do [ -n "$WAYLAND_DISPLAY" ] || [ ! -S "$s" ] || WAYLAND_DISPLAY=${s##*/}; done
     for s in /tmp/.X11-unix/X*; do [ -n "$DISPLAY" ] || [ ! -S "$s" ] || DISPLAY=:${s##*X}; done
-    set +a; exec timeout -k 5 "$1" bash -c "$2"' x "$t" "$cmd" >"$d/o" 2>"$d/e" </dev/null; rc=$?
+    set +a; exec timeout -k 5 "$1" bash "$2"' x "$t" "$d/c" >"$d/o" 2>"$d/e" </dev/null; rc=$?
 else
-  $in timeout -k 5 "$t" "$sh" -c "$cmd" >"$d/o" 2>"$d/e" </dev/null; rc=$?
+  $in timeout -k 5 "$t" "$sh" "$d/c" >"$d/o" 2>"$d/e" </dev/null; rc=$?
 fi
-echo "$(wc -c <"$d/o") $(wc -c <"$d/e")"; tail -c "$cap" "$d/o"; tail -c "$cap" "$d/e" >&2; rm -rf "$d"; exit $rc"""
+echo "$(wc -c <"$d/o") $(wc -c <"$d/e")"; tail -c "$cap" "$d/o"; tail -c "$cap" "$d/e" >&2; rm -rf "$d"; exit $rc; }
+"""
 
 
 def run(dom, command: str, folder: str, timeout: int, desktop: bool) -> dict:
@@ -360,8 +366,9 @@ def run(dom, command: str, folder: str, timeout: int, desktop: bool) -> dict:
     if not re.fullmatch(r"/[A-Za-z0-9._/-]{1,200}", folder) or ".." in folder:
         raise Refused("bad folder", 400)
     jid = uuid.uuid4().hex[:12]
-    r = agent(dom, "guest-exec", path="/bin/sh", arg=["-c", RUN, "rebench", jid, folder, str(max(1, min(3600, timeout))), str(OUT_CAP),
-                                                      "desktop" if desktop else "root", command], **{"capture-output": True})
+    script = RUN.replace("@ID@", jid).replace("@COMMAND@", command, 1)
+    r = agent(dom, "guest-exec", path="/bin/sh", arg=["-s", "rebench", jid, folder, str(max(1, min(3600, timeout))), str(OUT_CAP), "desktop" if desktop else "root"],
+              **{"input-data": base64.b64encode(script.encode()).decode(), "capture-output": True})
     return {"id": f"{r['pid']}-{jid}"}
 
 
@@ -382,7 +389,7 @@ def result(dom, job: str) -> dict:
 
 def end_all(dom):
     """Ends every command RE Bench started, with everything those started."""
-    agent(dom, "guest-exec", path="/bin/sh", arg=["-c", "systemctl stop 'rebench-*.scope' 2>/dev/null || pkill -f 'sh -c.*rebench'"])
+    agent(dom, "guest-exec", path="/bin/sh", arg=["-c", "systemctl stop 'rebench-*.scope' 2>/dev/null || pkill -f 'sh -s rebench'"])
 
 
 # ---------------------------------------------------------------- files
@@ -470,7 +477,10 @@ CODES.update({" ": 57, "\n": 28, "\t": 15})
 SHIFTED = dict(zip('!@#$%^&*()_+{}:"~|<>?', "1234567890-=[];'`\\,./"))
 KEYS = {"enter": 28, "return": 28, "tab": 15, "escape": 1, "esc": 1, "backspace": 14, "delete": 111, "space": 57, "up": 103, "down": 108, "left": 105,
         "right": 106, "home": 102, "end": 107, "pageup": 104, "pagedown": 109, "insert": 110, "ctrl": 29, "control": 29, "alt": 56, "shift": 42,
-        "super": 125, "meta": 125, "win": 125, "menu": 127, **{f"f{i}": 58 + i for i in range(1, 11)}, "f11": 87, "f12": 88}
+        "super": 125, "meta": 125, "win": 125, "menu": 127, **{f"f{i}": 58 + i for i in range(1, 11)}, "f11": 87, "f12": 88, "print": 99, "printscreen": 99,
+        "prtsc": 99, "pause": 119, "capslock": 58, "numlock": 69, "scrolllock": 70, "kpenter": 96, "altgr": 100, "del": 111, "ins": 110, "pgup": 104, "pgdn": 109,
+        "cmd": 125, "arrowup": 103, "arrowdown": 108, "arrowleft": 105, "arrowright": 106}
+SPELLED = {"plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/", "backslash": "\\"}
 
 
 def codes_of(c: str) -> list[int] | None:
@@ -489,6 +499,7 @@ def chord(dom, name: str):
     parts = [p for p in name.strip().split("+") if p] or ["+"]
     codes = []
     for p in parts:
+        p = SPELLED.get(p.lower(), p)
         c = [KEYS[p.lower().replace("_", "")]] if p.lower().replace("_", "") in KEYS else codes_of(p if len(parts) == 1 else p.lower()) if len(p) == 1 else None
         if not c:
             raise Refused(f"unknown key '{p}' (e.g. Return, Tab, Escape, F5, ctrl+s)", 400)
@@ -528,14 +539,17 @@ def drag(go, button, start, end):
         button("left", False)
 
 
-def act(dom, actions: list) -> dict:
+def act(dom, actions: list, size=None) -> dict:
     """[{"click": [x, y]}, {"double": [x, y]}, {"triple": [x, y]}, {"right": [x, y]}, {"middle": [x, y]}, {"move": [x, y]}, {"drag": [x, y, to x, to y]},
-    {"scroll": [x, y, 5]}, {"type": "text"}, {"key": "ctrl+s"}, {"wait": 1.5}]; those with a place may have "hold": "ctrl" (or "ctrl+shift")"""
+    {"scroll": [x, y, 5]}, {"type": "text"}, {"key": "ctrl+s"}, {"wait": 1.5}]; those with a place may have "hold": "ctrl" (or "ctrl+shift").
+    size: that of the screen, [1280, 800], from someone who has just seen it. To find out takes a picture, 0.3 s."""
     if not isinstance(actions, list) or len(actions) > 60:
         raise Refused("at most 60 actions", 400)
     if state(dom) != "on":
         raise Refused("the machine is off")
-    size = struct.unpack(">II", screen(dom)[16:24])
+    if not (isinstance(size, list) and len(size) == 2 and all(type(n) is int and 0 < n < 1 << 15 for n in size)):
+        mouse = any(isinstance(a, dict) and {*BUTTONS, "scroll", "drag"} & set(a) for a in actions)
+        size = struct.unpack(">II", screen(dom)[16:24]) if mouse else (1, 1)
     skipped, (go, button, key) = set(), pointer(dom, size)
 
     def by_mouse(k, v):
@@ -660,7 +674,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if op == "run":
             return run(dom, str(body.get("command") or ""), str(body.get("folder") or "/srv/rebench"), int(body.get("timeout") or 120), bool(body.get("desktop")))
         if op == "act":
-            return act(dom, body.get("actions"))
+            return act(dom, body.get("actions"), body.get("size"))
         if op == "end":
             end_all(dom)
             return {"ok": True}

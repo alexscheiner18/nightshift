@@ -97,10 +97,11 @@ async function renderProject(pid, runId, tab) {
     function part(row, i, all, by) {
       const dead = row.kind === "stuck" || row.kind === "first", found = row.kind === "found", now = row.kind === "now", n = row.steps.length;
       const text = found ? [label(row), row.more.filter((f) => !f.first).map((f) => el("span", { class: "also" }, label(f)))]
+        : row.kind === "said" ? [el("span", { class: "own" }, el("b", { text: "You said: " }), row.title), row.read ? null : el("span", { class: "also soft", text: active(r) ? "It reads this before its next step." : "It stopped before it read this." })]
         : row.kind === "first" ? "First thought: " + row.title : now ? s.now || "Working" : row.title + (dead && n > 1 ? ` (${n} tries)` : "");
       const d = el("details", { class: "part" + (i === 0 ? " first" : "") + (i === all.length - 1 ? " last" : "") + (dead ? " dead" : "") + (found ? " found" : "") + (now ? " now" : "") + (n ? "" : " leaf"), open: now && n > 0 },
         el("summary", { class: "psum", onclick: (e) => { if (!n) e.preventDefault(); } }, el("i", { class: "via" }), dead && branch(), el("span", { class: "pt" }, text),
-          el("span", { class: "pm" }, el("span", {}, n ? el("span", { class: "pc", text: plural(n, "step") + ", " }) : null, now ? "now" : took(row.secs)), ic("chev", "s"))),
+          el("span", { class: "pm" }, el("span", {}, n ? el("span", { class: "pc", text: plural(n, "step") + ", " }) : null, now ? "now" : row.kind === "said" ? "" : took(row.secs)), ic("chev", "s"))),
         el("div", { class: "steps" }, row.steps.map((id) => { const x = by.get(id); return el("button", { type: "button", class: "srow" + (x.ok ? "" : " bad") + (picked === id ? " on" : ""), "data-step": id, onclick: () => showStep(id) },
           el("span", { class: "sn mono", text: x.n }), el("span", { class: "ss", text: x.say }), el("span", { class: "sr mono", text: x.line })); })));
       return d;
@@ -136,7 +137,7 @@ async function renderProject(pid, runId, tab) {
         if (x.kind === "tool_result" || x.kind === "tool_error") return el("button", { type: "button", class: "lrow srow" + (x.kind === "tool_error" ? " bad" : ""), onclick: () => showStep(x.id) }, time(x.created),
           el("span", { class: "grow" }, el("span", { text: st ? `${st.n}. ${st.say}` : x.tool === "record_finding" ? `Finding: ${(x.args || {}).title || ""}` : x.tool }), el("small", { class: "mono", text: `${x.tool}, ${m.ms ?? "?"} ms, ${m.chars ?? 0} characters` })));
         if (x.kind === "thinking") return el("details", { class: "lrow" }, el("summary", {}, time(x.created), el("span", { class: "grow ai", text: `Thinking, ${x.content.length} characters` + (m.gen_tps ? ` at ${Math.round(m.gen_tps)} tokens a second` : "") }), ic("chev", "s")), el("p", { class: "think", text: x.content }));
-        return el("div", { class: "lrow" }, time(x.created), el("span", { class: "grow" + (x.kind === "error" ? " bad" : x.kind === "status" ? " soft" : ""), text: x.kind === "answer" ? "Wrote the answer." : x.content }));
+        return el("div", { class: "lrow" }, time(x.created), el("span", { class: "grow" + (x.kind === "error" ? " bad" : x.kind === "status" ? " soft" : ""), text: x.kind === "answer" ? "Wrote the answer." : x.kind === "said" ? "You said: " + x.content : x.content }));
       }));
     }
     return { node, draw, set(ns) { s = ns; return draw(); }, say(t) { const x = $(".part.now > .psum .pt", list); if (x && x.textContent !== t) x.textContent = t; }, load: async () => { s = await story(r.id); if (alive) draw(); } };
@@ -351,15 +352,25 @@ async function renderProject(pid, runId, tab) {
     files.list = null; refresh();
   }
   const ask = (() => {
+    let tell = true;       // while it works: tell it right away, or ask when it is done
     const q = el("textarea", { class: "askin", rows: 1, "aria-label": app ? "What should change?" : "Ask a follow-up", oninput: () => fit(), onkeydown: (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.ctrlKey || e.metaKey || mouse.matches)) { e.preventDefault(); if (!go.disabled) send(); }
     } });
     const go = el("button", { type: "button", class: "btn main small", onclick: () => send() }), sugs = el("div", { class: "sugs" });
     const fit = () => { q.style.height = "auto"; q.style.overflowY = q.scrollHeight > 200 ? "auto" : "hidden"; q.style.height = q.scrollHeight ? Math.min(q.scrollHeight, 200) + "px" : ""; go.disabled = !q.value.trim(); };
     async function send() {
-      const text = q.value.trim(), w = working();
+      const text = q.value.trim();
+      let w = working();
       go.disabled = true;
       try {
+        if (w && tell) {
+          try {
+            await api("POST", `/api/runs/${w.id}/say`, { prompt: text });
+            q.value = ""; fit(); toast("It reads that before its next step.");
+            if (current() !== w) location.hash = `#/p/${pid}/r/${w.id}`;
+            return;
+          } catch (e) { if (e.status !== 409) throw e; w = null; }        // it has just finished: then it is the next question
+        }
         const r = await api("POST", `${at}/runs`, { prompt: text });
         q.value = ""; fit();
         await autoName(nameFromText(text));
@@ -372,9 +383,11 @@ async function renderProject(pid, runId, tab) {
     return { node: el("div", { class: "ask" }, el("div", { class: "askw" }, upMsg, sugs, el("div", { class: "askb" }, iconb("clip", "Add files", () => picker.click()), q, go), picker, app && codePicker)), fit,
       put: (t) => { toTab("main"); q.value = t; fit(); q.focus(); q.setSelectionRange(t.length, t.length); },
       hints: (list, busy) => {
-        fill(sugs, list.map(([t, full]) => el("button", { type: "button", class: "pill", text: t, onclick: () => ask.put(full) })));
-        q.placeholder = app ? (p.runs.length || (p.versions || []).length ? "What should change?" : "Describe the app") : busy ? "Queue a follow-up" : p.runs.length ? "Ask a follow-up" : "Ask a question";
-        go.textContent = app ? "Build" : busy ? "Queue" : "Ask"; go.disabled = !q.value.trim();
+        const when = (text, on) => el("button", { type: "button", class: "pill" + (tell === on ? " on" : ""), "aria-pressed": String(tell === on), text, onclick: () => { tell = on; ask.hints(list, busy); q.focus(); } });
+        fill(sugs, busy ? [when("Tell it now", true), when("Ask it after this", false)] : list.map(([t, full]) => el("button", { type: "button", class: "pill", text: t, onclick: () => ask.put(full) })));
+        q.placeholder = busy && tell ? "Tell it something" : app ? (p.runs.length || (p.versions || []).length ? "What should change?" : "Describe the app") : p.runs.length ? "Ask a follow-up" : "Ask a question";
+        q.setAttribute("aria-label", q.placeholder);
+        go.textContent = busy ? (tell ? "Tell it" : "Queue") : app ? "Build" : "Ask"; go.disabled = !q.value.trim();
       } };
   })();
 

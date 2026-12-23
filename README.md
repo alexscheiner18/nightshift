@@ -68,15 +68,15 @@ ARM64 compilation and execution, QEMU serial output, and Python add-on loading w
 |---|---|
 | Orient | `list_files`, `file_info` (type, arch, protections, libraries, UPX detection), `read_file`, `pdf_text`, `metadata` (ExifTool) |
 | Bytes | `strings` (ascii/utf-16, grep, paging), `hexdump`, `search` (text/hex/regex across all files), `entropy` (finds packed/encrypted regions), `find_crypto` (AES/SHA/MD5/CRC32/TEA/Blowfish/ChaCha/DES constants, Base64, PEM/DER), `floss` (strings a program decodes while it runs) |
-| Code | `decompile` (Ghidra 12.2 headless, cached per file; finds `main` in stripped binaries via the entry point on x86 and ARM, recovers functions analysis missed, decompiles any code address on demand; each function ends with the bytes of the globals it uses), `read_symbol`, `r2` (radare2 with a read/analysis allowlist; arch/bits/base for raw firmware), `diff` (radiff2: bytes or changed functions), `yara`, `xrefs` (who uses what, call trees), `annotate` (keeps the names it worked out), `capa` (what a program does), `decompile_managed` (Java, Android, .NET, Python), `goresym`, `demangle` |
-| Firmware | `binwalk_scan`, `extract` (auto: 7z archives, SquashFS, UBI, JFFS2, UPX, APK via apktool, device trees, uImage, recursive binwalk). Explicit methods include `unblob` and `vmlinux-to-elf`. `svd` (names a chip's registers), `disk` (disk images, deleted files) |
+| Code | `decompile` (Ghidra 12.2 headless, cached per file; finds `main` in stripped binaries via the entry point on x86 and ARM, recovers functions analysis missed, decompiles any code address on demand; each function ends with the globals it uses: their bytes, their offset in the file, and in Go programs the texts themselves; raw firmware of ARM Cortex-M chips is recognized by its first bytes, and its handlers are named), `read_symbol`, `r2` (radare2 with a read/analysis allowlist; arch/bits/base for raw firmware), `diff` (radiff2: bytes or changed functions), `yara`, `xrefs` (who uses what, call trees), `annotate` (keeps the names it worked out), `capa` (what a program does), `decompile_managed` (Java, Android, .NET, Python), `goresym`, `demangle` |
+| Firmware | `binwalk_scan`, `extract` (auto: 7z archives, SquashFS, UBI, JFFS2, UPX, APK via apktool, device trees, uImage, recursive binwalk). Explicit methods include `unblob` and `vmlinux-to-elf`. `svd` (names a chip's registers, their fields and what those do), `disk` (disk images, deleted files) |
 | Captures | `pcap` (tshark: summary, conversations, filters, fields, stream follow), `sigrok` (UART/I2C/SPI/CAN/100+ decoders; raw dumps read directly; `uart_auto` detects the baud rate and returns the text) |
-| Compute + run | `python` (exact byte math; capstone, unicorn, pycryptodome, pyelftools, lief; files in `out/` are saved), `run` (ELF natively or under QEMU for ARM/MIPS/PPC/RISC-V, Windows programs, .NET, Java, scripts; optional syscall trace), `gdb` (batch, x86-64; `$base` = PIE load address, so breakpoints survive ASLR) |
+| Compute + run | `python` (exact byte math; capstone, unicorn, pycryptodome, pyelftools, lief; `gcc` and all 4 processor cores for searches that take too long in Python; files in `out/` are saved), `run` (ELF natively or under QEMU for ARM/MIPS/PPC/RISC-V, Windows programs, .NET, Java, WebAssembly functions, scripts; a program finds the project's files by name and can't change the originals; optional syscall trace, and for Windows programs a plain list of what they read, wrote, set in the registry and started), `gdb` (batch; x86-64, and ARM/MIPS/PPC/RISC-V under QEMU; every command stands above what it printed; `$base` = PIE load address, so breakpoints survive ASLR; what still runs when the time is up is interrupted and can be looked at) |
 | Write + build | `write_file`, `edit_file`, `manage_file`; for apps also `app_test`, `browser_test`, `app_gui`, `deps_fetch` ([below](#building-apps)) |
 | Hardware | `hw_devices`, `hw_read`, `hw_write`, `hw_job` ([the bridge](docs/hardware-bridge.md)) |
 | Virtual machine | `vm_run`, `vm_copy`, `vm_screen`, `vm_reset` ([virtual machines](docs/virtual-machines.md)) |
 | Web | `web_search`, `web_read`, when the project allows it |
-| Report + memory | `record_finding` (must cite real tool-result steps; can replace an earlier finding), `get_output`, `recall`, `remember` ([memory](docs/memory.md)) |
+| Report + memory | `record_finding` (must cite real tool steps, not its own notes; can replace an earlier finding), `get_output`, `recall`, `remember` ([memory](docs/memory.md)) |
 | More tools | `tool_catalog`, `load_tools`: a run starts with the tools that fit its files and loads others when it needs them |
 
 **Add your own** under Setup > Add a tool: a Python package, an Ubuntu program or an uploaded file. No rebuild or restart.
@@ -96,6 +96,11 @@ everything correctly, then got two letters' case wrong doing XOR in its head.
   step ids. The exported report shows each finding with the output that supports it.
 - **Every step is visible.** Each step is saved and streamed live. The page always says what it is doing right now
   ("Decompiling main"), how long that usually takes, and its thinking if you want to see it.
+- **It keeps its reasoning.** What the model thought at each step stays in its conversation, so it knows what it has worked
+  out already, and the pictures of a screen it looked at stay there too. When space gets short, older results are shortened
+  first, then older thoughts.
+- **You can tell it something while it works.** **Tell it now** reaches it before its next step, **Ask it after this**
+  waits until the run is done.
 - **Context-aware.** Tool output over 6,000 characters is stored in full, and the model pages through it with
   `get_output`. At 80% context, or near the step limit, the model is told to record findings and wrap up.
 
@@ -133,7 +138,12 @@ Pick the model per project, under Options when you start or later in Settings. O
 | `qwen4-uncensored:35b-q4` | 39 GB | The uncensored one |
 | `qwen3.5:35b-a3b-q4_K_M` | 22 GB | Older and smaller, for when memory is short |
 
-Context can be set to 16K–256K per project. Bigger holds more, but every step re-reads it.
+Context can be set to 16K–256K per project. Bigger holds more, but takes graphics memory away from the model, so it gets a little slower.
+
+**Speed.** Qwen 4 guesses its next words ahead and then checks each of them, so a wrong guess costs time, not quality. Its makers let it
+guess 4 at a time. Here, where most of the model runs on the processor, only the first guess is usually right (76%), so
+RE Bench asks for 1: measured 33 tokens a second instead of 21 when it thinks, and 33 instead of 24 when it writes code. `DRAFT_TOKENS` in
+`docker-compose.yml` changes it.
 
 ## Not breaking the rest of the server
 
@@ -201,7 +211,7 @@ app/notify.py      Discord alerts
 app/story.py       a run in plain words: steps, story, headline, proof lines
 app/pages.py       what each page shows, put together from the database
 app/db.py          SQLite schema
-ghidra_scripts/    headless Ghidra decompile-all script
+ghidra_scripts/    headless Ghidra: decompile everything, find the handlers in chip firmware, xrefs, annotations
 app/static/        UI (plain HTML/CSS/JS, no build step): core.js is shared, home/projects/project/lab/vm/setup.js are the pages
 bridge/            runs on another computer and works its hardware
 vm/                virtual machine helper (its own container) and its setup script

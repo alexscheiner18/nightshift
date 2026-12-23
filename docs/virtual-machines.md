@@ -2,7 +2,8 @@
 
 A project can work in one of the virtual machines on the homeserver, the same ones Cockpit shows. That gives the model
 a complete computer: for installers, services and programs with windows, for trying an app it built, or to see what an
-unknown program does to a real system. Everything else stays in the sandbox, which is faster and always offline.
+unknown program does to a real system. When a task is about the machine itself, all of it happens in there. Everything
+else stays in the sandbox, which is faster and always offline.
 
 It may do anything in there that you could. Its state is saved first, nothing is undone by itself, and you decide
 afterwards whether to keep it or put it back.
@@ -72,9 +73,9 @@ A clean-room rebuild puts the machine back between studying the original and wri
 
 | Tool | What it does |
 |---|---|
-| `vm_run` | Runs a command as root, or as the user who is logged in on its screen. Up to an hour |
+| `vm_run` | Runs a command as root, or as the user who is logged in on its screen. Up to an hour. A test the model wrote itself gets a minute: one that isn't done by then usually hangs |
 | `vm_copy` | Copies project files to `/srv/rebench` in the machine, or files from it into the project's `vm` folder. Up to 1 GB at a time |
-| `vm_screen` | Takes a picture of the screen. Clicks with every button, drags, scrolls, types, and presses or holds keys. The model is told when a click changed nothing, and gets a larger picture of that place |
+| `vm_screen` | Takes a picture of the screen. Clicks with every button, drags, scrolls, types, and presses or holds keys. The model is told when a click changed nothing, and gets a larger picture of that place. Every picture is also a file in the project's `screens` folder, which the model can open in the sandbox to read or measure something exactly |
 | `vm_reset` | Puts the machine back to how it was at the start. Only where you chose **Put it back by itself** |
 
 ## How it stays safe
